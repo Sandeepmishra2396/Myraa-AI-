@@ -146,6 +146,7 @@ export class MyraAudioSession {
 
   private onNotification?: (notification: any) => void;
   private onSessionUpdate?: (updated: StoredRemoteSession) => void;
+  private onAuthInvalid?: (reason: string) => void;
   private onConnectionStateChange?: (state: CanonicalConnectionState) => void;
   private onProsodyChange?: (prosody: any) => void;
   private onConfirmationRequired?: (confirmationData: any) => void;
@@ -162,6 +163,7 @@ export class MyraAudioSession {
     onMemorySync?: (memories: any[]) => void;
     onNotification?: (notification: any) => void;
     onSessionUpdate?: (updated: StoredRemoteSession) => void;
+    onAuthInvalid?: (reason: string) => void;
     onConnectionStateChange?: (state: CanonicalConnectionState) => void;
     onProsodyChange?: (prosody: any) => void;
     onConfirmationRequired?: (confirmationData: any) => void;
@@ -176,6 +178,7 @@ export class MyraAudioSession {
     this.onMemorySync = handlers.onMemorySync;
     this.onNotification = handlers.onNotification;
     this.onSessionUpdate = handlers.onSessionUpdate;
+    this.onAuthInvalid = handlers.onAuthInvalid;
     this.onConnectionStateChange = handlers.onConnectionStateChange;
     this.onProsodyChange = handlers.onProsodyChange;
     this.onConfirmationRequired = handlers.onConfirmationRequired;
@@ -473,13 +476,19 @@ export class MyraAudioSession {
         // If the previous close was 1006 (e.g. Render wake-up or proxy rejection),
         // force a token refresh / fallback check so we don't reuse a stale session token.
         const forceRefresh = isReconnect && this.lastCloseCode === 1006;
-        const validToken = await getValidRemoteWsToken(this.onSessionUpdate, { forceRefresh });
+        const validToken = await getValidRemoteWsToken(this.onSessionUpdate, {
+          forceRefresh,
+          allowCookieFallback: true,
+        });
         if (validToken) {
           this.token = validToken;
+        } else if (forceRefresh || getAccessTokenExpiryInfo(this.token).isExpired) {
+          // Do not reuse a rejected or expired token in an infinite 1006/401 reconnect loop.
+          this.token = "";
         }
         const updatedExpiry = getAccessTokenExpiryInfo(this.token);
         this.reconnectController.setAuthMetadata(
-          this.token?.startsWith("sora_dev_") ? "fallback_device_token" : "valid",
+          this.token?.startsWith("sora_dev_") ? "fallback_device_token" : this.token ? "valid" : "unauthenticated",
           updatedExpiry.expiresInSec
         );
       } catch {
@@ -510,7 +519,8 @@ export class MyraAudioSession {
       const err = "REMOTE_AUTH_REQUIRED: Non-localhost connections must authenticate via /remote-live with a paired device token.";
       console.warn(`[Myraa Audio] ${err}`);
       this.reconnectController.setAuthMetadata("unauthenticated", null);
-      this.reconnectController.transitionTo("FAILED", "CLOSED");
+      this.reconnectController.triggerTerminalSecurityStop("AUTH_EXPIRED", err);
+      this.onAuthInvalid?.(err);
       this.onError(err);
       this._cleanupAudio();
       this.isActivated = false;

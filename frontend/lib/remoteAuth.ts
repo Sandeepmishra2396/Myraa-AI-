@@ -22,6 +22,8 @@ export interface RefreshResult {
   success: boolean;
   session?: StoredRemoteSession;
   error?: string;
+  status?: number;
+  authInvalid?: boolean;
 }
 
 export interface TokenExpiryMetadata {
@@ -126,6 +128,7 @@ export function getAccessTokenExpiryInfo(
 export async function refreshRemoteSession(
   session: StoredRemoteSession,
   onUpdate?: (updated: StoredRemoteSession) => void,
+  options?: { allowCookieFallback?: boolean },
 ): Promise<RefreshResult> {
   const inMemRefresh = getRefreshToken();
   const inMemDevice = getDeviceToken();
@@ -135,7 +138,8 @@ export async function refreshRemoteSession(
     token: session.token || inMemDevice || session.token,
   };
 
-  if (!latestSession.refreshToken && !latestSession.token) {
+  const allowCookieFallback = Boolean(options?.allowCookieFallback);
+  if (!allowCookieFallback && !latestSession.refreshToken && !latestSession.token) {
     return { success: false, error: "No refresh token or device token available." };
   }
 
@@ -150,19 +154,26 @@ export async function refreshRemoteSession(
 
   const performRefresh = async (): Promise<RefreshResult> => {
     try {
+      const payload: Record<string, string> = {};
+      if (latestSession.refreshToken) payload.refreshToken = latestSession.refreshToken;
+      if (latestSession.token) payload.deviceToken = latestSession.token;
+
       const res = await fetch("/api/remote/token/refresh", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          refreshToken: latestSession.refreshToken,
-          deviceToken: latestSession.token,
-        }),
+        body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        return { success: false, error: data.error || `Refresh failed with HTTP ${res.status}` };
+        const authInvalid = res.status === 400 || res.status === 401 || res.status === 403;
+        return {
+          success: false,
+          error: data.error || `Refresh failed with HTTP ${res.status}`,
+          status: res.status,
+          authInvalid,
+        };
       }
 
       const updated: StoredRemoteSession = {
@@ -285,6 +296,7 @@ export async function authenticatedRemoteFetch(
 export interface GetValidWsTokenOptions {
   forceRefresh?: boolean;
   safetyWindowSec?: number;
+  allowCookieFallback?: boolean;
 }
 
 /**
@@ -314,6 +326,7 @@ export async function getValidRemoteWsToken(
 
   const safetyWindowSec = options?.safetyWindowSec ?? ACCESS_TOKEN_SAFETY_WINDOW_SEC;
   const forceRefresh = Boolean(options?.forceRefresh);
+  const allowCookieFallback = Boolean(options?.allowCookieFallback || meta?.deviceId);
 
   // 1. Check if accessToken is present, valid, and outside the proactive expiry window
   const expiryInfo = getAccessTokenExpiryInfo(sess.accessToken, safetyWindowSec);
@@ -322,10 +335,13 @@ export async function getValidRemoteWsToken(
   }
 
   // 2. Token is expired, expiring soon, missing, or forceRefresh was requested -> refresh
-  if (sess.refreshToken || sess.token) {
-    const refreshRes = await refreshRemoteSession(sess, onUpdate);
+  if (sess.refreshToken || sess.token || allowCookieFallback) {
+    const refreshRes = await refreshRemoteSession(sess, onUpdate, { allowCookieFallback });
     if (refreshRes.success && refreshRes.session?.accessToken) {
       return refreshRes.session.accessToken;
+    }
+    if (refreshRes.authInvalid && !sess.token) {
+      return null;
     }
   }
 

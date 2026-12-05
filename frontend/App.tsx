@@ -33,11 +33,22 @@ import {
   Check,
   Bot,
   MoreVertical,
-  ChevronDown,
-  ChevronUp,
   PanelRight,
   Sun,
   Moon,
+  Layers,
+  Folder,
+  Code2,
+  Target,
+  AppWindow,
+  Activity,
+  Pencil,
+  Clock,
+  BarChart2,
+  Link2,
+  Zap,
+  History as HistoryIcon,
+  Trash2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Memory, MemoryCategory } from "./lib/memoryTypes";
@@ -56,7 +67,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MyraaSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from "./lib/settingsStore";
 import { MyraaWakeWordDetector } from "./lib/wakeWord";
 import { CloudPairingModal, StoredRemoteSession, STORAGE_KEY } from "./components/remote/CloudPairingModal";
-import { authenticatedRemoteFetch, getAccessTokenExpiryInfo } from "./lib/remoteAuth";
+import { authenticatedRemoteFetch, getAccessTokenExpiryInfo, refreshRemoteSession } from "./lib/remoteAuth";
 import { ProductionControlHubModal } from "./components/ux/ProductionUxPanels";
 import { RuntimeStatusIndicator } from "./components/ux/RuntimeStatusIndicator";
 import {
@@ -125,10 +136,27 @@ export default function App() {
     purgeUnsafeStorage();
 
     const initSession = async () => {
-      if (remoteSession?.accessToken) {
-        const expiry = getAccessTokenExpiryInfo(remoteSession);
-        if (!expiry.isExpired) return;
+      if (isRemoteHost) {
+        // On deployed/remote hosts, NEVER mint a desktop_local operator session (it clobbers
+        // paired remote cookies and fails /remote-live auth with 401/1006). Instead, try to
+        // restore the paired remote session from HttpOnly cookies if metadata exists.
+        if (!remoteSession) return;
+        const existingExpiry = getAccessTokenExpiryInfo(remoteSession);
+        if (remoteSession.accessToken && !existingExpiry.isExpired) return;
+
+        const refreshed = await refreshRemoteSession(
+          remoteSession,
+          (updated) => setRemoteSession(updated),
+          { allowCookieFallback: true },
+        );
+        if (!refreshed.success && refreshed.authInvalid) {
+          clearAuthTokens();
+          clearSessionMetadata();
+          setRemoteSession(null);
+        }
+        return;
       }
+
       const memToken = operatorToken || getAccessToken();
       if (memToken) {
         const expiry = getAccessTokenExpiryInfo(memToken);
@@ -244,6 +272,9 @@ export default function App() {
   useEffect(() => {
     let timer: any;
     const fetchMultimodalStatus = async () => {
+      if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) {
+        return;
+      }
       const doFetch = async (url: string): Promise<Response> => {
         if (isRemoteHost && remoteSession) {
           const { response } = await authenticatedRemoteFetch(url, {}, remoteSession, setRemoteSession);
@@ -366,6 +397,7 @@ export default function App() {
       // Highly compressed JPEG standard is optimized and preserves details perfectly
       const dataUrl = canvas.toDataURL("image/jpeg", 0.55);
       const base64 = dataUrl.split(",")[1];
+      setLiveContext((prev) => ({ ...prev, lastScreenUpdateAt: Date.now() }));
 
       if (sessionRef.current && stateRef.current !== "disconnected") {
         sessionRef.current.sendVideoFrame(base64);
@@ -743,7 +775,31 @@ export default function App() {
             setMemories(data);
           }
         } else if (res.status === 401 && !cancelled) {
-          // If 401 occurs, auto-refresh operator session from backend
+          if (isRemoteHost) {
+            if (remoteSession) {
+              const refreshed = await refreshRemoteSession(
+                remoteSession,
+                (updated) => { if (!cancelled) setRemoteSession(updated); },
+                { allowCookieFallback: true },
+              );
+              if (refreshed.success && refreshed.session?.accessToken && !cancelled) {
+                const retryRes = await fetch("/api/memories", {
+                  credentials: "same-origin",
+                  headers: { Authorization: `Bearer ${refreshed.session.accessToken}` },
+                });
+                if (retryRes.ok && !cancelled) {
+                  const retryData = await retryRes.json();
+                  if (Array.isArray(retryData)) setMemories(retryData);
+                }
+              } else if (refreshed.authInvalid && !cancelled) {
+                clearAuthTokens();
+                clearSessionMetadata();
+                setRemoteSession(null);
+              }
+            }
+            return;
+          }
+          // If 401 occurs on localhost, auto-refresh operator session from backend
           try {
             clearAuthTokens();
             const sessRes = await fetch("/api/security/session", {
@@ -890,6 +946,12 @@ export default function App() {
     sessionRef.current = new MyraAudioSession({
       token: remoteSession?.accessToken || remoteSession?.token,
       onSessionUpdate: (updated) => setRemoteSession(updated),
+      onAuthInvalid: () => {
+        clearAuthTokens();
+        clearSessionMetadata();
+        setRemoteSession(null);
+        setReconnectStatus(null);
+      },
       onStateChange: (newState) => {
         setState(newState);
         if (newState === "disconnected") {
@@ -1309,8 +1371,56 @@ export default function App() {
     }
   }, [themeMode]);
 
-  // Compact Context Card detailed accordion toggle state
-  const [showDetailedContext, setShowDetailedContext] = useState<boolean>(false);
+  const formatAppName = (raw?: string | null): string => {
+    if (!raw) return "MYRAA";
+    const lower = raw.trim().toLowerCase();
+    const map: Record<string, string> = {
+      chrome: "Chrome",
+      brave: "Brave",
+      msedge: "Microsoft Edge",
+      firefox: "Firefox",
+      code: "VS Code",
+      cursor: "Cursor",
+      electron: "MYRAA Desktop",
+      powershell: "PowerShell",
+      pwsh: "PowerShell",
+      wt: "Windows Terminal",
+      windowsterminal: "Windows Terminal",
+      explorer: "File Explorer",
+    };
+    if (map[lower]) return map[lower];
+    return raw.trim().charAt(0).toUpperCase() + raw.trim().slice(1);
+  };
+
+  const detectClientAppName = (): string => {
+    if (typeof navigator === "undefined") return "MYRAA";
+    const ua = navigator.userAgent || "";
+    if (/electron/i.test(ua)) return "MYRAA Desktop";
+    if (/edg\//i.test(ua)) return "Microsoft Edge";
+    if (/brave/i.test(ua) || Boolean((navigator as any).brave)) return "Brave";
+    if (/firefox/i.test(ua)) return "Firefox";
+    if (/chrome/i.test(ua)) return "Chrome";
+    if (/safari/i.test(ua)) return "Safari";
+    return "MYRAA Web";
+  };
+
+  const detectClientWindowTitle = (): string => {
+    if (typeof document !== "undefined" && document.title) {
+      return document.title;
+    }
+    return "MYRAA";
+  };
+
+  // Live Context pause, refresh & timeline states
+  const [isContextPaused, setIsContextPaused] = useState<boolean>(false);
+  const [isContextRefreshing, setIsContextRefreshing] = useState<boolean>(false);
+  const [hasContextSynced, setHasContextSynced] = useState<boolean>(false);
+  const [contextClearedByUser, setContextClearedByUser] = useState<boolean>(false);
+  const [recentContextEvents, setRecentContextEvents] = useState<string[]>([]);
+  const [, setContextAgeTick] = useState<number>(0);
+  const hasContextSyncedRef = useRef<boolean>(false);
+  const contextClearedByUserRef = useRef<boolean>(false);
+  const prevLiveContextRef = useRef<{ app: string; file: string; window: string } | null>(null);
 
   // 4. MYRAA CORE Architecture Status Popover State
   const [showCoreStatus, setShowCoreStatus] = useState<boolean>(false);
@@ -1330,20 +1440,30 @@ export default function App() {
     };
   }, [showCoreStatus]);
 
-  // 7. Phase 19 Live Context Fusion State
+  // 7. Phase 19 Live Context Fusion State (live-populated, no demo placeholders)
   const [liveContext, setLiveContext] = useState<{
     app: string;
     project: string;
     file: string;
     task: string;
+    window: string;
+    activity: string;
     confidence: string;
-  }>({
-    app: "Chrome",
+    activeSources: number;
+    fusionLatencyMs: number | null;
+    lastScreenUpdateAt: number;
+  }>(() => ({
+    app: detectClientAppName(),
     project: "Myraa AI",
-    file: "frontend/App.tsx",
-    task: "UI redesign",
-    confidence: "94% • HIGH",
-  });
+    file: "",
+    task: "",
+    window: detectClientWindowTitle(),
+    activity: "",
+    confidence: "Syncing...",
+    activeSources: 0,
+    fusionLatencyMs: null,
+    lastScreenUpdateAt: 0,
+  }));
 
   // 8. Security Indicator & Security Center Popover State
   const [showSecurityCenter, setShowSecurityCenter] = useState<boolean>(false);
@@ -1370,49 +1490,210 @@ export default function App() {
     };
   }, [showSecurityCenter]);
 
+  const syncLiveContext = async (manualRefresh = false) => {
+    if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) {
+      return;
+    }
+    if (manualRefresh) {
+      setIsContextRefreshing(true);
+      contextClearedByUserRef.current = false;
+      setContextClearedByUser(false);
+    }
+    const startedAt = performance.now();
+    try {
+      const doFetch = async (url: string, opts?: any): Promise<Response> => {
+        if (isRemoteHost && remoteSession) {
+          const { response } = await authenticatedRemoteFetch(url, opts || {}, remoteSession, setRemoteSession);
+          return response;
+        }
+        return fetch(url, { ...opts, headers: { "Content-Type": "application/json", ...getAuthHeaders() } });
+      };
+
+      const res = await doFetch("/api/context/unified", {
+        method: "POST",
+        body: JSON.stringify({ contextId: "ctx_dashboard_sync" }),
+      });
+      if (res.ok) {
+        const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+        const data = await res.json();
+        if (data.ok && data.unifiedContext) {
+          const ctx = data.unifiedContext;
+          const formatProject = (p: string | null | undefined): string => {
+            if (!p) return "Myraa AI";
+            const name = p.split(/[\/\\]/).pop() || p;
+            if (/^sora(\s*ai)?$/i.test(name.trim())) return "Myraa AI";
+            return name.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa");
+          };
+
+          const nextApp = ctx.currentApplication
+            ? formatAppName(ctx.currentApplication)
+            : ctx.activeWindow?.processName && ctx.activeWindow.processName !== "explorer"
+            ? formatAppName(ctx.activeWindow.processName)
+            : detectClientAppName();
+
+          const nextWindow = ctx.activeWindow?.isSensitive
+            ? "Protected Window"
+            : ctx.activeWindow?.title && ctx.activeWindow.title !== "Desktop"
+            ? ctx.activeWindow.title
+            : detectClientWindowTitle();
+
+          const nextFile = ctx.currentFile || "";
+          const resolvedTask =
+            typeof ctx.currentTask === "string"
+              ? ctx.currentTask
+              : ctx.currentTask?.goal ||
+                ctx.currentTask?.currentStep?.description ||
+                (Array.isArray(ctx.taskHistory)
+                  ? ctx.taskHistory.find((t: any) => t?.status === "active")?.goal
+                  : "") ||
+                "";
+
+          const latestAction =
+            Array.isArray(ctx.recentActions) && ctx.recentActions.length > 0 ? ctx.recentActions[0] : null;
+          const derivedActivity = latestAction
+            ? `${latestAction.toolName}: ${latestAction.target || latestAction.intent}`
+            : nextWindow
+            ? `Focused on ${nextWindow}`
+            : "Monitoring workspace context";
+
+          const provenanceScores: number[] = Array.isArray(ctx.provenanceChain)
+            ? ctx.provenanceChain.map((p: any) => Number(p?.confidence || 0)).filter((c: number) => c > 0)
+            : [];
+          const avgConfidencePct =
+            provenanceScores.length > 0
+              ? Math.round((provenanceScores.reduce((a, b) => a + b, 0) / provenanceScores.length) * 100)
+              : null;
+          const sourceCount = ctx.freshnessSummary ? Object.keys(ctx.freshnessSummary).length : 0;
+          const backendScreenTs = Number(ctx.visualContext?.timestamp || 0);
+
+          const alreadySynced = hasContextSyncedRef.current;
+          const prevSnap = prevLiveContextRef.current;
+          const appChanged = Boolean(alreadySynced && prevSnap && nextApp !== prevSnap.app);
+          const fileChanged = Boolean(alreadySynced && prevSnap && nextFile && nextFile !== prevSnap.file);
+          const windowChanged = Boolean(alreadySynced && prevSnap && nextWindow !== prevSnap.window);
+
+          const eventsToAdd: string[] = [];
+          if (!alreadySynced) {
+            if (Array.isArray(ctx.recentActions)) {
+              ctx.recentActions.slice(0, 3).forEach((a: any) => {
+                const label = `${a.toolName}: ${a.target || a.intent}`;
+                if (label && !eventsToAdd.includes(label)) eventsToAdd.push(label);
+              });
+            }
+            if (eventsToAdd.length === 0) {
+              if (nextWindow) eventsToAdd.push(`Active: ${nextWindow}`);
+              if (nextFile) eventsToAdd.push(`Opened ${nextFile}`);
+            }
+          } else {
+            if (appChanged) eventsToAdd.push(`Switched to ${nextApp}`);
+            else if (windowChanged) eventsToAdd.push(`Focused ${nextWindow}`);
+            if (fileChanged) eventsToAdd.push(`Opened ${nextFile}`);
+            if (manualRefresh) eventsToAdd.push("Context synced");
+          }
+
+          if (eventsToAdd.length > 0) {
+            const shouldUnblockClear = manualRefresh || appChanged || fileChanged || windowChanged;
+            if (shouldUnblockClear && contextClearedByUserRef.current) {
+              contextClearedByUserRef.current = false;
+              setContextClearedByUser(false);
+            }
+            if (!contextClearedByUserRef.current || shouldUnblockClear) {
+              setRecentContextEvents((curr) => {
+                const merged = [...eventsToAdd, ...curr.filter((e) => !eventsToAdd.includes(e))];
+                return merged.slice(0, 4);
+              });
+            }
+          }
+
+          prevLiveContextRef.current = { app: nextApp, file: nextFile, window: nextWindow };
+          hasContextSyncedRef.current = true;
+          setHasContextSynced(true);
+
+          setLiveContext((prev) => ({
+            ...prev,
+            app: nextApp,
+            project: formatProject(ctx.currentProject),
+            file: nextFile,
+            task: resolvedTask,
+            window: nextWindow,
+            activity: derivedActivity,
+            confidence:
+              avgConfidencePct !== null
+                ? `${avgConfidencePct}% • ${avgConfidencePct >= 80 ? "High" : avgConfidencePct >= 50 ? "Medium" : "Low"}`
+                : prev.confidence,
+            activeSources: sourceCount,
+            fusionLatencyMs: latencyMs,
+            lastScreenUpdateAt:
+              backendScreenTs > prev.lastScreenUpdateAt ? backendScreenTs : prev.lastScreenUpdateAt,
+          }));
+        }
+      } else if (manualRefresh) {
+        setRecentContextEvents((curr) =>
+          ["Context sync attempted", ...curr.filter((e) => e !== "Context sync attempted")].slice(0, 4)
+        );
+      }
+    } catch {
+      if (manualRefresh) {
+        setRecentContextEvents((curr) =>
+          ["Context sync unavailable", ...curr.filter((e) => e !== "Context sync unavailable")].slice(0, 4)
+        );
+      }
+    } finally {
+      if (manualRefresh) setIsContextRefreshing(false);
+    }
+  };
+
   // Sync Phase 19 Live Context from backend
   useEffect(() => {
-    let timer: any;
-    const syncContext = async () => {
-      try {
-        const doFetch = async (url: string, opts?: any): Promise<Response> => {
-          if (isRemoteHost && remoteSession) {
-            const { response } = await authenticatedRemoteFetch(url, opts || {}, remoteSession, setRemoteSession);
-            return response;
-          }
-          return fetch(url, { ...opts, headers: { "Content-Type": "application/json", ...getAuthHeaders() } });
-        };
-
-        const res = await doFetch("/api/context/unified", {
-          method: "POST",
-          body: JSON.stringify({ contextId: "ctx_dashboard_sync" }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.ok && data.unifiedContext) {
-            const ctx = data.unifiedContext;
-            const formatProject = (p: string | null | undefined): string => {
-              if (!p) return "Myraa AI";
-              const name = p.split(/[\/\\]/).pop() || p;
-              if (/^sora(\s*ai)?$/i.test(name.trim())) return "Myraa AI";
-              return name.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa");
-            };
-            setLiveContext((prev) => ({
-              ...prev,
-              app: ctx.currentApplication || prev.app,
-              project: formatProject(ctx.currentProject) || prev.project,
-              file: ctx.currentFile || prev.file,
-              task: ctx.currentTask || prev.task,
-            }));
-          }
-        }
-      } catch {}
-    };
-
-    syncContext();
-    timer = setInterval(syncContext, 15000);
+    if (isContextPaused) return;
+    syncLiveContext(false);
+    const timer = setInterval(() => syncLiveContext(false), 15000);
     return () => clearInterval(timer);
-  }, [remoteSession, isRemoteHost]);
+  }, [remoteSession, isRemoteHost, isContextPaused]);
+
+  // Keep relative "Last Screen Update" label ticking smoothly only when a capture exists
+  useEffect(() => {
+    if (liveContext.lastScreenUpdateAt <= 0 || isContextPaused) return;
+    const tickTimer = setInterval(() => setContextAgeTick((t) => t + 1), 1000);
+    return () => clearInterval(tickTimer);
+  }, [liveContext.lastScreenUpdateAt, isContextPaused]);
+
+  const formatLastContextUpdate = (timestamp: number): string => {
+    if (!timestamp || timestamp <= 0) return "No capture yet";
+    const diffSec = Math.max(1, Math.floor((Date.now() - timestamp) / 1000));
+    if (diffSec < 60) return `${diffSec} sec ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} min ago`;
+    return `${Math.floor(diffMin / 60)} hr ago`;
+  };
+
+  const resolvedCurrentTask =
+    liveContext.task ||
+    (state === "connected" || state === "speaking" || state === "listening"
+      ? "Live voice session"
+      : showAgentWorkspace
+      ? "Agent workspace"
+      : showResearchWorkspace
+      ? "Research workspace"
+      : showProjectsDashboard
+      ? "Project inspection"
+      : showMemoryDashboard
+      ? "Memory management"
+      : showChat
+      ? "Chat conversation"
+      : "Idle — ready");
+
+  const resolvedCurrentActivity = contextClearedByUser
+    ? "Context cleared — awaiting signals"
+    : lastCodeChange
+    ? `Editing ${lastCodeChange.filePath.split(/[\\/]/).pop()} (${lastCodeChange.summary})`
+    : isScreenSharing && !isScreenSharingPaused
+    ? "Streaming live screen vision"
+    : continuousScreenEnabled
+    ? "Continuous screen perception active"
+    : state === "connected"
+    ? "Voice session active"
+    : liveContext.activity || (liveContext.window ? `Focused on ${liveContext.window}` : "Monitoring live context");
 
   // 6. Phase 21 Proactive AI Card state & anti-spam cooldown management
   const [proactiveCard, setProactiveCard] = useState<{
@@ -1428,6 +1709,7 @@ export default function App() {
   useEffect(() => {
     let timer: any;
     const fetchPendingProactive = async () => {
+      if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) return;
       if (Date.now() < proactiveCooldownUntilRef.current) return;
       if (proactiveCard) return;
 
@@ -2253,131 +2535,319 @@ export default function App() {
 
         </div>
 
-        {/* RIGHT COLUMN: COMPACT CONTEXT CARD (Neural Glass OS) */}
+        {/* RIGHT COLUMN: LIVE CONTEXT PANEL (Neural Glass OS) */}
         {showLiveContext && (
           <div
-            className="hidden md:flex md:col-span-3 h-full flex-col justify-between neural-glass-panel rounded-2xl p-4 overflow-y-auto transition-all duration-300"
+            className="hidden md:flex md:col-span-3 h-full flex-col justify-between neural-glass-panel rounded-2xl p-3.5 overflow-y-auto transition-all duration-300"
+            data-testid="live-context-panel"
           >
-              <div className="space-y-3.5">
-                <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-[#202938]/70">
-                  <div className="flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shadow-[0_0_6px_#10B981] animate-pulse" />
-                    <span className="text-[11px] font-mono font-bold tracking-widest text-slate-900 dark:text-[#F4F7FB] uppercase">
-                      LIVE CONTEXT
+            <div className="space-y-3">
+              {/* Panel Header */}
+              <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-[#202938]/70">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      isContextPaused
+                        ? "bg-amber-500 shadow-[0_0_6px_#F59E0B]"
+                        : "bg-[#10B981] shadow-[0_0_6px_#10B981] animate-pulse"
+                    }`}
+                  />
+                  <span className="text-xs font-semibold tracking-wide text-slate-900 dark:text-[#F4F7FB]">
+                    Live Context
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border ${
+                    isContextPaused
+                      ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/30"
+                      : "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
+                  }`}
+                >
+                  {isContextPaused ? "PAUSED" : "LIVE"}
+                </span>
+              </div>
+
+              {/* 1. Current Session */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                  <Layers size={13} />
+                  <span>Current Session</span>
+                </div>
+
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
+                      <Monitor size={12} />
+                      <span>Current App</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-semibold text-slate-900 dark:text-[#F4F7FB] truncate">{liveContext.app}</span>
+                      <span
+                        className={`text-[9px] font-mono font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                          isContextPaused
+                            ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
+                            : "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
+                        }`}
+                      >
+                        {isContextPaused ? "PAUSED" : "ACTIVE"}
+                      </span>
                     </span>
                   </div>
-                  <button
-                    onClick={() => setShowDetailedContext(!showDetailedContext)}
-                    className="flex items-center gap-1 text-[10px] font-mono text-slate-600 hover:text-[#0284C7] dark:text-[#8994A6] dark:hover:text-[#00F0FF] transition cursor-pointer bg-slate-100 dark:bg-[#111722] px-2 py-0.5 rounded-lg border border-slate-200 dark:border-[#202938] hover:border-[#0284C7]/40"
-                    title={showDetailedContext ? "Collapse detailed telemetry" : "Expand detailed telemetry"}
-                    data-testid="toggle-detailed-context-btn"
-                  >
-                    <span>{showDetailedContext ? "LESS" : "MORE"}</span>
-                    {showDetailedContext ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-                  </button>
-                </div>
 
-                {/* The 5 Core Items Prominently Displayed on Home Screen */}
-                <div className="space-y-3 text-xs">
-                  {/* 1. Current App */}
-                  <div>
-                    <div className="text-[10px] font-mono font-semibold text-slate-500 dark:text-[#8994A6] uppercase tracking-wider">
-                      CURRENT APP
-                    </div>
-                    <div className="text-sm font-semibold text-slate-900 dark:text-[#F4F7FB] mt-0.5 flex items-center justify-between">
-                      <span>{liveContext.app}</span>
-                      <span className="text-[9px] font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">ACTIVE</span>
-                    </div>
-                  </div>
-
-                  {/* 2. Current Project */}
-                  <div>
-                    <div className="text-[10px] font-mono font-semibold text-slate-500 dark:text-[#8994A6] uppercase tracking-wider">
-                      CURRENT PROJECT
-                    </div>
-                    <div className="text-sm font-semibold text-slate-900 dark:text-[#F4F7FB] mt-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
+                      <Folder size={12} />
+                      <span>Current Project</span>
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-[#F4F7FB] truncate">
                       {liveContext.project?.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa") || "Myraa AI"}
-                    </div>
+                    </span>
                   </div>
 
-                  {/* 3. Current File */}
-                  <div>
-                    <div className="text-[10px] font-mono font-semibold text-slate-500 dark:text-[#8994A6] uppercase tracking-wider">
-                      CURRENT FILE
-                    </div>
-                    <div className="text-xs font-mono text-[#0284C7] dark:text-[#00F0FF] mt-0.5 truncate font-medium" title={lastCodeChange?.filePath || liveContext.file}>
-                      {lastCodeChange?.filePath || liveContext.file}
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
+                      <Code2 size={12} />
+                      <span>Current File</span>
+                    </span>
+                    <span
+                      className={`font-mono truncate font-medium ${
+                        lastCodeChange?.filePath || liveContext.file
+                          ? "text-[#0284C7] dark:text-[#38BDF8]"
+                          : "text-slate-400 dark:text-[#64748B] italic"
+                      }`}
+                      title={lastCodeChange?.filePath || liveContext.file || "No active file"}
+                    >
+                      {lastCodeChange?.filePath || liveContext.file || "No active file"}
+                    </span>
                   </div>
 
-                  {/* 4. Current Task */}
-                  <div>
-                    <div className="text-[10px] font-mono font-semibold text-slate-500 dark:text-[#8994A6] uppercase tracking-wider">
-                      CURRENT TASK
-                    </div>
-                    <div className="text-xs font-medium text-slate-900 dark:text-[#F4F7FB] mt-0.5">
-                      {liveContext.task}
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
+                      <Target size={12} />
+                      <span>Current Task</span>
+                    </span>
+                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB] truncate">
+                      {resolvedCurrentTask}
+                    </span>
                   </div>
 
-                  {/* 5. Confidence */}
-                  <div className="pt-2 border-t border-slate-200 dark:border-[#202938]/60">
-                    <div className="text-[10px] font-mono font-semibold text-slate-500 dark:text-[#8994A6] uppercase tracking-wider">
-                      CONFIDENCE
-                    </div>
-                    <div className="text-sm font-mono font-bold text-emerald-600 dark:text-[#10B981] mt-0.5 flex items-center gap-1.5">
-                      <span>{liveContext.confidence}</span>
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
+                      <AppWindow size={12} />
+                      <span>Current Window</span>
+                    </span>
+                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB] truncate" title={liveContext.window}>
+                      {liveContext.window}
+                    </span>
                   </div>
                 </div>
+              </div>
 
-                {/* Expandable detailed context accordion */}
-                <AnimatePresence>
-                  {showDetailedContext && (
-                    <motion.div
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: "auto" }}
-                      exit={{ opacity: 0, height: 0 }}
-                      transition={{ duration: 0.2 }}
-                      className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-2.5 overflow-hidden text-xs font-mono"
+              {/* 2. Current Activity */}
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                  <Activity size={13} />
+                  <span>Current Activity</span>
+                </div>
+                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-sky-50/70 dark:bg-[#0F172A]/85 border border-sky-200 dark:border-[#1E3A5F]/70 text-[11px] text-slate-800 dark:text-[#E2E8F0]">
+                  <Pencil size={12} className="text-slate-500 dark:text-[#8994A6] shrink-0" />
+                  <span className="truncate" title={resolvedCurrentActivity}>
+                    {resolvedCurrentActivity}
+                  </span>
+                </div>
+              </div>
+
+              {/* 3. Perception */}
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                  <Eye size={13} />
+                  <span>Perception</span>
+                </div>
+
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                      <Monitor size={12} />
+                      <span>Screen Perception</span>
+                    </span>
+                    <span
+                      className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
+                        isContextPaused
+                          ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
+                          : continuousScreenEnabled || isScreenSharing
+                          ? "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
+                          : "text-slate-600 dark:text-[#8994A6] bg-slate-100 dark:bg-[#111722] border-slate-200 dark:border-[#202938]"
+                      }`}
                     >
-                      <div className="flex items-center justify-between text-slate-600 dark:text-[#8994A6]">
-                        <span>Screen Perception</span>
-                        <span className={continuousScreenEnabled || isScreenSharing ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-slate-500 dark:text-[#8994A6]"}>
-                          {continuousScreenEnabled || isScreenSharing ? "ACTIVE (OCR)" : "STANDBY"}
-                        </span>
-                      </div>
+                      {isContextPaused
+                        ? "Paused"
+                        : continuousScreenEnabled || isScreenSharing
+                        ? "Active"
+                        : "Standby"}
+                    </span>
+                  </div>
 
-                      <div className="flex items-center justify-between text-slate-600 dark:text-[#8994A6]">
-                        <span>Fusion Latency</span>
-                        <span className="text-[#0284C7] dark:text-[#00F0FF] font-medium">~180ms</span>
-                      </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                      <Clock size={12} />
+                      <span>Last Screen Update</span>
+                    </span>
+                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB]">
+                      {formatLastContextUpdate(liveContext.lastScreenUpdateAt)}
+                    </span>
+                  </div>
 
-                      <div className="flex items-center justify-between text-slate-600 dark:text-[#8994A6]">
-                        <span>Unified Sources</span>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">12 Connected</span>
-                      </div>
-
-                      {lastCodeChange && (
-                        <div className="mt-2 p-2 rounded-xl bg-slate-100 dark:bg-[#111722] border border-slate-200 dark:border-[#202938] space-y-1">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-slate-600 dark:text-[#8994A6]">DIFF LINES</span>
-                            <span className="text-amber-600 dark:text-amber-400 font-bold">+{lastCodeChange.linesChanged}</span>
-                          </div>
-                          <p className="text-[10px] text-slate-600 dark:text-[#8994A6] truncate">{lastCodeChange.summary}</p>
-                        </div>
-                      )}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                        <BarChart2 size={12} />
+                        <span>Context Confidence</span>
+                      </span>
+                      <span className="font-semibold text-emerald-600 dark:text-[#10B981]">
+                        {liveContext.confidence}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-[#64748B] mt-1 pl-4 leading-snug">
+                      Based on active app, project file, and current task signals.
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
-                <span>CONTEXT FUSION</span>
-                <span className="text-emerald-600 dark:text-emerald-400 font-medium">ACTIVE · SYNCD</span>
+              {/* 4. Context Sources */}
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                  <Layers size={13} />
+                  <span>Context Sources</span>
+                </div>
+
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                      <Link2 size={12} />
+                      <span>Active Sources</span>
+                    </span>
+                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                      {hasContextSynced ? `${liveContext.activeSources} Connected` : "Syncing..."}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                      <Zap size={12} />
+                      <span>Fusion Latency</span>
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-[#F4F7FB]">
+                      {liveContext.fusionLatencyMs !== null ? `~${liveContext.fusionLatencyMs} ms` : "—"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
+                      <RefreshCw size={12} />
+                      <span>Context Fusion</span>
+                    </span>
+                    <span
+                      className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
+                        isContextPaused
+                          ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
+                          : hasContextSynced
+                          ? "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
+                          : "text-sky-700 dark:text-sky-400 bg-sky-500/10 border-sky-500/25"
+                      }`}
+                    >
+                      {isContextRefreshing
+                        ? "Syncing"
+                        : isContextPaused
+                        ? "Paused"
+                        : hasContextSynced
+                        ? "Synced"
+                        : "Connecting"}
+                    </span>
+                  </div>
+                </div>
               </div>
+
+              {/* 5. Recent Context */}
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                  <HistoryIcon size={13} />
+                  <span>Recent Context</span>
+                </div>
+
+                {recentContextEvents.length > 0 ? (
+                  <div className="relative pl-4 space-y-2 text-[11px] text-slate-700 dark:text-[#CBD5E1]">
+                    {recentContextEvents.length > 1 && (
+                      <span className="absolute left-[5px] top-1.5 bottom-1.5 w-px bg-emerald-500/40" />
+                    )}
+                    {recentContextEvents.map((evt, idx) => (
+                      <div key={`${evt}-${idx}`} className="relative flex items-center gap-2">
+                        <span className="absolute -left-[14px] w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_5px_#10B981]" />
+                        <span className="truncate">{evt}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400 dark:text-[#64748B] italic pl-1">
+                    No recent context events
+                  </p>
+                )}
+              </div>
+
+              {lastCodeChange && (
+                <div className="p-2 rounded-xl bg-slate-100 dark:bg-[#111722] border border-slate-200 dark:border-[#202938] space-y-1 text-[10px] font-mono">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 dark:text-[#8994A6]">DIFF LINES</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-bold">+{lastCodeChange.linesChanged}</span>
+                  </div>
+                  <p className="text-slate-600 dark:text-[#8994A6] truncate">{lastCodeChange.summary}</p>
+                </div>
+              )}
             </div>
-          )}
+
+            {/* Footer Action Buttons */}
+            <div className="pt-3 mt-3 border-t border-slate-200 dark:border-[#202938]/70 flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => {
+                  const nextPaused = !isContextPaused;
+                  setIsContextPaused(nextPaused);
+                  setRecentContextEvents((curr) =>
+                    [nextPaused ? "Context paused" : "Context resumed", ...curr].slice(0, 4)
+                  );
+                }}
+                className="flex-1 min-w-[84px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-slate-200 dark:border-[#202938] bg-slate-100/80 dark:bg-[#111722] text-slate-700 dark:text-[#CBD5E1] hover:border-slate-300 dark:hover:border-slate-600 transition cursor-pointer"
+                data-testid="pause-context-btn"
+              >
+                {isContextPaused ? <Play size={11} /> : <Pause size={11} />}
+                <span className="truncate">{isContextPaused ? "Resume" : "Pause Context"}</span>
+              </button>
+
+              <button
+                onClick={() => syncLiveContext(true)}
+                disabled={isContextRefreshing}
+                className="flex-1 min-w-[92px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-[#0284C7]/40 dark:border-[#3B82F6]/50 bg-sky-50/80 dark:bg-[#0F2942]/80 text-[#0284C7] dark:text-[#60A5FA] hover:bg-sky-100 dark:hover:bg-[#173657] transition cursor-pointer disabled:opacity-60"
+                data-testid="refresh-context-btn"
+              >
+                <RefreshCw size={11} className={isContextRefreshing ? "animate-spin" : ""} />
+                <span className="truncate">Refresh Context</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  setRecentContextEvents([]);
+                  setLastCodeChange(null);
+                  contextClearedByUserRef.current = true;
+                  setContextClearedByUser(true);
+                }}
+                className="flex-1 min-w-[84px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-rose-300/70 dark:border-rose-500/40 bg-rose-50/80 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                data-testid="clear-context-btn"
+              >
+                <Trash2 size={11} />
+                <span className="truncate">Clear Context</span>
+              </button>
+            </div>
+          </div>
+        )}
 
       </main>
 
