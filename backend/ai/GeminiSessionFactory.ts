@@ -2957,6 +2957,7 @@ export interface SessionOptions {
     isClientClosed: boolean;
     geminiRecreateAttempts?: number;
     maxGeminiRecreateAttempts?: number;
+    isRecreateExhausted?: boolean;
     pendingSessionRotation?: string;
     /** SEC-P4-A01: Invoked synchronously at project-switch cutover before old session closes */
     onEpochCutover?: (reason: string) => void;
@@ -3541,7 +3542,9 @@ export class GeminiSessionFactory {
           );
           _logStartup(`GEMINI_LIVE_CONNECTED: model=${liveModel}`);
           _logJson("info", "gemini_live_connected", { model: liveModel, sessionId });
-          flags.geminiRecreateAttempts = 0;
+          if (!flags.onSessionOpen) {
+            flags.geminiRecreateAttempts = 0;
+          }
           const handledByConversationManager = flags.onSessionOpen?.(sessionId, getSession());
           if (!handledByConversationManager) {
             flags.onGeminiStateChange?.("READY", sessionId);

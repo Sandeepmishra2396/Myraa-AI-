@@ -375,6 +375,8 @@ export class ConversationManager {
     const emitConnectedReadyOnce = (forSessionId: string, forEpoch: number) => {
       if (connectedEmittedForSessionId === forSessionId) return;
       connectedEmittedForSessionId = forSessionId;
+      flags.geminiRecreateAttempts = 0;
+      flags.isRecreateExhausted = false;
       currentGeminiState = "READY";
       persistContextSnapshot();
       this._send(clientWs, {
@@ -563,6 +565,7 @@ export class ConversationManager {
       isClientClosed: false,
       geminiRecreateAttempts: 0,
       maxGeminiRecreateAttempts: 3,
+      isRecreateExhausted: false,
       pendingSessionRotation: undefined as string | undefined,
       isCurrentSession: (sid: string) => sid === activeSessionId,
       onEpochCutover: (reason: string) => {
@@ -587,8 +590,10 @@ export class ConversationManager {
         return true;
       },
       onRecreateExhausted: (code: number | undefined, reason: string) => {
+        flags.isRecreateExhausted = true;
         invalidateActiveDrainWorker();
         audioBuffer.clear();
+        session = null;
         currentGeminiState = "CLOSED";
         persistContextSnapshot();
         this._send(clientWs, {
@@ -713,6 +718,7 @@ export class ConversationManager {
         if (msg.type === "recreate_gemini") {
           if (!flags.isClientClosed && clientWs.readyState === 1) {
             flags.geminiRecreateAttempts = 0;
+            flags.isRecreateExhausted = false;
             invalidateActiveDrainWorker();
             currentGeminiState = "RECREATING";
             persistContextSnapshot();
@@ -781,8 +787,8 @@ export class ConversationManager {
               audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
             });
           } else {
-            // If CLOSED, trigger automatic recreation while buffering
-            if (!session && currentGeminiState === "CLOSED" && !inFlightCreatePromise) {
+            // If CLOSED (and not exhausted after repeated upstream failures), trigger automatic recreation while buffering
+            if (!session && currentGeminiState === "CLOSED" && !inFlightCreatePromise && !flags.isRecreateExhausted) {
               currentGeminiState = "RECREATING";
               persistContextSnapshot();
               createOrRotateGeminiSession(true).catch(() => {});
@@ -842,6 +848,8 @@ export class ConversationManager {
           if (session && currentGeminiState === "READY") {
             await sendTextToSession(session);
           } else {
+            flags.isRecreateExhausted = false;
+            flags.geminiRecreateAttempts = 0;
             createOrRotateGeminiSession(true)
               .then(async (recreated) => {
                 if (recreated) await sendTextToSession(recreated);

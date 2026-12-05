@@ -918,7 +918,11 @@ export class MyraAudioSession {
 
       // Handle server-side states
       if (data.type === "status") {
-        console.log("[Myraa WS Status]:", data.status);
+        if (data.reason && (data.status === "connecting_gemini" || data.status === "recreating_gemini")) {
+          console.log("[Myraa WS Status]:", data.status, `(${sanitizeDiagnosticString(data.reason)})`);
+        } else {
+          console.log("[Myraa WS Status]:", data.status);
+        }
         if (data.status === "connecting_gemini") {
           this.reconnectController.setGeminiState("STARTING_GEMINI");
         } else if (data.status === "recreating_gemini") {
@@ -939,6 +943,12 @@ export class MyraAudioSession {
             console.warn("[Myraa WS] Gemini session closed:", data.code, safeReason);
           } else {
             console.log("[Myraa WS] Gemini session closed cleanly:", safeReason);
+          }
+          // If the server exhausted its recreate retries, pause cleanly instead of looping infinitely.
+          if (data.bufferCleared || data.promptRepeat) {
+            this.onError(safeReason || "Gemini Live session could not be restored. Tap Talk to MYRAA to retry.");
+            this.disconnect();
+            return;
           }
           // DECOUPLED ARCHITECTURE:
           // If the MYRAA /remote-live WebSocket is still OPEN, do NOT tear down the
