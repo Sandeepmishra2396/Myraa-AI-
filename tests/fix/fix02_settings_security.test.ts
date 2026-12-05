@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import http from "http";
 import fs from "fs";
+import os from "os";
+import path from "path";
 import { createHttpApp, redactSensitiveSettings } from "../../backend/gateway/HttpGateway.ts";
-import { DesktopSecurityGate } from "../../backend/security/DesktopSecurityGate.ts";
+import { DesktopSecurityGate, desktopSecurityGate } from "../../backend/security/DesktopSecurityGate.ts";
 import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import { dataFile } from "../../backend/server_paths.ts";
 
@@ -253,6 +255,25 @@ describe("FIX-02 — SEC-06 & SEC-07 Security Remediation Verification", () => {
   // 3. SEC-07: Hardcoded Fallback Passcode Removal & Fail-Closed Gate
   // =========================================================================
   describe("3. SEC-07: Removal of Hardcoded Fallback Passcode", () => {
+    let sec07TmpDir = "";
+
+    beforeEach(() => {
+      sec07TmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "myraa_fix02_sec07_"));
+      const isolatedSettingsPath = path.join(sec07TmpDir, "settings.json");
+      vi.spyOn(DesktopSecurityGate.prototype as any, "_getSettingsPath").mockReturnValue(
+        isolatedSettingsPath,
+      );
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      (desktopSecurityGate as any)._loadPasscode();
+      desktopSecurityGate.reset();
+      if (sec07TmpDir && fs.existsSync(sec07TmpDir)) {
+        fs.rmSync(sec07TmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("fails closed when DesktopSecurityGate has no passcode configured", () => {
       const gate = new DesktopSecurityGate();
       expect(gate.isConfigured()).toBe(false);
