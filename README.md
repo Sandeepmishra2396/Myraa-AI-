@@ -18,9 +18,10 @@
 - 🧑‍🎨 **Interactive 3D Holographic Avatar**: Real-time lip-sync, facial expressions, and dynamic visualizer powered by React 19, Three.js, and VRM 3D models.
 - 🖥️ **Native Windows Desktop Agent**: High-performance Python FastAPI service (`127.0.0.1:8765`) enabling deep OS automation — launch apps, manage windows, browse files, and control PC hardware settings.
 - 📱 **Android Companion App**: Native Kotlin & Jetpack Compose mobile companion offering secure device pairing, remote notifications, and mobile voice interaction.
-- 🧠 **Governed Long-Term Memory**: Dual-tier memory architecture (short-term cognitive working memory + SQLite persistent store) with cryptographic human confirmation for all write operations.
+- 🧠 **Governed Long-Term Memory & Knowledge Graph**: 4-tier acyclic memory governance (`GoverningMemoryGate` → `ApprovedMemoryPersistenceAdapter` → `MemoryStore`) backed by atomic file persistence (`memories.json`), encrypted durable approval queue (`memory_approval_queue.enc`), cryptographic HMAC-SHA256 `GovernanceProof` tokens, append-only lifecycle history (`memory_lifecycle_history.jsonl`), multilingual hybrid vector search (`memory_vectors.json` with `gemini-embedding-001` + `deterministic_fallback`), and a scoped Personal Knowledge Graph (`knowledge_graph.json`).
+- 🔍 **Adaptive Context & Quality Engine**: Query understanding (`QueryUnderstandingEngine`), bounded untrusted-delimited assembly (`AdaptiveContextRetriever` with a `592`-char minimum effective security envelope), confidence/freshness scoring, duplicate/conflict classification (`MemoryDeduplicator`), and governed consolidation (`MemoryConsolidationEngine`).
 - 📋 **Autonomous Task Orchestration**: Intelligent planner that decomposes complex instructions into dependency-ordered DAG task graphs with execution verification and automated failure recovery.
-- 🛡️ **Defense-in-Depth Security Pipeline**: Multi-tier fail-closed security pipeline enforcing role-based access control (RBAC), tool execution firewalls, SSRF egress filters, and outbound data loss prevention (DLP).
+- 🛡️ **Defense-in-Depth Security Pipeline**: Multi-tier fail-closed security pipeline enforcing role-based access control (RBAC), step-up authentication for sensitive memory categories (`identity`, `credentials`, `behavior`, `command_pattern`), Electron IPC gating (`IpcSecurityGate.cjs`), LLM/tool rate limiting (`LlmToolRateLimiter`), SSRF egress filters, prompt-injection fencing, and outbound data loss prevention (DLP).
 
 ---
 
@@ -58,15 +59,16 @@
 │             ▼                                                ▼         │
 │  ┌───────────────────────┐                      ┌───────────────────┐  │
 │  │ GoverningMemoryGate   │                      │DesktopSecurityGate│  │
-│  │ (Proposal / Approval) │                      │(SSRF / Path Guard)│  │
+│  │ (Proposal / Proof)    │                      │(SSRF / Path Guard)│  │
 │  └──────────┬────────────┘                      └─────────┬─────────┘  │
 └─────────────┼─────────────────────────────────────────────┼────────────┘
               │                                             │ HTTP (Local)
               ▼                                             ▼
-┌───────────────────────────┐                 ┌──────────────────────────┐
-│  SQLite Memory & Storage  │                 │  Python Desktop Agent    │
-│  (Cognitive & Long-Term)  │                 │  (FastAPI on Port 8765)  │
-└───────────────────────────┘                 └──────────────────────────┘
+┌────────────────────────────────────┐        ┌──────────────────────────┐
+│  Governed Memory & Knowledge Graph │        │  Python Desktop Agent    │
+│  memories.json · memory_vectors    │        │  (FastAPI on Port 8765)  │
+│  lifecycle_history · KG sidecar    │        └──────────────────────────┘
+└────────────────────────────────────┘
 ```
 
 ---
@@ -161,11 +163,11 @@ The Android companion application provides mobile continuity:
 
 MYRAA is built with strict privacy and security guarantees:
 
-- **Fail-Closed Security Pipeline**: Every tool execution passes through 6 sequential verification barriers.
+- **Fail-Closed Security Pipeline**: Every tool execution passes through 6 sequential verification barriers plus per-session rate limiting (`LlmToolRateLimiter`) and hardened Electron IPC boundaries (`electron/IpcSecurityGate.cjs`).
 - **Emergency Stop Killswitch**: Instantly aborts all active planner tasks, browser runs, and background agents fail-closed.
-- **Human-in-the-Loop Memory Governance**: Long-term memories cannot be updated, inserted, or deleted without explicit operator authorization.
-- **Data Loss Prevention (DLP)**: Outbound LLM text and tool responses are actively filtered to prevent leakage of credentials, bearer tokens, or personal identifiers.
-- **Zero Hardcoded Secrets**: All secrets and credentials are loaded dynamically from environment variables and strictly excluded from version control.
+- **Human-in-the-Loop Memory Governance**: Long-term memories cannot be updated, inserted, merged, or deleted without explicit operator authorization via `GoverningMemoryGate` (AI self-approval, token replay, and sensitive-category downgrades fail closed; managed in UI via `MemoryApprovalDashboard`).
+- **Data Loss Prevention (DLP) & Context Fencing**: Outbound LLM text, tool responses, memory ingestions, and assembled context blocks (`AdaptiveContextRetriever`) enforce DLP secret redaction and untrusted-data delimiter fencing.
+- **Zero Hardcoded Secrets**: Encrypted secret/queue storage derives keys dynamically via `DataProtectionService` (`remote_secret.key` / `MYRAA_MASTER_KEY`), and `.env*` / runtime state remain excluded from version control.
 
 ---
 
@@ -174,29 +176,44 @@ MYRAA is built with strict privacy and security guarantees:
 ```text
 MYRAA/
 ├── backend/            # Express + WebSocket core backend, Gemini Live AI session, security pipeline
-│   ├── ai/             # Gemini session factory & 129 tool declarations
-│   ├── companion/      # Mobile companion coordination & memory gate
-│   ├── conversation/   # Duplex audio conversation manager
-│   ├── diagnostics/    # Observability, metrics, and health checks
-│   ├── explainability/ # Execution verification & decision traces
-│   ├── memory/         # SQLite memory store & proposal adapters
+│   ├── ai/             # Gemini session factory & 129 unique tool declarations
+│   ├── brain/          # Cognitive learning coordinator & working memory signals
+│   ├── companion/      # GoverningMemoryGate, durable queue store, & AdaptiveContextRetriever
+│   ├── conversation/   # Duplex audio & turn-based conversation manager
+│   ├── device/         # Cross-device account sync & pairing state management
+│   ├── diagnostics/    # RuntimeObservability, metrics, and health checks
+│   ├── explainability/ # Execution verification, retrieval rationale & decision traces
+│   ├── knowledge/      # Personal Knowledge Graph coordinator, stores, bridges & EmbeddingEngine
+│   ├── memory/         # ApprovedMemoryPersistenceAdapter, MemoryStore (memories.json), dedup, freshness, consolidation & vector index
 │   ├── planner/        # Multi-step DAG task orchestrator & verifier
 │   ├── reminders/      # Scheduled reminder & cron delivery engine
 │   ├── research/       # Autonomous web research & epistemic verification
-│   └── security/       # 6-stage security pipeline, RBAC, DLP, and audit logging
-├── frontend/           # React 19 + Vite desktop and web interface
-│   ├── components/     # UI components (AvatarRenderer, Visualizer, Workspaces)
-│   └── lib/            # Web Audio worklets, settings store, wake word detector
+│   └── security/       # 6-stage security pipeline, RBAC, DLP, containment, rate limits & audit logging
+├── frontend/           # React 19 + Vite Aurora UI interface
+│   ├── components/     # UI components (MemoryDashboard, MemoryApprovalDashboard, AvatarRenderer, Workspaces)
+│   └── lib/            # Secure token store, message security, Web Audio worklets, settings store
 ├── desktop_agent/      # Python FastAPI local OS automation agent (Port 8765)
-├── android/            # Native Android Companion app (Kotlin, Jetpack Compose)
-├── electron/           # Electron desktop wrapper & packaging scripts
+├── android/            # Native Android Companion app (Kotlin, Jetpack Compose, Sync Queue)
+├── electron/           # Electron desktop wrapper, IpcSecurityGate & packaging scripts
 ├── platform/           # Hardware capability abstraction layer
 ├── config/             # Configuration templates (env, build, testing)
-├── docs/               # Technical specifications, architecture designs, and guides
-├── tests/              # Automated unit, integration, and end-to-end test suites
+├── docs/               # Architecture designs & Phase 12/13 verification/benchmark reports (`docs/reports/`)
+├── tests/              # Automated Vitest (unit/integration/e2e) & pytest security suites
 ├── assets/             # Branding icons, 3D avatar assets, audio fixtures
 └── public/             # Static web assets and audio worklet processors
 ```
+
+---
+
+## 🧪 Verification & Benchmarking
+
+All local validation gates are verified post-edit (Phase 12.10.1 closure):
+
+- **TypeScript (`npm run lint`)**: `tsc --noEmit` exits `0` (`0` errors) and preserves `129` unique `LIVE_TOOLS` declarations.
+- **Vitest Regression & Memory Benchmarks (`npm test` / sequential suites)**: `44/44` local regression, benchmark, governance, KG, and security suites (`798/798` tests) pass with `0` failures (`Top-1 = 1.0000`, `Recall@3 = 1.0000`, `MRR = 1.0000`, `nDCG@3 = 1.0000`, `Conflict F1 = 0.8889`, `Dedup F1 = 1.0000`, `Freshness F1 = 1.0000`, `Security Enforcement = 100%`, `0` cross-scope leaks in offline deterministic mode).
+- **Python Desktop Agent Security**: `python -m pytest tests/test_fix01_desktop_security.py tests/test_fix04_filesystem_security.py -q` (`19/19` passed).
+- **Android Companion JVM Suite**: `gradle testDebugUnitTest --offline` (`24/24` passed).
+- Detailed audit and benchmark evidence is documented in [`docs/reports/phase12/`](docs/reports/phase12/) and [`docs/reports/phase13/`](docs/reports/phase13/).
 
 ---
 

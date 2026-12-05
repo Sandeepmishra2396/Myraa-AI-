@@ -10,9 +10,15 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
 } from "./KnowledgeGraphTypes.ts";
+import {
+  isNodeAccessibleInScope,
+  isEdgeAccessibleInScope,
+} from "./KnowledgeGraphTypes.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeEdgeStore, knowledgeEdgeStore } from "./KnowledgeEdgeStore.ts";
 import { KnowledgeEntityResolver, knowledgeEntityResolver } from "./KnowledgeEntityResolver.ts";
@@ -54,9 +60,11 @@ export class KnowledgeGraphContextSelector {
     activeProject?: string;
     activeFile?: string;
     maxChars?: number;
+    scope?: GraphAccessScope;
   }): SubgraphSelectionResult {
     const maxChars = params.maxChars ?? KnowledgeGraphContextSelector.DEFAULT_MAX_CHARS;
     const query = params.queryText.toLowerCase();
+    const effectiveScope: GraphAccessScope | undefined = params.scope;
 
     // 1. Identify anchor nodes from query & context
     const anchorNodeIds = new Set<string>();
@@ -65,13 +73,16 @@ export class KnowledgeGraphContextSelector {
     const resolution = this._entityResolver.resolveEntity(params.queryText, {
       activeProject: params.activeProject,
       activeFile: params.activeFile,
+      scope: effectiveScope,
     });
     if (resolution.matchedNode) {
       anchorNodeIds.add(resolution.matchedNode.id);
     }
 
-    // Search for entities mentioned in query words
-    const allActiveNodes = this._nodeStore.findByStatus("ACTIVE");
+    // Search for entities mentioned in query words within caller scope
+    const allActiveNodes = this._nodeStore
+      .findByStatus("ACTIVE")
+      .filter((n) => isNodeAccessibleInScope(n, effectiveScope));
     for (const node of allActiveNodes) {
       const canon = node.canonicalName.toLowerCase();
       if (canon.length > 2 && query.includes(canon)) {
@@ -85,9 +96,11 @@ export class KnowledgeGraphContextSelector {
       }
     }
 
-    // If context project exists and nothing found yet, anchor on project
+    // If context project exists and nothing found yet, anchor on project within scope
     if (anchorNodeIds.size === 0 && params.activeProject) {
-      const projNodes = this._nodeStore.findByCanonicalName(params.activeProject);
+      const projNodes = this._nodeStore
+        .findByCanonicalName(params.activeProject)
+        .filter((n) => isNodeAccessibleInScope(n, effectiveScope));
       if (projNodes.length > 0) {
         anchorNodeIds.add(projNodes[0].id);
       }
@@ -115,6 +128,7 @@ export class KnowledgeGraphContextSelector {
         direction: "BOTH",
         maxNodes: 15,
         status: "ACTIVE",
+        scope: effectiveScope,
       });
 
       for (const node of traversal.visitedNodes) {
@@ -125,32 +139,114 @@ export class KnowledgeGraphContextSelector {
       }
     }
 
-    // 3. Format formatted relationship statements within char budget
+    // 3. Rank accessible edges by query relevance, epistemology/confidence, recency, and importance
+    const header = "[Personal Knowledge Graph Context]\n";
     const statements: string[] = [];
-    let currentLength = 0;
+    let currentLength = header.length;
 
-    for (const edge of collectedEdges.values()) {
-      const src = collectedNodes.get(edge.sourceNodeId);
-      const tgt = collectedNodes.get(edge.targetNodeId);
+    const resolveNode = (id: string): KnowledgeNode | undefined =>
+      collectedNodes.get(id) ?? this._nodeStore.getNode(id);
+
+    const accessibleEdges = Array.from(collectedEdges.values()).filter((edge) =>
+      isEdgeAccessibleInScope(edge, effectiveScope, resolveNode),
+    );
+
+    const queryTokens = query
+      .split(/[\s,.;:!?()[\]{}"'`]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+    const activeProjLower = params.activeProject?.toLowerCase().trim();
+    const activeFileLower = params.activeFile?.toLowerCase().trim();
+    const nowMs = Date.now();
+
+    const scoredEdges = accessibleEdges
+      .map((edge) => {
+        const src = resolveNode(edge.sourceNodeId);
+        const tgt = resolveNode(edge.targetNodeId);
+        const hay = `${src?.canonicalName || ""} ${edge.relationType} ${tgt?.canonicalName || ""}`.toLowerCase();
+        let queryHits = 0;
+        for (const tok of queryTokens) {
+          if (hay.includes(tok)) queryHits++;
+        }
+        const queryRelevance =
+          queryTokens.length > 0 ? queryHits / queryTokens.length : 0;
+        const projectMatch =
+          activeProjLower &&
+          (hay.includes(activeProjLower) ||
+            edge.projectId?.toLowerCase().trim() === activeProjLower)
+            ? 0.25
+            : 0;
+        const fileMatch =
+          activeFileLower && hay.includes(activeFileLower) ? 0.2 : 0;
+
+        const latestProv =
+          Array.isArray(edge.provenance) && edge.provenance.length > 0
+            ? edge.provenance[edge.provenance.length - 1]
+            : undefined;
+        const sourceType = latestProv?.sourceType || "SYSTEM_DEFAULT";
+        const isInferred =
+          sourceType === "INFERENCE" ||
+          sourceType === "DERIVED_RELATIONSHIP" ||
+          sourceType === "SYSTEM_DEFAULT" ||
+          edge.confidence < 0.7;
+
+        const conf = Math.max(0, Math.min(1, edge.confidence || 0));
+        const ageDays = Math.max(0, (nowMs - (edge.updatedAt || edge.createdAt || nowMs)) / (1000 * 60 * 60 * 24));
+        const recency = Math.exp(-ageDays / 90);
+        const imp = Math.max(0, Math.min(1, (edge.importance || 3) / 5));
+
+        const compositeScore =
+          queryRelevance * 0.45 +
+          projectMatch +
+          fileMatch +
+          conf * 0.25 +
+          (isInferred ? 0 : 0.12) +
+          recency * 0.1 +
+          imp * 0.08;
+
+        return { edge, src, tgt, sourceType, isInferred, compositeScore };
+      })
+      .sort((a, b) => b.compositeScore - a.compositeScore);
+
+    const includedEdges: KnowledgeEdge[] = [];
+    for (const item of scoredEdges) {
+      const { edge, src, tgt, sourceType, isInferred } = item;
       if (!src || !tgt) continue;
 
-      const statement = `- ${src.canonicalName} ${edge.relationType} ${tgt.canonicalName}`;
-      if (currentLength + statement.length + 1 > maxChars) {
-        break;
+      const epistemologyLabel = isInferred ? "INFERRED" : "VERIFIED";
+      const confPct = Math.round(Math.max(0, Math.min(1, edge.confidence)) * 100);
+      const provTag = `${epistemologyLabel} | conf=${confPct}% | src=${sourceType}`;
+
+      const rawStatement = `- ${src.canonicalName} ${edge.relationType} ${tgt.canonicalName} [${provTag}]`;
+      const sanitizedStatement = outputDataFirewall
+        .sanitizeResult(rawStatement, { toolName: "KGContextSelector" })
+        .sanitized.replace(/<<<\/?[A-Z0-9_]+>>>/g, "[DELIMITER_REDACTED]");
+
+      if (currentLength + sanitizedStatement.length + 1 > maxChars) {
+        continue;
       }
-      statements.push(statement);
-      currentLength += statement.length + 1;
+      statements.push(sanitizedStatement);
+      includedEdges.push(edge);
+      currentLength += sanitizedStatement.length + 1;
     }
 
-    const contextString = statements.length > 0
-      ? `[Personal Knowledge Graph Context]\n${statements.join("\n")}`
+    const rawContextString =
+      statements.length > 0 ? `${header}${statements.join("\n")}` : "";
+    const contextString = rawContextString
+      ? outputDataFirewall.sanitizeResult(rawContextString, {
+          toolName: "KGContextSelector",
+        }).sanitized
       : "";
 
-    const entitiesReferenced = Array.from(collectedNodes.values()).map((n) => n.canonicalName);
+    const entitiesReferenced = Array.from(collectedNodes.values())
+      .filter((n) => isNodeAccessibleInScope(n, effectiveScope))
+      .map((n) => n.canonicalName);
 
     return {
-      focusedNodes: Array.from(collectedNodes.values()),
-      subgraphEdges: Array.from(collectedEdges.values()),
+      focusedNodes: Array.from(collectedNodes.values()).filter((n) =>
+        isNodeAccessibleInScope(n, effectiveScope),
+      ),
+      subgraphEdges: includedEdges.length > 0 ? includedEdges : accessibleEdges,
       contextString,
       charCount: contextString.length,
       entitiesReferenced,

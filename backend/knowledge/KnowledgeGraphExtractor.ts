@@ -13,11 +13,13 @@
 
 import crypto from "crypto";
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
   KnowledgeNodeType,
   KnowledgeProvenance,
 } from "./KnowledgeGraphTypes.ts";
+import { DEFAULT_GRAPH_OWNER } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeRelationshipResolver, knowledgeRelationshipResolver } from "./KnowledgeRelationshipResolver.ts";
 import { KnowledgeEntityResolver, knowledgeEntityResolver } from "./KnowledgeEntityResolver.ts";
@@ -54,6 +56,9 @@ export class KnowledgeGraphExtractor {
   ) {
     this._nodeStore = nodeStore;
     this._relationshipResolver = relationshipResolver;
+    if (!this._relationshipResolver.hasNodeStore()) {
+      this._relationshipResolver.attachNodeStore(nodeStore);
+    }
     this._entityResolver = entityResolver;
     this._signalDetector = signalDetector;
   }
@@ -77,7 +82,11 @@ export class KnowledgeGraphExtractor {
   /**
    * Extracts graph knowledge from a raw user utterance.
    */
-  public extractFromUtterance(utterance: string, timestamp = Date.now()): ExtractionResult {
+  public extractFromUtterance(
+    utterance: string,
+    timestamp = Date.now(),
+    scope?: GraphAccessScope,
+  ): ExtractionResult {
     const trimmed = (utterance || "").trim();
 
     // ── Hygiene Check 1: Reject Casual Chatter ──────────────────────────────
@@ -90,18 +99,22 @@ export class KnowledgeGraphExtractor {
       };
     }
 
+    const ownerId = (scope?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = scope?.projectId?.trim() || undefined;
+    const effectiveScope: GraphAccessScope = { ownerId, ...(projectId ? { projectId } : {}), includeUnscopedDefault: false };
+
     const nodesCreated: KnowledgeNode[] = [];
     const edgesCreated: KnowledgeEdge[] = [];
 
-    // Ensure USER node exists
-    const userNode = this._ensureUserNode(timestamp);
+    // Ensure owner-scoped USER node exists
+    const userNode = this._ensureUserNode(timestamp, ownerId);
 
     // ── 1. Pattern: "I am working on [Project]" / "Mera project [X] hai" ─────
     const workOnMatch = trimmed.match(/(?:i am working on|working on|mera project|main kaam kar raha hoon|kaam kar rahe hain)\s+([a-z0-9_\-\s]+?)(?:\.|$|hai)/i);
     if (workOnMatch) {
       const rawProj = workOnMatch[1].trim();
       if (rawProj.length > 1 && !this.isCasualChatter(rawProj)) {
-        const projNode = this._getOrCreateNode(rawProj, "PROJECT", "EXPLICIT_USER", trimmed, timestamp);
+        const projNode = this._getOrCreateNode(rawProj, "PROJECT", "EXPLICIT_USER", trimmed, timestamp, [], effectiveScope);
         nodesCreated.push(projNode);
 
         const edge = this._relationshipResolver.resolveAndCreateRelationship({
@@ -109,6 +122,8 @@ export class KnowledgeGraphExtractor {
           relationType: "WORKS_ON",
           targetNodeId: projNode.id,
           confidence: 0.95,
+          ownerId,
+          projectId: projNode.projectId || projectId,
           provenance: [
             {
               source: "user_utterance",
@@ -130,12 +145,12 @@ export class KnowledgeGraphExtractor {
       const rawTechs = usesMatch[2].split(/,|\band\b|\baur\b/i).map((t) => t.trim()).filter((t) => t.length > 1);
 
       if (rawProj && rawTechs.length > 0) {
-        const projNode = this._getOrCreateNode(rawProj, "PROJECT", "EXPLICIT_USER", trimmed, timestamp);
+        const projNode = this._getOrCreateNode(rawProj, "PROJECT", "EXPLICIT_USER", trimmed, timestamp, [], effectiveScope);
         nodesCreated.push(projNode);
 
         for (const tech of rawTechs) {
           const techType = this._classifyTechType(tech);
-          const techNode = this._getOrCreateNode(tech, techType, "EXPLICIT_USER", trimmed, timestamp);
+          const techNode = this._getOrCreateNode(tech, techType, "EXPLICIT_USER", trimmed, timestamp, [], effectiveScope);
           nodesCreated.push(techNode);
 
           const edge = this._relationshipResolver.resolveAndCreateRelationship({
@@ -143,6 +158,8 @@ export class KnowledgeGraphExtractor {
             relationType: "USES_TECHNOLOGY",
             targetNodeId: techNode.id,
             confidence: 0.95,
+            ownerId,
+            projectId: projectId || projNode.projectId,
             provenance: [
               {
                 source: "user_utterance",
@@ -165,9 +182,10 @@ export class KnowledgeGraphExtractor {
       const phaseName = phaseFeatureMatch[2].trim();
       const featureName = phaseFeatureMatch[3].trim();
 
-      const projNode = this._getOrCreateNode(projName, "PROJECT", "EXPLICIT_USER", trimmed, timestamp);
-      const phaseNode = this._getOrCreateNode(phaseName, "PHASE", "EXPLICIT_USER", trimmed, timestamp);
-      const featureNode = this._getOrCreateNode(featureName, "FEATURE", "EXPLICIT_USER", trimmed, timestamp);
+      const projNode = this._getOrCreateNode(projName, "PROJECT", "EXPLICIT_USER", trimmed, timestamp, [], effectiveScope);
+      const phaseScope: GraphAccessScope = { ownerId, projectId: projectId || projNode.projectId || projName, includeUnscopedDefault: false };
+      const phaseNode = this._getOrCreateNode(phaseName, "PHASE", "EXPLICIT_USER", trimmed, timestamp, [], phaseScope);
+      const featureNode = this._getOrCreateNode(featureName, "FEATURE", "EXPLICIT_USER", trimmed, timestamp, [], phaseScope);
       nodesCreated.push(projNode, phaseNode, featureNode);
 
       const edge1 = this._relationshipResolver.resolveAndCreateRelationship({
@@ -175,6 +193,8 @@ export class KnowledgeGraphExtractor {
         relationType: "HAS_PHASE",
         targetNodeId: phaseNode.id,
         confidence: 0.95,
+        ownerId,
+        projectId: phaseScope.projectId,
         provenance: [{ source: "user_utterance", sourceType: "EXPLICIT_USER", timestamp, confidence: 0.95, supportingEvidence: trimmed }],
       });
 
@@ -183,6 +203,8 @@ export class KnowledgeGraphExtractor {
         relationType: "HAS_FEATURE",
         targetNodeId: featureNode.id,
         confidence: 0.95,
+        ownerId,
+        projectId: phaseScope.projectId,
         provenance: [{ source: "user_utterance", sourceType: "EXPLICIT_USER", timestamp, confidence: 0.95, supportingEvidence: trimmed }],
       });
 
@@ -194,7 +216,7 @@ export class KnowledgeGraphExtractor {
     if (prefMatch) {
       const prefValue = prefMatch[1].trim();
       if (prefValue.length > 2) {
-        const prefNode = this._getOrCreateNode(prefValue, "PREFERENCE", "EXPLICIT_USER", trimmed, timestamp);
+        const prefNode = this._getOrCreateNode(prefValue, "PREFERENCE", "EXPLICIT_USER", trimmed, timestamp, [], effectiveScope);
         nodesCreated.push(prefNode);
 
         const edge = this._relationshipResolver.resolveAndCreateRelationship({
@@ -202,6 +224,8 @@ export class KnowledgeGraphExtractor {
           relationType: "PREFERS",
           targetNodeId: prefNode.id,
           confidence: 0.95,
+          ownerId,
+          ...(projectId ? { projectId } : {}),
           provenance: [{ source: "user_utterance", sourceType: "EXPLICIT_USER", timestamp, confidence: 0.95, supportingEvidence: trimmed }],
         });
         edgesCreated.push(edge);
@@ -218,8 +242,16 @@ export class KnowledgeGraphExtractor {
   /**
    * Ingests a qualified Phase 18 CognitiveMemory record into the Knowledge Graph.
    */
-  public extractFromCognitiveMemory(memory: CognitiveMemory, timestamp = Date.now()): ExtractionResult {
-    const userNode = this._ensureUserNode(timestamp);
+  public extractFromCognitiveMemory(
+    memory: CognitiveMemory,
+    timestamp = Date.now(),
+    scope?: GraphAccessScope,
+  ): ExtractionResult {
+    const ownerId = (scope?.ownerId || memory.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = scope?.projectId?.trim() || undefined;
+    const effectiveScope: GraphAccessScope = { ownerId, ...(projectId ? { projectId } : {}), includeUnscopedDefault: false };
+
+    const userNode = this._ensureUserNode(timestamp, ownerId);
     const nodesCreated: KnowledgeNode[] = [];
     const edgesCreated: KnowledgeEdge[] = [];
 
@@ -231,7 +263,8 @@ export class KnowledgeGraphExtractor {
       memory.sourceSignal === "explicit_correction" ? "EXPLICIT_CORRECTION" : "EXPLICIT_USER",
       JSON.stringify(memory.value),
       timestamp,
-      [memory.id]
+      [memory.id],
+      effectiveScope,
     );
     nodesCreated.push(prefNode);
 
@@ -241,6 +274,8 @@ export class KnowledgeGraphExtractor {
       targetNodeId: prefNode.id,
       confidence: memory.confidence,
       importance: memory.importance,
+      ownerId,
+      ...(projectId ? { projectId } : {}),
       provenance: [
         {
           source: `cognitive_memory:${memory.id}`,
@@ -266,17 +301,20 @@ export class KnowledgeGraphExtractor {
   // Helper methods
   // ---------------------------------------------------------------------------
 
-  private _ensureUserNode(timestamp: number): KnowledgeNode {
-    const existing = this._nodeStore.findByType("USER");
-    if (existing.length > 0) {
-      return existing[0];
+  private _ensureUserNode(timestamp: number, ownerId = DEFAULT_GRAPH_OWNER): KnowledgeNode {
+    const normalizedOwner = ownerId.trim() || DEFAULT_GRAPH_OWNER;
+    const existing = this._nodeStore
+      .findByType("USER")
+      .find((n) => (n.ownerId || DEFAULT_GRAPH_OWNER).trim() === normalizedOwner);
+    if (existing) {
+      return existing;
     }
 
     const userNode: KnowledgeNode = {
       id: `kg_node_user_${crypto.randomBytes(4).toString("hex")}`,
       type: "USER",
-      canonicalName: "User",
-      aliases: ["me", "myself", "I"],
+      canonicalName: normalizedOwner === DEFAULT_GRAPH_OWNER ? "User" : `User:${normalizedOwner}`,
+      aliases: normalizedOwner === DEFAULT_GRAPH_OWNER ? ["me", "myself", "I"] : [],
       attributes: { role: "owner" },
       confidence: 1.0,
       importance: 5,
@@ -297,6 +335,7 @@ export class KnowledgeGraphExtractor {
       sourceContextIds: [],
       sourceTaskIds: [],
       sourceResearchIds: [],
+      ownerId: normalizedOwner,
     };
 
     return this._nodeStore.addNode(userNode);
@@ -308,14 +347,22 @@ export class KnowledgeGraphExtractor {
     provenanceSource: KnowledgeProvenance["sourceType"],
     evidence: string,
     timestamp: number,
-    sourceMemoryIds: string[] = []
+    sourceMemoryIds: string[] = [],
+    scope?: GraphAccessScope,
   ): KnowledgeNode {
-    const resolved = this._entityResolver.resolveEntity(name, { expectedType: type });
+    const resolved = this._entityResolver.resolveEntity(name, {
+      expectedType: type,
+      scope,
+    });
     if (resolved.matchedNode) {
       return resolved.matchedNode;
     }
 
     const canonicalName = this._entityResolver.canonicalize(name);
+    const ownerId = (scope?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId =
+      scope?.projectId?.trim() || (type === "PROJECT" ? canonicalName : undefined);
+
     const node: KnowledgeNode = {
       id: `kg_node_${type.toLowerCase()}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
       type,
@@ -342,6 +389,8 @@ export class KnowledgeGraphExtractor {
       sourceContextIds: [],
       sourceTaskIds: [],
       sourceResearchIds: [],
+      ownerId,
+      ...(projectId ? { projectId } : {}),
     };
 
     return this._nodeStore.addNode(node);

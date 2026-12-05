@@ -1,5 +1,10 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useCallback } from "react";
 import { Memory, MemoryCategory } from "../lib/memoryTypes";
+import {
+  MemoryApprovalDashboard,
+  fetchPendingMemoryProposalsWorkflow,
+  type MemoryMutationOutcome,
+} from "./memory/MemoryApprovalDashboard";
 import {
   Brain,
   X,
@@ -33,13 +38,174 @@ interface MemoryDashboardProps {
   isOpen: boolean;
   onClose: () => void;
   memories: Memory[];
-  onAddMemory: (category: MemoryCategory, text: string) => Promise<void>;
-  onDeleteMemory: (id: string) => Promise<void>;
-  onUpdateMemory?: (id: string, text: string, category?: MemoryCategory) => Promise<void>;
+  onAddMemory: (category: MemoryCategory, text: string) => Promise<MemoryMutationOutcome | void>;
+  onDeleteMemory: (id: string) => Promise<MemoryMutationOutcome | void>;
+  onUpdateMemory?: (id: string, text: string, category?: MemoryCategory) => Promise<MemoryMutationOutcome | void>;
+  getAuthHeaders?: () => Record<string, string>;
+  onRefreshMemories?: () => Promise<void>;
   themeColor: string;
 }
 
 type MemoryHorizon = "all" | "long_term" | "short_term" | "preferences";
+
+const formatDate = (isoStr: string) => {
+  try {
+    const d = new Date(isoStr);
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  } catch (e) {
+    return "Durable Record";
+  }
+};
+
+export const getRealMetadata = (m: Memory) => {
+  const sourceLabels: Record<NonNullable<Memory["source"]>, string> = {
+    user_explicit: "User Explicit Statement",
+    user_confirmed: "User Confirmed Fact",
+    conversation_extracted: "Conversation Extraction (Governed)",
+    system_generated: "System / Manual Seed",
+    imported: "Imported External Record",
+  };
+  const confidenceLabels: Record<NonNullable<Memory["confidence"]>, string> = {
+    high: "High Confidence",
+    medium: "Medium Confidence",
+    low: "Low Confidence",
+  };
+  const importanceLabels: Record<NonNullable<Memory["importance"]>, string> = {
+    high: "High Importance",
+    medium: "Medium Importance",
+    low: "Low Importance",
+  };
+  const statusLabels: Record<NonNullable<Memory["status"]>, { label: string; isVerified: boolean; badge?: string }> = {
+    active: { label: "Active", isVerified: true },
+    needs_revalidation: { label: "Needs Review", isVerified: false, badge: "review" },
+    archived: { label: "Archived", isVerified: false, badge: "archived" },
+  };
+
+  const verificationLabels: Record<NonNullable<Memory["verificationStatus"]>, string> = {
+    unverified: "Unverified",
+    user_confirmed: "User Confirmed",
+    tool_verified: "Tool Verified",
+    test_verified: "Test Verified",
+    contradicted: "Contradicted",
+  };
+  const knowledgeTypeLabels: Record<NonNullable<Memory["knowledgeType"]>, string> = {
+    preferences: "Preferences",
+    project_knowledge: "Project Knowledge",
+    instructions: "Instructions",
+    facts: "Facts",
+    concepts: "Concepts",
+    decisions: "Decisions",
+    task_context: "Task Context",
+    research_knowledge: "Research Knowledge",
+  };
+  const scopeLabels: Record<NonNullable<Memory["memoryScope"]>, string> = {
+    owner: "Owner Scope",
+    project: "Project Scope",
+    session: "Session Scope",
+    device: "Device Scope",
+  };
+
+  const source = m.source ? sourceLabels[m.source] || m.source : "Source Unrecorded";
+  const confidence = m.confidence ? confidenceLabels[m.confidence] || m.confidence : "Confidence Unspecified";
+  const numericConfidence =
+    typeof m.confidenceScore === "number"
+      ? `${(m.confidenceScore * 100).toFixed(0)}% (${m.confidenceScore.toFixed(2)})`
+      : null;
+  const confidenceBasis = m.confidenceBasis || null;
+  const importance = m.importance ? importanceLabels[m.importance] || m.importance : "Importance Unspecified";
+  const statusInfo = m.status ? statusLabels[m.status] : { label: "Active", isVerified: false, badge: undefined };
+  const versionLabel = typeof m.version === "number" ? `v${m.version}` : "v1";
+  const expiryLabel = m.expiresAt ? formatDate(m.expiresAt) : "Permanent";
+  const freshnessLabel = m.updatedAt ? `Updated ${formatDate(m.updatedAt)}` : `Created ${formatDate(m.createdAt)}`;
+  const verificationLabel = m.verificationStatus
+    ? verificationLabels[m.verificationStatus] || m.verificationStatus
+    : null;
+  const knowledgeTypeLabel = m.knowledgeType
+    ? knowledgeTypeLabels[m.knowledgeType] || m.knowledgeType
+    : null;
+  const scopeLabel = m.memoryScope ? scopeLabels[m.memoryScope] || m.memoryScope : null;
+  const summary = m.summary || null;
+  const tags = Array.isArray(m.tags) && m.tags.length > 0 ? m.tags : [];
+  const sourceProvenance = m.sourceProvenance || null;
+  const relationships = m.relationships || null;
+  const entityRefs = Array.isArray(m.entityRefs) && m.entityRefs.length > 0 ? m.entityRefs : [];
+
+  // Phase 13.3 — Authoritative Backend Freshness & Lifecycle Badges
+  // Never independently calculate stale status using a fixed frontend threshold.
+  // Missing backend freshness metadata is handled safely without fabrication.
+  const backendFreshness = m.freshness;
+  const hasBackendFreshness = Boolean(backendFreshness && typeof backendFreshness === "object");
+  const isExpired =
+    typeof backendFreshness?.isExpired === "boolean"
+      ? backendFreshness.isExpired
+      : Boolean(m.expiresAt && new Date(m.expiresAt) < new Date());
+  const isStale = hasBackendFreshness ? Boolean(backendFreshness!.isStale) : false;
+  const freshnessAction = hasBackendFreshness && backendFreshness!.suggestedAction
+    ? backendFreshness!.suggestedAction
+    : null;
+  const showReVerificationBadge =
+    hasBackendFreshness &&
+    Boolean(
+      backendFreshness!.needsReVerification ||
+        (backendFreshness!.suggestedAction === "propose_reverify" &&
+          (!m.verificationStatus || m.verificationStatus === "unverified") &&
+          m.status !== "archived"),
+    );
+  // Superseded: relationships.supersededBy is set
+  const isSuperseded = typeof m.relationships?.supersededBy === "string" && m.relationships.supersededBy.length > 0;
+  const lifecycleBadge: "stale" | "expired" | "needs_review" | "superseded" | "contradicted" | null =
+    isExpired
+      ? "expired"
+      : isSuperseded
+        ? "superseded"
+        : m.verificationStatus === "contradicted"
+          ? "contradicted"
+          : m.status === "needs_revalidation"
+            ? "needs_review"
+            : isStale
+              ? "stale"
+              : null;
+
+  const freshnessStatusLabel = hasBackendFreshness
+    ? isExpired
+      ? "Expired"
+      : isStale
+        ? "Stale"
+        : "Fresh"
+    : null;
+
+  return {
+    source,
+    confidence,
+    numericConfidence,
+    confidenceBasis,
+    importance,
+    statusLabel: statusInfo.label,
+    isVerifiedStatus: statusInfo.isVerified && (m.source === "user_explicit" || m.source === "user_confirmed"),
+    versionLabel,
+    expiryLabel,
+    freshnessLabel,
+    verificationLabel,
+    knowledgeTypeLabel,
+    scopeLabel,
+    summary,
+    tags,
+    sourceProvenance,
+    relationships,
+    entityRefs,
+    keyLabel: m.key || null,
+    deviceLabel: m.deviceId ? `${m.deviceType || "device"}:${m.deviceId}` : null,
+    // Phase 13.2 + 13.3 lifecycle/freshness fields
+    hasBackendFreshness,
+    isExpired,
+    isStale,
+    isSuperseded,
+    freshnessAction,
+    freshnessStatusLabel,
+    showReVerificationBadge,
+    lifecycleBadge,
+  };
+};
 
 export function MemoryDashboard({
   isOpen,
@@ -48,8 +214,13 @@ export function MemoryDashboard({
   onAddMemory,
   onDeleteMemory,
   onUpdateMemory,
+  getAuthHeaders,
+  onRefreshMemories,
   themeColor,
 }: MemoryDashboardProps) {
+  const [viewMode, setViewMode] = useState<"memories" | "pending_approvals">("memories");
+  const [pendingCount, setPendingCount] = useState<number>(0);
+  const [mutationBanner, setMutationBanner] = useState<MemoryMutationOutcome | null>(null);
   const [activeCategory, setActiveCategory] = useState<MemoryCategory | "all">("all");
   const [activeHorizon, setActiveHorizon] = useState<MemoryHorizon>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -159,20 +330,20 @@ export function MemoryDashboard({
   };
 
   const DEFAULT_CATEGORY_CONFIG = {
-    label: "General Memory",
+    label: "Unclassified Knowledge",
     icon: Brain,
-    color: "text-sky-600 dark:text-sky-400",
-    border: "border-sky-400/30",
-    bg: "bg-sky-500/10",
+    color: "text-slate-600 dark:text-slate-400",
+    border: "border-slate-400/30",
+    bg: "bg-slate-500/10",
     horizon: "long_term" as const,
   };
 
-  const normalizeCategory = (cat?: string): MemoryCategory => {
-    if (!cat) return "fact";
+  const normalizeCategory = (cat?: string): MemoryCategory | "unclassified" => {
+    if (!cat) return "unclassified";
     const lower = String(cat).toLowerCase().trim();
     if (lower === "user_preference" || lower === "preferences") return "preference";
     if (lower in categoryConfig) return lower as MemoryCategory;
-    return "fact";
+    return "unclassified";
   };
 
   const safeMemories = useMemo(() => {
@@ -188,7 +359,8 @@ export function MemoryDashboard({
     let prefs = 0;
 
     safeMemories.forEach((m) => {
-      const cfg = categoryConfig[normalizeCategory(m.category)] || DEFAULT_CATEGORY_CONFIG;
+      const norm = normalizeCategory(m.category);
+      const cfg = (norm !== "unclassified" ? categoryConfig[norm] : undefined) || DEFAULT_CATEGORY_CONFIG;
       if (cfg.horizon === "long_term") longTerm++;
       else if (cfg.horizon === "short_term") shortTerm++;
       else if (cfg.horizon === "preferences") prefs++;
@@ -206,7 +378,7 @@ export function MemoryDashboard({
   const filteredMemories = useMemo(() => {
     return safeMemories.filter((m) => {
       const norm = normalizeCategory(m.category);
-      const cfg = categoryConfig[norm] || DEFAULT_CATEGORY_CONFIG;
+      const cfg = (norm !== "unclassified" ? categoryConfig[norm] : undefined) || DEFAULT_CATEGORY_CONFIG;
 
       // Horizon filter
       if (activeHorizon === "long_term" && cfg.horizon !== "long_term") return false;
@@ -220,7 +392,7 @@ export function MemoryDashboard({
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
         const textMatch = m.text.toLowerCase().includes(query);
-        const catMatch = cfg.label.toLowerCase().includes(query) || norm.includes(query);
+        const catMatch = cfg.label.toLowerCase().includes(query) || (norm !== "unclassified" && norm.includes(query));
         return textMatch || catMatch;
       }
 
@@ -235,65 +407,48 @@ export function MemoryDashboard({
     }));
   };
 
-  const getProvenance = (m: Memory) => {
-    const norm = normalizeCategory(m.category);
-    switch (norm) {
-      case "identity":
-        return {
-          source: "Conversational inference & user self-statement",
-          reason: "You shared this information directly in dialogue with MYRAA.",
-          confidence: "98% • High Grounding",
-          tier: "Core Persona Layer",
-        };
-      case "preference":
-        return {
-          source: "Behavioral heuristics & interaction patterns",
-          reason: "MYRAA consolidated this preference based on repeated feedback and habits.",
-          confidence: "95% • High Grounding",
-          tier: "Adaptive Heuristics Layer",
-        };
-      case "project":
-        return {
-          source: "Active workspace & contextual repository sync",
-          reason: "Discovered during workspace navigation, code indexing, and project tasks.",
-          confidence: "96% • High Grounding",
-          tier: "Project Context Layer",
-        };
-      case "skill":
-        return {
-          source: "Multi-turn tool usage & coding workflows",
-          reason: "Recorded during successful tool orchestrations and technical tasks.",
-          confidence: "93% • High Grounding",
-          tier: "Procedural Memory Layer",
-        };
-      case "goal":
-        return {
-          source: "Explicit user goal statements & planning sessions",
-          reason: "Consolidated during long-term objective planning and milestones.",
-          confidence: "97% • High Grounding",
-          tier: "Strategic Goal Layer",
-        };
-      default:
-        return {
-          source: "Natural conversation stream consolidator",
-          reason: "Extracted by background memory engine from real-time session transcripts.",
-          confidence: "91% • Grounded",
-          tier: "Semantic Knowledge Layer",
-        };
+  const refreshPendingCount = useCallback(async () => {
+    if (!getAuthHeaders) return;
+    const res = await fetchPendingMemoryProposalsWorkflow({
+      authHeaders: getAuthHeaders(),
+    });
+    if (res.ok) {
+      setPendingCount(res.proposals.length);
     }
-  };
+  }, [getAuthHeaders]);
+
+  useEffect(() => {
+    if (isOpen) {
+      refreshPendingCount();
+    }
+  }, [isOpen, refreshPendingCount]);
 
   const handleManualAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newText.trim()) return;
 
     setSubmitting(true);
+    setMutationBanner(null);
     try {
-      await onAddMemory(newCategory, newText.trim());
-      setNewText("");
-      setIsAdding(false);
-    } catch (e) {
+      const result = await onAddMemory(newCategory, newText.trim());
+      if (result) {
+        setMutationBanner(result);
+        if (result.outcome === "pending_approval") {
+          await refreshPendingCount();
+        }
+      }
+      if (!result || result.outcome !== "error") {
+        setNewText("");
+        setIsAdding(false);
+      }
+    } catch (e: any) {
       console.error("[MemoryDashboard] Error adding memory:", e);
+      setMutationBanner({
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: e?.message || "Failed to submit memory proposal.",
+      });
     } finally {
       setSubmitting(false);
     }
@@ -308,19 +463,55 @@ export function MemoryDashboard({
   const handleSaveEdit = async (id: string) => {
     if (!editText.trim()) return;
     setSubmitting(true);
+    setMutationBanner(null);
     try {
+      let result: MemoryMutationOutcome | void;
       if (onUpdateMemory) {
-        await onUpdateMemory(id, editText.trim(), editCategory);
+        result = await onUpdateMemory(id, editText.trim(), editCategory);
       } else {
-        // Fallback: delete old and re-add if update prop is unavailable
         await onDeleteMemory(id);
-        await onAddMemory(editCategory, editText.trim());
+        result = await onAddMemory(editCategory, editText.trim());
       }
-      setEditingId(null);
-    } catch (e) {
+      if (result) {
+        setMutationBanner(result);
+        if (result.outcome === "pending_approval") {
+          await refreshPendingCount();
+        }
+      }
+      if (!result || result.outcome !== "error") {
+        setEditingId(null);
+      }
+    } catch (e: any) {
       console.error("[MemoryDashboard] Error updating memory:", e);
+      setMutationBanner({
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: e?.message || "Failed to update memory.",
+      });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setMutationBanner(null);
+    try {
+      const result = await onDeleteMemory(id);
+      if (result) {
+        setMutationBanner(result);
+        if (result.outcome === "pending_approval") {
+          await refreshPendingCount();
+        }
+      }
+    } catch (e: any) {
+      console.error("[MemoryDashboard] Error deleting memory:", e);
+      setMutationBanner({
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: e?.message || "Failed to propose deletion.",
+      });
     }
   };
 
@@ -334,15 +525,6 @@ export function MemoryDashboard({
     dl.remove();
     setCopiedExport(true);
     setTimeout(() => setCopiedExport(false), 2000);
-  };
-
-  const formatDate = (isoStr: string) => {
-    try {
-      const d = new Date(isoStr);
-      return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-    } catch (e) {
-      return "Durable Record";
-    }
   };
 
   return (
@@ -441,6 +623,98 @@ export function MemoryDashboard({
               </div>
             </div>
 
+            {/* View Mode Bar + Mutation Status Banner */}
+            <div className="px-5 py-2.5 border-b border-[#38bdf8]/15 dark:border-[#202938] shrink-0 bg-white/30 dark:bg-[#0B0F17]/30 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="memory-tab-committed"
+                  onClick={() => setViewMode("memories")}
+                  className={`px-3 py-1 rounded-xl text-[11px] font-mono transition cursor-pointer ${
+                    viewMode === "memories"
+                      ? "bg-sky-500 text-white font-semibold shadow-sm"
+                      : "neural-pill text-slate-700 dark:text-slate-300 hover:text-sky-700"
+                  }`}
+                >
+                  Committed Memories ({safeMemories.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="memory-tab-pending-approvals"
+                  onClick={() => setViewMode("pending_approvals")}
+                  className={`px-3 py-1 rounded-xl text-[11px] font-mono transition cursor-pointer flex items-center gap-1.5 ${
+                    viewMode === "pending_approvals"
+                      ? "bg-purple-600 text-white font-semibold shadow-sm"
+                      : "neural-pill text-slate-700 dark:text-slate-300 hover:text-purple-700"
+                  }`}
+                >
+                  <span>Pending Approvals</span>
+                  <span
+                    data-testid="memory-pending-badge"
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      pendingCount > 0
+                        ? "bg-amber-400 text-slate-950"
+                        : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    {pendingCount}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {mutationBanner && (
+              <div
+                role={mutationBanner.outcome === "error" ? "alert" : "status"}
+                data-testid="memory-mutation-status-banner"
+                className={`mx-5 mt-3 rounded-xl border p-2.5 text-xs flex items-center justify-between gap-2 ${
+                  mutationBanner.outcome === "pending_approval"
+                    ? "border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300"
+                    : mutationBanner.outcome === "committed"
+                    ? "border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300"
+                    : "border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-300"
+                }`}
+              >
+                <span className="font-medium">
+                  {mutationBanner.outcome === "pending_approval"
+                    ? `Pending Approval (HTTP 202 — not committed): ${mutationBanner.message}`
+                    : mutationBanner.message}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {mutationBanner.outcome === "pending_approval" && (
+                    <button
+                      type="button"
+                      data-testid="memory-review-pending-btn"
+                      onClick={() => setViewMode("pending_approvals")}
+                      className="text-[10px] font-mono font-bold underline cursor-pointer"
+                    >
+                      Review Pending
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMutationBanner(null)}
+                    className="text-[10px] font-mono underline cursor-pointer opacity-80"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {viewMode === "pending_approvals" ? (
+              <div className="flex-1 overflow-y-auto p-4 sm:p-5 scroll-smooth">
+                <MemoryApprovalDashboard
+                  getAuthHeaders={getAuthHeaders}
+                  onPendingCountChange={setPendingCount}
+                  onProposalApproved={async () => {
+                    await onRefreshMemories?.();
+                    await refreshPendingCount();
+                  }}
+                />
+              </div>
+            ) : (
+            <>
             {/* 2. OVERVIEW METRICS: 4 INTERACTIVE HORIZON CARDS */}
             <div className="p-4 sm:p-5 border-b border-[#38bdf8]/15 dark:border-[#202938] shrink-0 bg-white/30 dark:bg-[#0B0F17]/30">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -681,7 +955,7 @@ export function MemoryDashboard({
                         className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white font-mono font-bold text-xs uppercase tracking-wider transition disabled:opacity-50 cursor-pointer shadow-md shadow-sky-500/20"
                         data-testid="commit-memory-btn"
                       >
-                        {submitting ? "Committing..." : "Commit Memory"}
+                        {submitting ? "Submitting..." : "Propose Memory"}
                       </button>
                     </div>
                   </form>
@@ -713,9 +987,9 @@ export function MemoryDashboard({
                 ) : (
                   filteredMemories.map((m) => {
                     const normalized = normalizeCategory(m.category);
-                    const cfg = categoryConfig[normalized] || DEFAULT_CATEGORY_CONFIG;
+                    const cfg = (normalized !== "unclassified" ? categoryConfig[normalized] : undefined) || DEFAULT_CATEGORY_CONFIG;
                     const Icon = cfg.icon || Brain;
-                    const prov = getProvenance(m);
+                    const meta = getRealMetadata(m);
                     const isProvOpen = !!expandedProvenance[m.id];
                     const isEditing = editingId === m.id;
 
@@ -788,17 +1062,73 @@ export function MemoryDashboard({
                                   <div className="flex items-center gap-2">
                                     <span
                                       className={`text-[9px] font-mono uppercase tracking-wider font-bold ${cfg.color}`}
+                                      data-testid={`memory-card-category-${m.id}`}
                                     >
                                       {cfg.label}
                                     </span>
+                                    {meta.knowledgeTypeLabel && (
+                                      <span
+                                        className="text-[8px] font-mono uppercase px-1.5 py-0.2 rounded bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-400/30 font-semibold"
+                                        data-testid={`memory-card-knowledge-type-${m.id}`}
+                                      >
+                                        {meta.knowledgeTypeLabel}
+                                      </span>
+                                    )}
+                                    {meta.lifecycleBadge && (
+                                      <span
+                                        className={`text-[8px] font-mono uppercase px-1.5 py-0.2 rounded border font-semibold ${
+                                          meta.lifecycleBadge === "expired" || meta.lifecycleBadge === "contradicted"
+                                            ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-400/30"
+                                            : meta.lifecycleBadge === "superseded"
+                                              ? "bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-400/30"
+                                              : "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-400/30"
+                                        }`}
+                                        data-testid={`memory-card-lifecycle-badge-${m.id}`}
+                                      >
+                                        {meta.lifecycleBadge.replace("_", " ")}
+                                      </span>
+                                    )}
+                                    {meta.showReVerificationBadge && (
+                                      <span
+                                        className="text-[8px] font-mono uppercase px-1.5 py-0.2 rounded bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-400/30 font-semibold"
+                                        data-testid={`memory-card-reverify-badge-${m.id}`}
+                                      >
+                                        Needs Re-verification
+                                      </span>
+                                    )}
                                     <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 font-medium">
                                       · {formatDate(m.createdAt)}
                                     </span>
                                   </div>
 
+                                  {meta.summary && (
+                                    <div
+                                      className="text-[11px] font-sans font-medium text-sky-800 dark:text-sky-300 italic mt-1 bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 rounded border border-sky-300/30"
+                                      data-testid={`memory-summary-${m.id}`}
+                                    >
+                                      Summary: {meta.summary}
+                                    </div>
+                                  )}
+
                                   <p className="text-xs text-slate-900 dark:text-slate-100 mt-1 font-sans leading-relaxed break-words font-medium">
                                     {m.text}
                                   </p>
+
+                                  {meta.tags.length > 0 && (
+                                    <div
+                                      className="flex flex-wrap gap-1 mt-1.5"
+                                      data-testid={`memory-tags-${m.id}`}
+                                    >
+                                      {meta.tags.map((tag) => (
+                                        <span
+                                          key={tag}
+                                          className="px-1.5 py-0.5 text-[9px] font-mono rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700"
+                                        >
+                                          #{tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
 
@@ -815,9 +1145,9 @@ export function MemoryDashboard({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteMemory(m.id)}
+                                  onClick={() => handleDelete(m.id)}
                                   className="p-1.5 rounded-lg text-slate-500 hover:text-rose-500 hover:bg-rose-500/10 transition cursor-pointer"
-                                  title="Forget memory"
+                                  title="Propose forgetting memory"
                                   data-testid={`delete-memory-${m.id}`}
                                 >
                                   <Trash2 size={13} />
@@ -847,28 +1177,146 @@ export function MemoryDashboard({
                                     transition={{ duration: 0.15 }}
                                     className="mt-2 p-2.5 rounded-xl neural-glass-elevated border border-[#38bdf8]/20 dark:border-[#202938] text-[10px] font-mono space-y-1.5 text-slate-700 dark:text-slate-300"
                                   >
-                                    <div className="flex items-center justify-between">
+                                    <div className="flex items-center justify-between gap-2">
                                       <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1">
-                                        <ShieldCheck size={12} className="text-emerald-600 dark:text-emerald-500" />
-                                        <span>Grounded Provenance</span>
+                                        <ShieldCheck size={12} className="text-sky-600 dark:text-sky-400" />
+                                        <span>Memory Metadata ({meta.versionLabel})</span>
                                       </span>
-                                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">
-                                        {prov.confidence}
+                                      <span
+                                        className="text-sky-700 dark:text-sky-400 font-bold"
+                                        data-testid={`memory-confidence-${m.id}`}
+                                      >
+                                        {meta.confidence}
+                                        {meta.numericConfidence ? ` • ${meta.numericConfidence}` : ""}
                                       </span>
                                     </div>
+                                    <div>
+                                      <span className="text-slate-500 dark:text-slate-400 font-medium">Category:</span>{" "}
+                                      <span className="text-slate-900 dark:text-slate-200" data-testid={`memory-category-${m.id}`}>
+                                        {cfg.label}
+                                      </span>
+                                      {meta.knowledgeTypeLabel && (
+                                        <span
+                                          data-testid={`memory-knowledge-type-${m.id}`}
+                                          className="ml-1 text-sky-700 dark:text-sky-300 font-semibold"
+                                        >
+                                          ({meta.knowledgeTypeLabel})
+                                        </span>
+                                      )}
+                                    </div>
+                                    {meta.confidenceBasis && (
+                                      <div
+                                        className="text-[9px] text-slate-500 dark:text-slate-400"
+                                        data-testid={`memory-confidence-basis-${m.id}`}
+                                      >
+                                        Basis: {meta.confidenceBasis}
+                                      </div>
+                                    )}
                                     <div>
                                       <span className="text-slate-500 dark:text-slate-400 font-medium">Source:</span>{" "}
-                                      <span className="text-slate-900 dark:text-slate-200">{prov.source}</span>
+                                      <span className="text-slate-900 dark:text-slate-200" data-testid={`memory-source-${m.id}`}>
+                                        {meta.source}
+                                      </span>
+                                      {meta.sourceProvenance && (
+                                        <div
+                                          className="text-[9px] text-slate-500 dark:text-slate-400 mt-0.5"
+                                          data-testid={`memory-provenance-${m.id}`}
+                                        >
+                                          Provenance: {meta.sourceProvenance.sourceType}
+                                          {meta.sourceProvenance.reference ? ` (${meta.sourceProvenance.reference})` : ""}
+                                          {meta.sourceProvenance.evidence ? ` — ${meta.sourceProvenance.evidence}` : ""}
+                                        </div>
+                                      )}
                                     </div>
+                                    {meta.verificationLabel && (
+                                      <div
+                                        className="text-[9px] font-semibold text-sky-700 dark:text-sky-400"
+                                        data-testid={`memory-verification-status-${m.id}`}
+                                      >
+                                        Verification: {meta.verificationLabel}
+                                      </div>
+                                    )}
                                     <div>
-                                      <span className="text-slate-500 dark:text-slate-400 font-medium">Reason:</span>{" "}
-                                      <span className="text-slate-900 dark:text-slate-200">{prov.reason}</span>
+                                      <span className="text-slate-500 dark:text-slate-400 font-medium">Importance:</span>{" "}
+                                      <span className="text-slate-900 dark:text-slate-200" data-testid={`memory-importance-${m.id}`}>
+                                        {meta.importance}
+                                      </span>
                                     </div>
-                                    <div className="pt-1.5 border-t border-[#38bdf8]/15 dark:border-[#202938] flex items-center justify-between text-[9px]">
-                                      <span className="text-slate-500 dark:text-slate-400 font-medium">Layer: {prov.tier}</span>
-                                      <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 font-semibold">
+                                    {meta.scopeLabel && (
+                                      <div
+                                        className="text-[9px] text-slate-500 dark:text-slate-400 font-medium"
+                                        data-testid={`memory-scope-${m.id}`}
+                                      >
+                                        Scope: {meta.scopeLabel}
+                                      </div>
+                                    )}
+                                    {meta.relationships && (
+                                      <div
+                                        className="text-[9px] text-slate-600 dark:text-slate-400"
+                                        data-testid={`memory-relationships-${m.id}`}
+                                      >
+                                        Relationships:{" "}
+                                        {meta.relationships.supersedes?.length
+                                          ? `Supersedes: ${meta.relationships.supersedes.join(", ")}; `
+                                          : ""}
+                                        {meta.relationships.relatedMemoryIds?.length
+                                          ? `Related: ${meta.relationships.relatedMemoryIds.join(", ")}`
+                                          : ""}
+                                        {meta.relationships.contradicts?.length
+                                          ? `; Contradicts: ${meta.relationships.contradicts.join(", ")}`
+                                          : ""}
+                                      </div>
+                                    )}
+                                    {meta.entityRefs.length > 0 && (
+                                      <div
+                                        className="flex flex-wrap gap-1 mt-1 text-[9px]"
+                                        data-testid={`memory-entity-refs-${m.id}`}
+                                      >
+                                        {meta.entityRefs.map((e, idx) => (
+                                          <span
+                                            key={idx}
+                                            className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-300/30"
+                                          >
+                                            {e.entityType}: {e.name}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div
+                                      className="text-[9px] text-slate-500 dark:text-slate-400 font-medium"
+                                      data-testid={`memory-freshness-${m.id}`}
+                                    >
+                                      Freshness: {meta.freshnessLabel}
+                                      {meta.freshnessStatusLabel ? ` · ${meta.freshnessStatusLabel}` : ""}
+                                      {meta.freshnessAction && meta.freshnessAction !== "none"
+                                        ? ` (${meta.freshnessAction})`
+                                        : ""}
+                                    </div>
+                                    {meta.keyLabel && (
+                                      <div>
+                                        <span className="text-slate-500 dark:text-slate-400 font-medium">Key:</span>{" "}
+                                        <span className="text-slate-900 dark:text-slate-200">{meta.keyLabel}</span>
+                                      </div>
+                                    )}
+                                    <div className="pt-1.5 border-t border-[#38bdf8]/15 dark:border-[#202938] flex flex-wrap items-center justify-between gap-2 text-[9px]">
+                                      <span className="text-slate-500 dark:text-slate-400 font-medium" data-testid={`memory-expiry-${m.id}`}>
+                                        Expires: {meta.expiryLabel}
+                                      </span>
+                                      <span
+                                        className={`flex items-center gap-1 font-semibold ${
+                                          meta.statusLabel === "Needs Review"
+                                            ? "text-amber-700 dark:text-amber-400"
+                                            : meta.statusLabel === "Archived"
+                                              ? "text-slate-500 dark:text-slate-400"
+                                              : "text-emerald-700 dark:text-emerald-400"
+                                        }`}
+                                        data-testid={`memory-status-${m.id}`}
+                                      >
                                         <Check size={10} />
-                                        <span>Verified Fact</span>
+                                        <span>
+                                          Status: {meta.statusLabel}
+                                          {meta.isVerifiedStatus ? " • User Grounded" : ""}
+                                        </span>
                                       </span>
                                     </div>
                                   </motion.div>
@@ -883,6 +1331,8 @@ export function MemoryDashboard({
                 )}
               </AnimatePresence>
             </div>
+            </>
+            )}
 
             {/* 6. STATUS FOOTER */}
             <div className="px-5 py-3 border-t border-[#38bdf8]/20 dark:border-[#202938] bg-white/40 dark:bg-[#0B0F17]/40 backdrop-blur-md flex items-center justify-between text-[10px] font-mono text-slate-600 dark:text-slate-400 tracking-wider">

@@ -349,8 +349,18 @@ describe("Phase 20 — Advanced Natural Conversation Engine", () => {
   describe("12. REST Endpoints Integration", () => {
     let server: http.Server;
     let baseUrl: string;
+    let authToken = "";
 
     beforeEach(async () => {
+      const { identityAuthManager } = await import("../../backend/security/IdentityAuthManager.ts");
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "operator_pc",
+        identityId: "operator_p20",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+      authToken = tokens.accessToken;
+
       const app = createHttpApp();
       await new Promise<void>((resolve) => {
         server = app.listen(0, "127.0.0.1", () => {
@@ -368,7 +378,7 @@ describe("Phase 20 — Advanced Natural Conversation Engine", () => {
     it("processes a conversation message via POST /api/conversation/message", async () => {
       const res = await fetch(`${baseUrl}/api/conversation/message`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ message: "main.py kholo", contextId: "rest_ctx" }),
       });
 
@@ -382,7 +392,7 @@ describe("Phase 20 — Advanced Natural Conversation Engine", () => {
     it("handles speech interruption via POST /api/conversation/interrupt", async () => {
       const res = await fetch(`${baseUrl}/api/conversation/interrupt`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ utterance: "Ruko pehle check karo", contextId: "rest_ctx" }),
       });
 
@@ -394,7 +404,9 @@ describe("Phase 20 — Advanced Natural Conversation Engine", () => {
     });
 
     it("retrieves conversation state via GET /api/conversation/state", async () => {
-      const res = await fetch(`${baseUrl}/api/conversation/state?contextId=rest_ctx`);
+      const res = await fetch(`${baseUrl}/api/conversation/state?contextId=rest_ctx`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
       expect(res.status).toBe(200);
       const data = await res.json();
       expect(data.ok).toBe(true);
@@ -404,7 +416,7 @@ describe("Phase 20 — Advanced Natural Conversation Engine", () => {
     it("resets conversation state via POST /api/conversation/reset", async () => {
       const res = await fetch(`${baseUrl}/api/conversation/reset`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ contextId: "rest_ctx" }),
       });
 

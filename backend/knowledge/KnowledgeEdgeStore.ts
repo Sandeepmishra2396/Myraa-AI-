@@ -9,11 +9,21 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeEdge,
+  KnowledgeNode,
+  KnowledgeProvenance,
   KnowledgeRelationType,
   KnowledgeStatus,
 } from "./KnowledgeGraphTypes.ts";
-import { ALLOWED_RELATION_TYPES } from "./KnowledgeGraphTypes.ts";
+import {
+  ALLOWED_RELATION_TYPES,
+  DEFAULT_GRAPH_OWNER,
+  getInverseRelationType,
+  isEdgeAccessibleInScope,
+} from "./KnowledgeGraphTypes.ts";
+import { multiAgentContextManager } from "../multiagent/MultiAgentContextManager.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
 
 export class KnowledgeEdgeStore {
   private _edges: Map<string, KnowledgeEdge> = new Map();
@@ -41,6 +51,30 @@ export class KnowledgeEdgeStore {
     return `${sourceId}:${relationType}:${targetId}`;
   }
 
+  private _sanitizeProvenance(provenance: KnowledgeProvenance[]): KnowledgeProvenance[] {
+    return (provenance || []).map((p) => ({
+      ...p,
+      source:
+        typeof p.source === "string"
+          ? outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(p.source)).sanitized
+          : "",
+      ...(typeof p.supportingEvidence === "string"
+        ? {
+            supportingEvidence: outputDataFirewall.sanitizeResult(
+              multiAgentContextManager.redactSecrets(p.supportingEvidence),
+            ).sanitized,
+          }
+        : {}),
+      ...(p.metadata
+        ? {
+            metadata: outputDataFirewall.sanitizeResult(p.metadata, {
+              toolName: "KnowledgeEdgeStore.provenance",
+            }).sanitized,
+          }
+        : {}),
+    }));
+  }
+
   /**
    * Adds a new edge to the store, validating the relation type.
    */
@@ -52,9 +86,16 @@ export class KnowledgeEdgeStore {
       );
     }
 
-    this._edges.set(edge.id, edge);
-    this._indexEdge(edge);
-    return edge;
+    const cleanEdge: KnowledgeEdge = {
+      ...edge,
+      provenance: this._sanitizeProvenance(edge.provenance || []),
+      ownerId: (edge.ownerId || DEFAULT_GRAPH_OWNER).trim(),
+      ...(edge.projectId ? { projectId: edge.projectId.trim() } : {}),
+    };
+
+    this._edges.set(cleanEdge.id, cleanEdge);
+    this._indexEdge(cleanEdge);
+    return cleanEdge;
   }
 
   /**
@@ -112,6 +153,36 @@ export class KnowledgeEdgeStore {
   }
 
   /**
+   * Answers directional or logical inverse relationship queries without storing duplicate reverse edges.
+   * Example: querying "SUPERSEDED_BY" on node B returns outgoing (B --SUPERSEDED_BY--> X)
+   * AND incoming (X --SUPERSEDES--> B).
+   */
+  public findEdgesByRelationOrInverse(
+    nodeId: string,
+    relationType: KnowledgeRelationType,
+    status?: KnowledgeStatus,
+  ): Array<{ edge: KnowledgeEdge; connectedNodeId: string; matchedViaInverse: boolean }> {
+    const out: Array<{ edge: KnowledgeEdge; connectedNodeId: string; matchedViaInverse: boolean }> = [];
+    const seen = new Set<string>();
+    for (const e of this.getOutgoingEdges(nodeId, status)) {
+      if (e.relationType === relationType && !seen.has(e.id)) {
+        seen.add(e.id);
+        out.push({ edge: e, connectedNodeId: e.targetNodeId, matchedViaInverse: false });
+      }
+    }
+    const inverseRel = getInverseRelationType(relationType);
+    if (inverseRel) {
+      for (const e of this.getIncomingEdges(nodeId, status)) {
+        if (e.relationType === inverseRel && !seen.has(e.id)) {
+          seen.add(e.id);
+          out.push({ edge: e, connectedNodeId: e.sourceNodeId, matchedViaInverse: true });
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
    * Retrieves all edges of a given relation type.
    */
   public findByRelationType(relationType: KnowledgeRelationType, status?: KnowledgeStatus): KnowledgeEdge[] {
@@ -142,9 +213,15 @@ export class KnowledgeEdgeStore {
 
     this._deindexEdge(existing);
 
+    const cleanProvenance =
+      updates.provenance !== undefined
+        ? this._sanitizeProvenance(updates.provenance)
+        : existing.provenance;
+
     const updatedEdge: KnowledgeEdge = {
       ...existing,
       ...updates,
+      provenance: cleanProvenance,
       id: existing.id, // ID is immutable
       updatedAt: Date.now(),
     };
@@ -175,10 +252,29 @@ export class KnowledgeEdgeStore {
   }
 
   /**
-   * Returns all edges.
+   * Returns all edges (optionally filtered by access scope).
    */
-  public getAllEdges(): KnowledgeEdge[] {
-    return Array.from(this._edges.values());
+  public getAllEdges(
+    scope?: GraphAccessScope,
+    resolveNode?: (id: string) => KnowledgeNode | undefined,
+  ): KnowledgeEdge[] {
+    const all = Array.from(this._edges.values());
+    return scope ? all.filter((e) => isEdgeAccessibleInScope(e, scope, resolveNode)) : all;
+  }
+
+  /**
+   * Removes edges attached to any removed node IDs (used for scoped reset).
+   */
+  public removeEdgesForNodes(nodeIds: Set<string>): number {
+    let removed = 0;
+    for (const [id, edge] of this._edges.entries()) {
+      if (nodeIds.has(edge.sourceNodeId) || nodeIds.has(edge.targetNodeId)) {
+        this._deindexEdge(edge);
+        this._edges.delete(id);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   /**

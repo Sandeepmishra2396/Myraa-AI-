@@ -5,10 +5,23 @@
  * and cryptographic payload binding tokens.
  */
 
-import type { EnhancedMemory, MemorySource } from "../memory/MemoryTypes.ts";
+import type {
+  EnhancedMemory,
+  MemoryRelationships,
+  MemoryScope,
+  MemorySource,
+  MemoryVerificationStatus,
+} from "../memory/MemoryTypes.ts";
 import type { IdentityRole } from "../security/SecurityTypes.ts";
 
 export type MemoryWriteAction = "CREATE" | "UPDATE" | "ARCHIVE" | "MERGE" | "DELETE";
+
+export type MemoryWriteLifecycleStatus =
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "expired"
+  | "cancelled";
 
 export type MemoryWritePolicy =
   | "always_ask"                    // MANDATORY DEFAULT: all writes require user approval
@@ -26,10 +39,28 @@ export interface MemoryWriteRequest {
   source: MemorySource;
   userId: string;                   // "default"
   provenance: string;               // Originating turn or detector trace ID
-  approved?: boolean;               // undefined = pending, true = approved, false = rejected
+  approved?: boolean;               // undefined = pending, true = approved, false = rejected/expired/cancelled
+  status?: MemoryWriteLifecycleStatus; // Canonical lifecycle state persisted across restarts
   approvedAt?: string;
   rejectedAt?: string;
-  oneTimeToken: string;             // Ephemeral token bound to payloadHash
+  expiredAt?: string;
+  cancelledAt?: string;
+  statusReason?: string;
+  tokenConsumedAt?: string;
+  idempotencyKey?: string;
+  memoryScope?: MemoryScope;
+  projectId?: string;
+  confidenceBasis?: string;
+  verificationStatus?: MemoryVerificationStatus;
+  relationships?: MemoryRelationships;
+  dedupHint?: {
+    match: "exact" | "similar" | "conflict";
+    matchedMemoryId?: string;
+    similarityScore: number;
+    requiresHumanReview: boolean;
+    reason?: string;
+  };
+  oneTimeToken: string;             // Ephemeral token bound to payloadHash (never stored plaintext on disk)
   expiresAt: string;                // Date.now() + 24 hours
 }
 

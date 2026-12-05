@@ -18,7 +18,9 @@ import { resolveApiKeyWithMetadata } from "../server_paths.ts";
 import {
   GeminiSessionFactory,
   classifyGeminiLiveCloseError,
+  createLiveTurnProcessingState,
   invalidateInstructionsCache,
+  processCompletedLiveUserTurn,
   sanitizeGeminiErrorReason,
 } from "../ai/GeminiSessionFactory.ts";
 import { remoteSessionManager } from "../remote/RemoteSessionManager.ts";
@@ -382,19 +384,43 @@ export class ConversationManager {
         epoch: forEpoch,
       });
 
-      // Synchronize durable memories on connection so frontend UI immediately reflects memories across restarts
-      import("../server_memory.ts")
-        .then(async ({ loadMemories }) => {
-          try {
-            const memories = await loadMemories();
-            if (Array.isArray(memories) && !flags.isClientClosed && clientWs.readyState === 1) {
-              this._send(clientWs, {
-                type: "memory_sync",
-                memories,
-              });
-            }
-          } catch {}
-        })
+      // Synchronize filtered durable memories on connection only for authenticated WS recipients (BM-AUD-03)
+      Promise.all([
+        import("../server_memory.ts"),
+        import("../memory/SharedMemoryManager.ts"),
+        import("../remote/EmergencyStopCoordinator.ts"),
+        import("../security/SecurityPolicyEngine.ts"),
+      ])
+        .then(
+          async ([
+            { loadMemories },
+            { filterMemoriesForWsBroadcast, resolveWsBroadcastRecipient },
+            { emergencyStopCoordinator },
+            { securityPolicyEngine },
+          ]) => {
+            try {
+              if (flags.isClientClosed || clientWs.readyState !== 1) return;
+              if (
+                emergencyStopCoordinator.isActive() ||
+                securityPolicyEngine.getMode() === "LOCKDOWN"
+              ) {
+                return;
+              }
+              const recipient = resolveWsBroadcastRecipient(clientWs);
+              if (!recipient) {
+                return;
+              }
+              const memories = await loadMemories();
+              if (Array.isArray(memories) && !flags.isClientClosed && clientWs.readyState === 1) {
+                const safeMemories = filterMemoriesForWsBroadcast(memories as any[], recipient);
+                this._send(clientWs, {
+                  type: "memory_sync",
+                  memories: safeMemories,
+                });
+              }
+            } catch {}
+          },
+        )
         .catch(() => {});
     };
 
@@ -669,6 +695,7 @@ export class ConversationManager {
     // ping/pong heartbeats and desktop_tool_response frames work immediately
     // even while Gemini is still connecting or recreating!
     let audioFramesIn = 0;
+    const textTurnBrainState = createLiveTurnProcessingState();
     clientWs.on("message", async (rawMsg: any) => {
       try {
         remoteSessionManager.recordHeartbeat(clientSessionId || deviceId);
@@ -792,7 +819,16 @@ export class ConversationManager {
           dialogueHistory.push({ role: "user", text: userText });
           persistContextSnapshot();
 
-          const sendTextToSession = (targetSession: any) => {
+          const sendTextToSession = async (targetSession: any) => {
+            await processCompletedLiveUserTurn({
+              userText,
+              clientWs,
+              sessionId: clientSessionId || activeSessionId || undefined,
+              liveSession: targetSession,
+              state: textTurnBrainState,
+              injectIntoLiveSession: true,
+            }).catch(() => {});
+
             if (typeof targetSession?.sendClientContent === "function") {
               targetSession.sendClientContent({
                 turns: [{ role: "user", parts: [{ text: userText }] }],
@@ -804,11 +840,11 @@ export class ConversationManager {
           };
 
           if (session && currentGeminiState === "READY") {
-            sendTextToSession(session);
+            await sendTextToSession(session);
           } else {
             createOrRotateGeminiSession(true)
-              .then((recreated) => {
-                if (recreated) sendTextToSession(recreated);
+              .then(async (recreated) => {
+                if (recreated) await sendTextToSession(recreated);
               })
               .catch(() => {});
           }

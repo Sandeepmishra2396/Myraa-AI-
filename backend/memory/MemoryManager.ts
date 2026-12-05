@@ -27,7 +27,8 @@ import {
   sanitizeStoredMemoryForPrompt,
 } from "../server_memory.ts";
 import { MemoryStore, memoryStore } from "./MemoryStore.ts";
-import { searchMemories as _searchMemories, filterForContext } from "./MemorySearch.ts";
+import { searchMemories as _searchMemories, searchMemoriesHybrid, filterForContext } from "./MemorySearch.ts";
+import { MemoryVectorIndex, memoryVectorIndex } from "./MemoryVectorIndex.ts";
 import { findSimilar } from "./MemoryDeduplicator.ts";
 import { makeEnhancedMemory } from "./MemoryExtractor.ts";
 import type {
@@ -38,6 +39,13 @@ import type {
   Confidence,
   MemoryStatus,
   MemorySource,
+  KnowledgeCategory,
+  MemoryVerificationStatus,
+  MemorySourceProvenance,
+  MemoryRelationships,
+  MemoryScope,
+  MemoryEntityReference,
+  MemoryGovernanceReference,
 } from "./MemoryTypes.ts";
 import type { Memory, MemoryCategory } from "./MemoryTypes.ts";
 
@@ -112,12 +120,23 @@ export class MemoryManager {
   }
 
   /**
-   * Search memories by keyword, category, importance, confidence, source.
-   * Returns ranked results (highest relevance first).
+   * Search memories using hybrid semantic + Unicode keyword + metadata ranking.
+   * Falls back cleanly to deterministic lexical vectors when offline.
    */
   async searchMemories(opts: MemorySearchOptions): Promise<EnhancedMemory[]> {
     const all = await this.store.load();
-    return _searchMemories(all, opts);
+    const isCustomStore = Boolean(this._store && this._store !== memoryStore);
+    const activeIndex = isCustomStore
+      ? new MemoryVectorIndex(
+          // Isolated ephemeral sidecar when testing custom stores; never pollutes canonical memory_vectors.json
+          `${process.cwd()}/.tmp_custom_vectors_${process.pid}.json`,
+        )
+      : memoryVectorIndex;
+    return searchMemoriesHybrid(
+      all,
+      { ...opts, syncSidecar: !isCustomStore },
+      activeIndex,
+    );
   }
 
   // -- Write operations -----------------------------------------------------
@@ -136,6 +155,19 @@ export class MemoryManager {
     importance?: Importance;
     confidence?: Confidence;
     expiresAt?: string;
+    projectId?: string;
+    knowledgeType?: KnowledgeCategory;
+    summary?: string;
+    tags?: string[];
+    confidenceScore?: number;
+    confidenceBasis?: string;
+    verificationStatus?: MemoryVerificationStatus;
+    sourceProvenance?: MemorySourceProvenance;
+    relationships?: MemoryRelationships;
+    memoryScope?: MemoryScope;
+    structuredAttributes?: Record<string, unknown>;
+    entityRefs?: MemoryEntityReference[];
+    governanceReference?: MemoryGovernanceReference;
   }): Promise<EnhancedMemory> {
     const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
     const req = await governingMemoryGate.requestWrite({
@@ -148,6 +180,19 @@ export class MemoryManager {
         importance: data.importance,
         confidence: data.confidence,
         expiresAt: data.expiresAt,
+        projectId: data.projectId,
+        knowledgeType: data.knowledgeType,
+        summary: data.summary,
+        tags: data.tags,
+        confidenceScore: data.confidenceScore,
+        confidenceBasis: data.confidenceBasis,
+        verificationStatus: data.verificationStatus,
+        sourceProvenance: data.sourceProvenance,
+        relationships: data.relationships,
+        memoryScope: data.memoryScope,
+        structuredAttributes: data.structuredAttributes,
+        entityRefs: data.entityRefs,
+        governanceReference: data.governanceReference,
       },
       reason: "MemoryManager.createMemory invocation",
       confidence: data.confidence === "high" ? 0.9 : data.confidence === "low" ? 0.4 : 0.7,
@@ -174,6 +219,19 @@ export class MemoryManager {
       createdAt: req.requestedAt,
       updatedAt: req.requestedAt,
       version: 1,
+      projectId: data.projectId,
+      knowledgeType: data.knowledgeType,
+      summary: data.summary,
+      tags: data.tags,
+      confidenceScore: data.confidenceScore,
+      confidenceBasis: data.confidenceBasis,
+      verificationStatus: data.verificationStatus,
+      sourceProvenance: data.sourceProvenance,
+      relationships: data.relationships,
+      memoryScope: data.memoryScope,
+      structuredAttributes: data.structuredAttributes,
+      entityRefs: data.entityRefs,
+      governanceReference: data.governanceReference,
     };
   }
 
@@ -192,6 +250,19 @@ export class MemoryManager {
       status?: MemoryStatus;
       expiresAt?: string;
       expectedVersion?: number;
+      projectId?: string;
+      knowledgeType?: KnowledgeCategory;
+      summary?: string;
+      tags?: string[];
+      confidenceScore?: number;
+      confidenceBasis?: string;
+      verificationStatus?: MemoryVerificationStatus;
+      sourceProvenance?: MemorySourceProvenance;
+      relationships?: MemoryRelationships;
+      memoryScope?: MemoryScope;
+      structuredAttributes?: Record<string, unknown>;
+      entityRefs?: MemoryEntityReference[];
+      governanceReference?: MemoryGovernanceReference;
     },
   ): Promise<EnhancedMemory | undefined> {
     const existing = await this.getMemory(id);
@@ -268,8 +339,20 @@ export class MemoryManager {
     const { mergeText } = await import("./MemoryDeduplicator.ts");
     const mergedText = mergeText(target.text, source.text, 0.5);
 
-    const sensitiveSet = new Set(["identity", "credentials", "behavior"]);
-    const effectiveCategory = sensitiveSet.has(source.category) ? source.category : target.category;
+    const sensitiveSet = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+    const targetCat = String(target.category || "").toLowerCase();
+    const sourceCat = String(source.category || "").toLowerCase();
+    const targetCogCat = String(target.cognitiveMeta?.category || "").toLowerCase();
+    const sourceCogCat = String(source.cognitiveMeta?.category || "").toLowerCase();
+    const effectiveCategory = sensitiveSet.has(sourceCat)
+      ? source.category
+      : sensitiveSet.has(targetCat)
+        ? target.category
+        : sensitiveSet.has(sourceCogCat)
+          ? source.cognitiveMeta!.category
+          : sensitiveSet.has(targetCogCat)
+            ? target.cognitiveMeta!.category
+            : target.category;
 
     const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
     const req = await governingMemoryGate.requestWrite({
@@ -295,6 +378,7 @@ export class MemoryManager {
 
     return {
       ...target,
+      category: effectiveCategory as any,
       text: mergedText,
       status: "pending_approval" as any,
       updatedAt: req.requestedAt,

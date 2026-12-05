@@ -11,8 +11,13 @@
 
 import crypto from "crypto";
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
+} from "./KnowledgeGraphTypes.ts";
+import {
+  DEFAULT_GRAPH_OWNER,
+  isNodeAccessibleInScope,
 } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeRelationshipResolver, knowledgeRelationshipResolver } from "./KnowledgeRelationshipResolver.ts";
@@ -35,18 +40,24 @@ export class KnowledgeGraphCodingBridge {
   }
 
   /**
-   * Ingests an engineering issue and root cause investigation.
+   * Ingests an engineering issue and root cause investigation within optional isolation scope.
    */
   public ingestInvestigation(
     projectName: string,
     rca: RootCauseAnalysis,
-    issueTitle: string
+    issueTitle: string,
+    scope?: GraphAccessScope,
   ): { issueNode: KnowledgeNode; edges: KnowledgeEdge[] } {
     const now = Date.now();
     const edges: KnowledgeEdge[] = [];
+    const ownerId = (scope?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = (scope?.projectId || projectName).trim();
+    const effectiveScope: GraphAccessScope = { ownerId, projectId, includeUnscopedDefault: false };
 
-    // 1. Ensure project node exists
-    let projNode = this._nodeStore.findByCanonicalName(projectName)[0];
+    // 1. Ensure scoped project node exists
+    let projNode = this._nodeStore
+      .findByCanonicalName(projectName)
+      .find((n) => isNodeAccessibleInScope(n, effectiveScope));
     if (!projNode) {
       projNode = this._nodeStore.addNode({
         id: `kg_node_proj_${crypto.randomBytes(4).toString("hex")}`,
@@ -66,6 +77,8 @@ export class KnowledgeGraphCodingBridge {
         sourceContextIds: [],
         sourceTaskIds: [],
         sourceResearchIds: [],
+        ownerId,
+        projectId,
       });
     }
 
@@ -101,6 +114,8 @@ export class KnowledgeGraphCodingBridge {
       sourceContextIds: [],
       sourceTaskIds: [],
       sourceResearchIds: [],
+      ownerId,
+      projectId,
     });
 
     // 3. Link Project -> HAS_ISSUE -> Issue
@@ -110,6 +125,8 @@ export class KnowledgeGraphCodingBridge {
       targetNodeId: issueNode.id,
       confidence: issueNode.confidence,
       provenance: issueNode.provenance,
+      ownerId,
+      projectId,
     });
     edges.push(edge1);
 
@@ -133,6 +150,8 @@ export class KnowledgeGraphCodingBridge {
         sourceContextIds: [],
         sourceTaskIds: [],
         sourceResearchIds: [],
+        ownerId,
+        projectId,
       });
 
       const edgeAffects = this._relationshipResolver.resolveAndCreateRelationship({
@@ -141,6 +160,8 @@ export class KnowledgeGraphCodingBridge {
         targetNodeId: fileNode.id,
         confidence: 0.90,
         provenance: issueNode.provenance,
+        ownerId,
+        projectId,
       });
       edges.push(edgeAffects);
     }
@@ -154,11 +175,20 @@ export class KnowledgeGraphCodingBridge {
   public ingestVerifiedFix(
     issueNodeId: string,
     changeSet: ChangeSet,
-    report: CodingVerificationReport
+    report: CodingVerificationReport,
+    scope?: GraphAccessScope,
   ): { changeSetNode?: KnowledgeNode; edges: KnowledgeEdge[] } {
     if (!report.verified || !report.testsPassed) {
       throw new Error("Cannot create VERIFIED/FIXED relationships for unverified or failing changes.");
     }
+
+    const issueNode = this._nodeStore.getNode(issueNodeId);
+    if (scope && (!issueNode || !isNodeAccessibleInScope(issueNode, scope))) {
+      throw new Error(`FORBIDDEN_GRAPH_SCOPE: Issue node '${issueNodeId}' is outside caller scope.`);
+    }
+
+    const ownerId = (scope?.ownerId || issueNode?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = scope?.projectId?.trim() || issueNode?.projectId;
 
     const now = Date.now();
     const edges: KnowledgeEdge[] = [];
@@ -193,6 +223,8 @@ export class KnowledgeGraphCodingBridge {
       sourceContextIds: [],
       sourceTaskIds: [changeSet.taskId],
       sourceResearchIds: [],
+      ownerId,
+      ...(projectId ? { projectId } : {}),
     });
 
     // Link Issue -> FIXED_BY -> ChangeSet
@@ -202,6 +234,8 @@ export class KnowledgeGraphCodingBridge {
       targetNodeId: changeSetNode.id,
       confidence: 0.95,
       provenance: changeSetNode.provenance,
+      ownerId,
+      ...(projectId ? { projectId } : {}),
     });
     edges.push(fixedEdge);
 

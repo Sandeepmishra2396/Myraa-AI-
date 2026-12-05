@@ -18,6 +18,9 @@ import {
   UNTRUSTED_ADAPTIVE_END,
   UNTRUSTED_ADAPTIVE_DIRECTIVE,
   EMBEDDED_DELIMITER_REGEX,
+  ADAPTIVE_MIN_CONTENT_FLOOR,
+  ADAPTIVE_SECURITY_WRAPPER_LENGTH,
+  ADAPTIVE_MIN_EFFECTIVE_BUDGET,
 } from "../../backend/companion/AdaptiveContextRetriever.ts";
 import { CompanionPersonaStore } from "../../backend/companion/CompanionPersonaStore.ts";
 import { DEFAULT_COMPANION_PERSONA, type CompanionPersona } from "../../backend/companion/CompanionPersonaTypes.ts";
@@ -774,6 +777,46 @@ describe("Stage 10.4: Adaptive Context Retrieval Unit Tests", () => {
       expect(instructions.startsWith(BASE_INSTRUCTIONS.substring(0, 100))).toBe(true);
       expect(instructions).toContain("CRITICAL SPEECHSTYLE, PROSODY & EXPRESSIVE VOICE GUIDELINES:");
       expect(instructions).toContain("18. DETERMINISTIC PROMPT-INJECTION DEFENSE & TRUST BOUNDARY (PHASE 10B):");
+    });
+
+    it("33. Minimum 592-char effective budget contract preserves security wrapper and accurately reports effective limits under small configured budgets", async () => {
+      const longMemories: EnhancedMemory[] = Array.from({ length: 10 }, (_, i) => ({
+        id: `small-budget-mem-${i}`,
+        category: "fact",
+        text: `Detailed architecture note #${i} covering durable governance proofs and isolation checks. `.repeat(4),
+        importance: "high",
+        confidence: "high",
+        source: "user_explicit",
+        status: "active",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }));
+      mockMemoryManager.load = vi.fn().mockResolvedValue(longMemories);
+
+      expect(ADAPTIVE_SECURITY_WRAPPER_LENGTH).toBe(492);
+      expect(ADAPTIVE_MIN_CONTENT_FLOOR).toBe(100);
+      expect(ADAPTIVE_MIN_EFFECTIVE_BUDGET).toBe(592);
+
+      for (const smallBudget of [0, 250, 400]) {
+        const res = await retriever.retrieveAndAssembleContext({ contextCharBudget: smallBudget });
+        expect(res.diagnostics.budgetLimit).toBe(smallBudget);
+        expect(res.diagnostics.minimumEffectiveBudget).toBe(592);
+        expect(res.diagnostics.effectiveBudgetLimit).toBe(592);
+        expect(res.diagnostics.assembledLength).toBe(res.assembledCard.length);
+        expect(res.diagnostics.assembledLength).toBeLessThanOrEqual(592);
+        expect(res.diagnostics.assembledLength).toBeGreaterThanOrEqual(ADAPTIVE_SECURITY_WRAPPER_LENGTH);
+        expect(res.diagnostics.truncated).toBe(true);
+        // Security fence and directive remain completely intact (never degraded for small budgets)
+        expect(res.assembledCard).toContain(UNTRUSTED_ADAPTIVE_START);
+        expect(res.assembledCard).toContain(UNTRUSTED_ADAPTIVE_DIRECTIVE);
+        expect(res.assembledCard).toContain(UNTRUSTED_ADAPTIVE_END);
+      }
+
+      // Larger configured budget (> 592) uses the caller budget as effectiveBudgetLimit
+      const standardRes = await retriever.retrieveAndAssembleContext({ contextCharBudget: 900 });
+      expect(standardRes.diagnostics.budgetLimit).toBe(900);
+      expect(standardRes.diagnostics.effectiveBudgetLimit).toBe(900);
+      expect(standardRes.diagnostics.assembledLength).toBeLessThanOrEqual(900);
     });
   });
 });

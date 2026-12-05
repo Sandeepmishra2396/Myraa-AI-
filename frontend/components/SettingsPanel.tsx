@@ -28,12 +28,17 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { MyraaSettings, SupportedLanguageSetting, DEFAULT_SETTINGS, loadSettings, saveSettings } from "../lib/settingsStore";
+import { getAccessToken, saveSessionMetadata, setAuthTokens } from "../lib/secureTokenStore";
 import { StoredRemoteSession, STORAGE_KEY } from "./remote/CloudPairingModal";
 import { authenticatedRemoteFetch } from "../lib/remoteAuth";
+
+type SettingsTab = "general" | "voice" | "system" | "security" | "memory" | "about";
 
 interface SettingsPanelProps {
   isOpen: boolean;
   onClose: () => void;
+  /** Optional tab to focus when opened externally. */
+  requestedTab?: SettingsTab;
   /** Current settings (owned by App so wake-word state stays in sync). */
   settings: MyraaSettings;
   /** Persist a settings patch (also notifies App of changes). */
@@ -45,8 +50,6 @@ interface SettingsPanelProps {
   memories?: any[];
   onOpenMemoryDashboard?: () => void;
 }
-
-type SettingsTab = "general" | "voice" | "system" | "security" | "memory" | "about";
 
 /** A single toggle row styled with Light Blue and Dark theme tokens. */
 function ToggleRow({
@@ -90,6 +93,7 @@ function ToggleRow({
 export function SettingsPanel({
   isOpen,
   onClose,
+  requestedTab,
   settings,
   onChange,
   themeColor,
@@ -100,6 +104,12 @@ export function SettingsPanel({
   onOpenMemoryDashboard,
 }: SettingsPanelProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+
+  useEffect(() => {
+    if (isOpen && requestedTab) {
+      setActiveTab(requestedTab);
+    }
+  }, [isOpen, requestedTab]);
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [agentHealth, setAgentHealth] = useState<{
     online: boolean;
@@ -150,7 +160,7 @@ export function SettingsPanel({
             if (fetchedRole !== remoteSession.role) {
               const updated: StoredRemoteSession = { ...remoteSession, role: fetchedRole };
               try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+                saveSessionMetadata(updated);
               } catch {}
               onSessionUpdate?.(updated);
             }
@@ -227,7 +237,115 @@ export function SettingsPanel({
   const [savingKey, setSavingKey] = useState(false);
   const [keyStatusMsg, setKeyStatusMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // Fetch API key status whenever Settings panel opens
+  // Desktop Control Passcode management state
+  const [desktopGateStatus, setDesktopGateStatus] = useState<{
+    unlocked: boolean;
+    status: string;
+    isConfigured: boolean;
+    failedAttempts?: number;
+  } | null>(null);
+  const [desktopPasscodeInput, setDesktopPasscodeInput] = useState("");
+  const [showDesktopPasscode, setShowDesktopPasscode] = useState(false);
+  const [savingDesktopPasscode, setSavingDesktopPasscode] = useState(false);
+  const [desktopPasscodeMsg, setDesktopPasscodeMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const ensureOperatorAccessToken = async (): Promise<string | null> => {
+    const existing = getAccessToken();
+    if (existing) return existing;
+    try {
+      const res = await fetch("/api/security/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId: "desktop_local",
+          identityId: "local_operator",
+          role: "standard",
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.tokens?.accessToken) {
+          setAuthTokens({
+            accessToken: data.tokens.accessToken,
+            refreshToken: data.tokens.refreshToken,
+          });
+          return data.tokens.accessToken;
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const fetchDesktopGateStatus = async () => {
+    try {
+      const res = await fetch("/api/security/desktop-gate/status", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setDesktopGateStatus(data);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleSaveDesktopPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = desktopPasscodeInput.trim();
+    if (!clean || savingDesktopPasscode) return;
+    setSavingDesktopPasscode(true);
+    setDesktopPasscodeMsg(null);
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch("/api/security/desktop-passcode", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ newPasscode: clean }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to save passcode (HTTP ${res.status})`);
+      }
+      setDesktopPasscodeInput("");
+      setDesktopPasscodeMsg({
+        type: "success",
+        text: data.message || "Naya desktop control passcode successfully set ho gaya hai!",
+      });
+      await fetchDesktopGateStatus();
+    } catch (err: any) {
+      setDesktopPasscodeMsg({
+        type: "error",
+        text: err?.message || "Failed to set desktop passcode.",
+      });
+    } finally {
+      setSavingDesktopPasscode(false);
+    }
+  };
+
+  const handleLockDesktopGate = async () => {
+    setDesktopPasscodeMsg(null);
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch("/api/security/desktop-gate/lock", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ reason: "Locked manually from Settings" }),
+      });
+      if (res.ok) {
+        setDesktopPasscodeMsg({ type: "success", text: "Desktop control lock kar diya gaya hai." });
+        await fetchDesktopGateStatus();
+      }
+    } catch {}
+  };
+
+  // Fetch API key & desktop gate status whenever Settings panel opens
   const fetchKeyStatus = async () => {
     try {
       const res = await fetch("/api/config", { cache: "no-store" });
@@ -243,6 +361,7 @@ export function SettingsPanel({
   useEffect(() => {
     if (isOpen) {
       fetchKeyStatus();
+      fetchDesktopGateStatus();
     }
   }, [isOpen]);
 
@@ -454,11 +573,6 @@ export function SettingsPanel({
                       checked={settings.autoStart}
                       onChange={(v) => {
                         onChange({ autoStart: v });
-                        void fetch("/api/settings", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({ autoStart: v }),
-                        }).catch(() => {});
                       }}
                     />
 
@@ -988,6 +1102,116 @@ export function SettingsPanel({
                     </p>
                   </div>
 
+                  {/* Desktop Control Passcode Card */}
+                  <div className="neural-glass-subtle rounded-2xl p-4 border border-slate-200 dark:border-[#202938]/60 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Lock size={14} className="text-[#0284C7]" />
+                        <span className="text-xs font-mono font-bold text-slate-900 dark:text-[#F4F7FB] uppercase tracking-wider">
+                          Desktop Control Passcode
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold ${
+                            desktopGateStatus?.isConfigured
+                              ? "text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
+                              : "text-amber-600 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
+                          }`}
+                        >
+                          {desktopGateStatus?.isConfigured ? "CONFIGURED" : "NOT SET"}
+                        </span>
+                        {desktopGateStatus?.isConfigured && (
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold ${
+                              desktopGateStatus.unlocked
+                                ? "text-[#0284C7] bg-[#0284C7]/10 border-[#0284C7]/30"
+                                : "text-slate-600 dark:text-[#8994A6] bg-slate-500/10 border-slate-500/20"
+                            }`}
+                          >
+                            {desktopGateStatus.unlocked ? "UNLOCKED" : "LOCKED"}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] font-sans text-slate-600 dark:text-[#8994A6] leading-relaxed">
+                      {desktopGateStatus?.isConfigured
+                        ? "Naya desktop control passcode set ya update karein. Aap MYRAA se bolkar ('naya desktop code set karo') bhi code set kar sakte hain."
+                        : "Abhi koi desktop control passcode set nahi hai. Niche apna naya code set karein (ya MYRAA se bolein: 'naya desktop code set karo')."}
+                    </p>
+
+                    {isLocalOrigin ? (
+                      <form onSubmit={handleSaveDesktopPasscode} className="space-y-2.5">
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showDesktopPasscode ? "text" : "password"}
+                              value={desktopPasscodeInput}
+                              onChange={(e) => setDesktopPasscodeInput(e.target.value)}
+                              placeholder={
+                                desktopGateStatus?.isConfigured
+                                  ? "Enter new desktop passcode..."
+                                  : "Set your desktop passcode (e.g. Jarvis 99)..."
+                              }
+                              data-testid="desktop-passcode-input"
+                              className="w-full pr-9 pl-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#202938] bg-white dark:bg-white/5 text-xs text-slate-900 dark:text-[#F4F7FB] font-mono focus:outline-none focus:border-[#0284C7] transition"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowDesktopPasscode(!showDesktopPasscode)}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                              title={showDesktopPasscode ? "Hide passcode" : "Show passcode"}
+                            >
+                              {showDesktopPasscode ? <EyeOff size={14} /> : <Eye size={14} />}
+                            </button>
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={!desktopPasscodeInput.trim() || savingDesktopPasscode}
+                            data-testid="save-desktop-passcode-btn"
+                            className="px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0284C7]/90 disabled:opacity-50 text-white text-xs font-mono font-semibold transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                          >
+                            {savingDesktopPasscode ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <KeyRound size={13} />
+                            )}
+                            <span>{desktopGateStatus?.isConfigured ? "Update Code" : "Set Code"}</span>
+                          </button>
+                        </div>
+
+                        {desktopGateStatus?.unlocked && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={handleLockDesktopGate}
+                              className="text-[11px] font-mono text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                            >
+                              Lock Desktop Control Now
+                            </button>
+                          </div>
+                        )}
+
+                        {desktopPasscodeMsg && (
+                          <div
+                            className={`text-[11px] font-mono px-3 py-2 rounded-xl border ${
+                              desktopPasscodeMsg.type === "success"
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                            }`}
+                          >
+                            {desktopPasscodeMsg.text}
+                          </div>
+                        )}
+                      </form>
+                    ) : (
+                      <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2">
+                        Desktop passcode can only be changed directly on the local desktop host (localhost).
+                      </div>
+                    )}
+                  </div>
+
                   {/* Active Defense Tiers */}
                   <div className="neural-glass-subtle rounded-2xl p-4 border border-slate-200 dark:border-[#202938]/60 space-y-3">
                     <div className="text-xs font-mono font-bold text-[#0284C7] uppercase tracking-wider">
@@ -1044,9 +1268,13 @@ export function SettingsPanel({
                       onClick={async () => {
                         if (confirm("Trigger Emergency Stop? All active background tasks and agents will halt immediately.")) {
                           try {
+                            const token = await ensureOperatorAccessToken();
+                            const headers: Record<string, string> = { "Content-Type": "application/json" };
+                            if (token) headers.Authorization = `Bearer ${token}`;
                             await fetch("/api/remote/emergency-stop", {
                               method: "POST",
-                              headers: { "Content-Type": "application/json" },
+                              credentials: "same-origin",
+                              headers,
                               body: JSON.stringify({ reason: "Manual Emergency Halt via Settings" }),
                             });
                             alert("Emergency Stop activated.");

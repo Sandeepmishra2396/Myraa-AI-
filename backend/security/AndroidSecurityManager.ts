@@ -336,6 +336,16 @@ export class AndroidSecurityManager {
     const target = sessions.find((s) => s.sessionId === sessionId);
 
     if (!target) {
+      const idSession = identityAuthManager.getSession(sessionId);
+      if (idSession) {
+        const isOwner = idSession.deviceId === secContext.deviceId;
+        if (!this._isAdminOrLocal(secContext) && !isOwner) {
+          return { success: false, errorCode: "UNAUTHORIZED", message: "Permission denied. You can only terminate your own sessions unless you are an admin." };
+        }
+        identityAuthManager.revokeSession(sessionId, reason || "Terminated by operator");
+        this._audit("SESSION_REVOKED", secContext, `Session '${sessionId}' terminated.`);
+        return { success: true, message: `Session '${sessionId}' terminated.` };
+      }
       return { success: false, errorCode: "DEVICE_NOT_FOUND", message: `Session '${sessionId}' not found or already closed.` };
     }
 

@@ -13,6 +13,7 @@ import * as path from "path";
 import crypto from "crypto";
 import { dataFile, DATA_DIR } from "../server_paths.ts";
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
   KnowledgeGraphSnapshot,
@@ -194,11 +195,11 @@ export class KnowledgeGraphStore {
   }
 
   /**
-   * Computes comprehensive graph statistics.
+   * Computes comprehensive graph statistics (optionally scoped by owner/project).
    */
-  public getStats(): GraphStats {
-    const allNodes = this.nodes.getAllNodes();
-    const allEdges = this.edges.getAllEdges();
+  public getStats(scope?: GraphAccessScope): GraphStats {
+    const allNodes = this.nodes.getAllNodes(scope);
+    const allEdges = this.edges.getAllEdges(scope, (id) => this.nodes.getNode(id));
 
     const nodesByType: Record<string, number> = {};
     for (const n of allNodes) {
@@ -233,10 +234,18 @@ export class KnowledgeGraphStore {
   }
 
   /**
-   * Resets the entire graph (used in tests or manual reset).
+   * Resets the graph (full global reset if unscoped, or removes only matching owner/project subgraph when scoped).
    */
-  public async reset(): Promise<void> {
+  public async reset(scope?: GraphAccessScope): Promise<void> {
     this.assertMutationPermitted("RESET_GRAPH");
+    if (scope && !scope.isAdmin) {
+      const removedNodeIds = this.nodes.removeNodesInScope(scope);
+      if (removedNodeIds.length > 0) {
+        this.edges.removeEdgesForNodes(new Set(removedNodeIds));
+      }
+      await this.persist();
+      return;
+    }
     this.nodes.clear();
     this.edges.clear();
     this._snapshots.clear();

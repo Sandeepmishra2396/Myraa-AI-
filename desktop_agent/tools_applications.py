@@ -436,6 +436,11 @@ def open_application(args: Dict[str, Any]) -> Dict[str, Any]:
     spec = _resolve_app(str(name))
 
     extra_args: list[str] = []
+    # If user requests new window for code editors (VS Code / Cursor)
+    if spec.get("image") == "Code.exe" or "vscode" in spec.get("label", "").lower() or "cursor" in spec.get("label", "").lower():
+        if args.get("new_window") or args.get("newWindow") or args.get("new") or args.get("new_win"):
+            extra_args.append("-n")
+
     target = args.get("path") or args.get("file") or args.get("folder") or args.get("target")
     if target:
         from .tools_files import _resolve_folder
@@ -447,11 +452,13 @@ def open_application(args: Dict[str, Any]) -> Dict[str, Any]:
 
     pid = _launch(spec, extra_args)
     # Bring newly opened window to foreground on desktop
-    import time
-    time.sleep(0.35)
     try:
-        from .tools_windows import force_bring_to_foreground
-        force_bring_to_foreground(spec.get("label", "")) or force_bring_to_foreground(str(name))
+        from .tools_windows import wait_and_bring_to_foreground
+        wait_and_bring_to_foreground(
+            target=[spec.get("label", ""), str(name), spec.get("image", "").replace(".exe", "")],
+            pid=pid,
+            timeout_sec=3.0,
+        )
     except Exception:
         pass
 
@@ -489,18 +496,24 @@ def open_in_vscode(args: Dict[str, Any]) -> Dict[str, Any]:
     else:
         resolved = _resolve_folder(raw)
     vscode_exe = _find_vscode_path()
+    cmd = [vscode_exe]
+    if args.get("new_window") or args.get("newWindow") or args.get("new") or args.get("new_win"):
+        cmd.append("-n")
+    cmd.append(str(resolved))
     proc = subprocess.Popen(
-        [vscode_exe, str(resolved)],
+        cmd,
         shell=False,
         close_fds=True,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
-    import time
-    time.sleep(0.4)
     try:
-        from .tools_windows import force_bring_to_foreground
-        force_bring_to_foreground("Visual Studio Code") or force_bring_to_foreground("Code")
+        from .tools_windows import wait_and_bring_to_foreground
+        wait_and_bring_to_foreground(
+            target=["Visual Studio Code", "Code", Path(str(resolved)).name, str(resolved)],
+            pid=int(proc.pid or 0),
+            timeout_sec=3.5,
+        )
     except Exception:
         pass
     return {

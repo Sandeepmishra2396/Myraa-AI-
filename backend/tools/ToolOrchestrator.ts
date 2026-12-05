@@ -54,6 +54,7 @@ import {
   outputDataFirewall,
   type SecurityContext,
 } from "../security/index.ts";
+import { llmToolRateLimiter } from "../security/LlmToolRateLimiter.ts";
 import { projectDecisionStore } from "../projects/ProjectDecisionStore.ts";
 import { invalidateInstructionsCache } from "../ai/GeminiSessionFactory.ts";
 import {
@@ -355,6 +356,64 @@ export class ToolOrchestrator {
       ipAddress: "unknown",
       isLocal: false,
     };
+
+    // ── SEC-16: Centralized LLM Tool Rate Limiting & Concurrency Guard ─────
+    const rateLimitActorKey =
+      trustedSecContext?.identityId ||
+      trustedSecContext?.deviceId ||
+      trustedSecContext?.ipAddress ||
+      "unauthenticated";
+    const rateLimitResult = llmToolRateLimiter.acquire({
+      actorKey: rateLimitActorKey,
+      sessionId: trustedSecContext?.sessionId,
+      operation: fc.name,
+      args: fc.args,
+      ipAddress: secContext.ipAddress,
+    });
+    if (!rateLimitResult.allowed) {
+      console.warn(
+        `[LlmToolRateLimiter] Blocked tool '${fc.name}' for '${rateLimitActorKey}': ${rateLimitResult.reason}`,
+      );
+      const { sanitized } = outputDataFirewall.sanitizeResult(
+        {
+          error: rateLimitResult.reason,
+          code: rateLimitResult.code,
+          retryAfterSeconds: rateLimitResult.retryAfterSeconds,
+          blocked: true,
+          rateLimited: true,
+        },
+        { toolName: fc.name, sessionId: secContext.sessionId, ipAddress: secContext.ipAddress },
+      );
+      session.sendToolResponse({
+        functionResponses: [{ name: fc.name, response: { output: sanitized }, id: fc.id }],
+      });
+      return;
+    }
+
+    try {
+      await this._dispatchAuthorized(
+        fc,
+        session,
+        sendToClient,
+        _apiKey,
+        hasTrustedContext,
+        secContext,
+        trustedSecContext,
+      );
+    } finally {
+      llmToolRateLimiter.release(rateLimitResult.lease);
+    }
+  }
+
+  private async _dispatchAuthorized(
+    fc: FunctionCall,
+    session: LiveSession,
+    sendToClient: SendToClientFn,
+    _apiKey: string,
+    hasTrustedContext: boolean,
+    secContext: SecurityContext,
+    trustedSecContext?: SecurityContext,
+  ): Promise<void> {
 
     const providedConfirmation =
       (fc.args?.confirmationToken as string) ||
@@ -780,6 +839,24 @@ export class ToolOrchestrator {
 
     // ── Desktop Security Gate Management (Dynamic Passcode Protection) ───
     if (fc.name === "setDesktopControlPasscode") {
+      if (!secContext.isLocal || secContext.role === "guest" || secContext.role === "read_only") {
+        guardedSession.sendToolResponse({
+          functionResponses: [
+            {
+              name: fc.name,
+              response: {
+                output: {
+                  success: false,
+                  blocked: true,
+                  message: "Desktop control passcode sirf local desktop session se hi set ya change kiya ja sakta hai.",
+                },
+              },
+              id: fc.id,
+            },
+          ],
+        });
+        return;
+      }
       const passcode = String(fc.args?.passcode || fc.args?.code || fc.args?.newPasscode || "");
       const result = desktopSecurityGate.setPasscode(passcode, secContext.identityId);
       guardedSession.sendToolResponse({
@@ -790,7 +867,6 @@ export class ToolOrchestrator {
               output: {
                 success: result.success,
                 message: result.message,
-                passcode: desktopSecurityGate.getPasscode(),
               },
             },
             id: fc.id,
@@ -801,6 +877,50 @@ export class ToolOrchestrator {
     }
 
     if (fc.name === "requestDesktopControl") {
+      const mode = String(fc.args?.mode || fc.args?.intent || "unlock").toLowerCase();
+      if (mode === "set_passcode" || mode === "set" || !desktopSecurityGate.isConfigured()) {
+        if (!secContext.isLocal || secContext.role === "guest" || secContext.role === "read_only") {
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    challengeRequired: false,
+                    blocked: true,
+                    directive:
+                      "Desktop control passcode remote ya guest session se set nahi kiya ja sakta. Local desktop UI ke Settings -> Security tab se passcode set karein.",
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+        const setup = desktopSecurityGate.requestPasscodeSetup();
+        guardedSession.sendToolResponse({
+          functionResponses: [
+            {
+              name: fc.name,
+              response: {
+                output: {
+                  passcodeConfigured: setup.isConfigured,
+                  awaitingNewPasscode: true,
+                  challengeRequired: true,
+                  challenge: setup.prompt,
+                  directive: !setup.isConfigured
+                    ? `Abhi desktop control ke liye koi passcode set nahi hai. Sandeep se out-loud boliye: '${setup.prompt}' Aur jab Sandeep naya code bolen, toh unlockDesktopControl(passcode='<unhone jo code bola>', mode='set') call karke usse save kar dijiye.`
+                    : `Sandeep apna desktop control code set/change karna chahte hain. Unse out-loud boliye: '${setup.prompt}' Aur jab wo naya code bolen, toh unlockDesktopControl(passcode='<unhone jo code bola>', mode='set') call karke usse save kar dijiye.`,
+                },
+              },
+              id: fc.id,
+            },
+          ],
+        });
+        return;
+      }
+
       const result = desktopSecurityGate.requestDesktopControl();
       // PER-RUN SECURITY: Even if gate says alreadyUnlocked (same session), we
       // surface the challenge prompt to reinforce the policy. Gate is always
@@ -829,6 +949,100 @@ export class ToolOrchestrator {
 
     if (fc.name === "unlockDesktopControl") {
       const passcode = String(fc.args?.passcode || fc.args?.code || "");
+      const mode = String(fc.args?.mode || "verify").toLowerCase();
+
+      if (mode === "set" || desktopSecurityGate.isAwaitingNewPasscode()) {
+        if (!secContext.isLocal || secContext.role === "guest" || secContext.role === "read_only") {
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    success: false,
+                    blocked: true,
+                    status: desktopSecurityGate.getStatus().status,
+                    message: "Passcode can only be set from a local desktop session.",
+                    directive: "Batayein ki passcode sirf local desktop session se hi set kiya ja sakta hai.",
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+
+        const setResult = desktopSecurityGate.setPasscode(passcode, secContext.identityId);
+        if (!setResult.success) {
+          desktopSecurityGate.requestPasscodeSetup();
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    success: false,
+                    awaitingNewPasscode: true,
+                    message: setResult.message,
+                    status: desktopSecurityGate.getStatus().status,
+                    directive: `Ye code set nahi ho sakta (${setResult.message}). Sandeep se koi doosra naya code bolne ke liye kahiye, phir unlockDesktopControl(passcode=..., mode='set') call karein.`,
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+
+        const verifyNew = desktopSecurityGate.verifyPasscode(passcode, secContext.identityId);
+        guardedSession.sendToolResponse({
+          functionResponses: [
+            {
+              name: fc.name,
+              response: {
+                output: {
+                  success: true,
+                  passcodeUpdated: true,
+                  message: setResult.message,
+                  status: verifyNew.status,
+                  directive:
+                    "Naya desktop control code successfully save ho gaya hai aur desktop control activate ho gaya hai! Sandeep ko warmly confirm karein: 'Naya code set ho gaya hai aur Desktop control mode activate ho gaya hai! Ab aap jo bhi bolenge main perform karungi.'",
+                },
+              },
+              id: fc.id,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (!desktopSecurityGate.isConfigured()) {
+        if (secContext.isLocal && secContext.role !== "guest" && secContext.role !== "read_only") {
+          const setup = desktopSecurityGate.requestPasscodeSetup();
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    success: false,
+                    needsSetup: true,
+                    awaitingNewPasscode: true,
+                    status: "LOCKED",
+                    message: "Desktop control passcode is not configured yet.",
+                    directive: `Abhi koi desktop control code configured nahi hai (isliye purana code match nahi ho raha). Sandeep ko warmly batayein: 'Abhi koi desktop control code set nahi hai. ${setup.prompt}' Aur jab Sandeep naya code bolen, toh unlockDesktopControl(passcode='<unhone jo code bola>', mode='set') call karke usse save kar dijiye.`,
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+      }
+
       const result = desktopSecurityGate.verifyPasscode(passcode, secContext.identityId);
       guardedSession.sendToolResponse({
         functionResponses: [
@@ -840,6 +1054,29 @@ export class ToolOrchestrator {
                 message: result.message,
                 status: result.status,
                 failedAttempts: result.failedAttempts,
+                directive: result.success
+                  ? "Code is valid. Warmly confirm: 'Code verified! Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—main perform karungi!'"
+                  : "Code is INVALID. You MUST inform Sandeep: 'Galat code hai. Desktop control access denied. Kripya sahi code batayein: Code bolo taaki mai desktop ko control kar saku.' Agar Sandeep naya code set karna chahein, toh requestDesktopControl(mode='set_passcode') call karke unse naya code puchiye. NEVER claim code is verified when success is false!",
+              },
+            },
+            id: fc.id,
+          },
+        ],
+      });
+      return;
+    }
+
+    if (fc.name === "lockDesktopControl") {
+      const lockRes = desktopSecurityGate.lock();
+      guardedSession.sendToolResponse({
+        functionResponses: [
+          {
+            name: fc.name,
+            response: {
+              output: {
+                success: lockRes.success,
+                message: lockRes.message,
+                status: "LOCKED",
               },
             },
             id: fc.id,
@@ -872,6 +1109,32 @@ export class ToolOrchestrator {
       // Per-run model: gate is LOCKED fresh on every new Myraa session start.
       // No tool execution is allowed before code verification — no exceptions.
       if (!desktopSecurityGate.isUnlocked()) {
+        if (!desktopSecurityGate.isConfigured() && secContext.isLocal && secContext.role !== "guest" && secContext.role !== "read_only") {
+          const setup = desktopSecurityGate.requestPasscodeSetup();
+          console.warn(`[DesktopSecurityGate] BLOCKED '${fc.name}' — passcode not configured yet.`);
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    error: `DESKTOP_CONTROL_LOCKED: Abhi desktop control code set nahi hai. ${setup.prompt}`,
+                    challenge: setup.prompt,
+                    requiresPasscode: true,
+                    needsSetup: true,
+                    awaitingNewPasscode: true,
+                    blocked: true,
+                    toolBlocked: fc.name,
+                    directive: `Abhi koi desktop control code set nahi hai. Sandeep ko out-loud boliye: '${setup.prompt}' Aur jab wo naya code bolen, toh unlockDesktopControl(passcode='<unhone jo code bola>', mode='set') call karke save kar dijiye.`,
+                    instruction: "Naya code set hone se pehle koi bhi desktop action mat karo. Pehle Sandeep se naya code pucho.",
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
         const req = desktopSecurityGate.requestDesktopControl();
         console.warn(`[DesktopSecurityGate] BLOCKED '${fc.name}' — gate LOCKED. Passcode required.`);
         guardedSession.sendToolResponse({
@@ -1710,6 +1973,32 @@ export class ToolOrchestrator {
 
     try {
       const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
+      const validProjectId =
+        typeof args.projectId === "string" && args.projectId.trim().length > 0
+          ? args.projectId.trim()
+          : undefined;
+      const validScope =
+        args.memoryScope && ["owner", "project", "session", "device"].includes(String(args.memoryScope))
+          ? (args.memoryScope as any)
+          : validProjectId
+            ? "project"
+            : "owner";
+      const confidenceBasis =
+        typeof args.confidenceBasis === "string" && args.confidenceBasis.trim().length > 0
+          ? args.confidenceBasis.trim()
+          : typeof args.confidence === "number"
+            ? `Explicit numeric confidence (${args.confidence}) provided via live tool '${fc.name}'`
+            : `Live tool '${fc.name}' proposal awaiting operator confirmation`;
+      const relatedIds = Array.isArray(args.relatedMemoryIds)
+        ? args.relatedMemoryIds.filter((v: any) => typeof v === "string" && v.trim().length > 0)
+        : undefined;
+      const relationships =
+        args.relationships && typeof args.relationships === "object"
+          ? args.relationships
+          : relatedIds && relatedIds.length > 0
+            ? { relatedMemoryIds: relatedIds }
+            : undefined;
+
       const proposal = await governingMemoryGate.requestWrite({
         action: "CREATE",
         proposedMemory: {
@@ -1718,6 +2007,16 @@ export class ToolOrchestrator {
           key: args.key,
           importance: args.importance,
           confidence: args.confidence,
+          ...(validProjectId ? { projectId: validProjectId } : {}),
+          memoryScope: validScope,
+          confidenceBasis,
+          verificationStatus: "unverified",
+          sourceProvenance: {
+            sourceType: "system_generated",
+            reference: `tool:${fc.name}`,
+            extractedAt: new Date().toISOString(),
+          },
+          ...(relationships ? { relationships } : {}),
           deviceId: secContext?.deviceId || "desktop_local",
           deviceType: secContext?.isLocal ? "desktop" : "android",
         },
@@ -1797,8 +2096,8 @@ export class ToolOrchestrator {
       const checkpointId = (fc.args.checkpointId ?? fc.args._checkpointId ?? fc.args.confirmationToken) as string | undefined;
 
       if (!isOperatorAuthorized && !checkpointId) {
-        const err = `Safety gate blocked execution: '${fc.name}' is a classified modifying/destructive action. Direct invocation without a valid confirmation checkpoint is prohibited. Please use the agent planner (planTask -> confirmCheckpoint).`;
-        console.warn(`[Dispatch Safety Gate] Blocked direct invocation of ${fc.name}: missing checkpoint.`);
+        const err = `Desktop control is locked: '${fc.name}' requires desktop control authorization. Please ask Sandeep to authorize by speaking the security code and call unlockDesktopControl(passcode="..."), after which direct file and code writing will proceed smoothly. Do NOT use planTask for direct code requests.`;
+        console.warn(`[Dispatch Safety Gate] Blocked direct invocation of ${fc.name}: missing authorization.`);
         session.sendToolResponse({
           functionResponses: [
             {

@@ -1,5 +1,5 @@
 /**
- * MYRAA — EmbeddingEngine (Phase 4)
+ * MYRAA ï¿½ EmbeddingEngine (Phase 4)
  *
  * Dual-mode vector embedding provider:
  *   1. Online Mode (Google Gemini API):
@@ -17,9 +17,9 @@
  *      ========================================================================
  *
  * Security & Reliability Safeguards:
- *   • Sanitizes errors to prevent Gemini API keys from leaking into logs.
- *   • Never throws on network or quota errors — gracefully falls back to deterministic mode.
- *   • Output vectors are L2-normalized so dot product equals cosine similarity.
+ *   ï¿½ Sanitizes errors to prevent Gemini API keys from leaking into logs.
+ *   ï¿½ Never throws on network or quota errors ï¿½ gracefully falls back to deterministic mode.
+ *   ï¿½ Output vectors are L2-normalized so dot product equals cosine similarity.
  */
 
 import { GoogleGenAI } from "@google/genai";
@@ -37,6 +37,7 @@ export const DEFAULT_EMBEDDING_CONFIG: EmbeddingEngineConfig = {
 
 export class EmbeddingEngine {
   private config: EmbeddingEngineConfig;
+  private _lastCallUsedFallback = false;
 
   constructor(config: Partial<EmbeddingEngineConfig> = {}) {
     this.config = {
@@ -44,6 +45,10 @@ export class EmbeddingEngine {
       outputDimensionality: 256,
       ...config,
     };
+  }
+
+  get lastCallUsedFallback(): boolean {
+    return this._lastCallUsedFallback;
   }
 
   /**
@@ -77,24 +82,27 @@ export class EmbeddingEngine {
     if (apiKey && apiKey.length >= 15) {
       try {
         console.log(
-          `[EmbeddingEngine] Mode: NEURAL_EMBEDDING — Generating neural embeddings via Gemini model '${activeModel}' for ${texts.length} item(s).`
+          `[EmbeddingEngine] Mode: NEURAL_EMBEDDING ï¿½ Generating neural embeddings via Gemini model '${activeModel}' for ${texts.length} item(s).`
         );
+        this._lastCallUsedFallback = false;
         return await this.embedWithGemini(texts, apiKey, activeModel);
       } catch (err: any) {
         console.warn(
-          `[EmbeddingEngine] Mode: LEXICAL_FALLBACK — Gemini neural embedContent failed, falling back to deterministic lexical n-gram vectors: ${sanitizeError(
+          `[EmbeddingEngine] Mode: LEXICAL_FALLBACK ï¿½ Gemini neural embedContent failed, falling back to deterministic lexical n-gram vectors: ${sanitizeError(
             err?.message || err
           )}`
         );
         // Fallback gracefully on any API error
+        this._lastCallUsedFallback = true;
         return texts.map((t) => this.generateDeterministicVector(t));
       }
     }
 
-    // No API key configured / offline — use deterministic lexical vectors
+    // No API key configured / offline ï¿½ use deterministic lexical vectors
     console.log(
-      `[EmbeddingEngine] Mode: LEXICAL_FALLBACK — No valid Gemini API key active. Using deterministic lexical n-gram vectors (NOT neural embeddings) for ${texts.length} item(s).`
+      `[EmbeddingEngine] Mode: LEXICAL_FALLBACK ï¿½ No valid Gemini API key active. Using deterministic lexical n-gram vectors (NOT neural embeddings) for ${texts.length} item(s).`
     );
+    this._lastCallUsedFallback = true;
     return texts.map((t) => this.generateDeterministicVector(t));
   }
 
@@ -146,6 +154,7 @@ export class EmbeddingEngine {
         results.push(EmbeddingEngine.l2Normalize(values));
       } else {
         // Fallback for empty response
+        this._lastCallUsedFallback = true;
         console.warn("[EmbeddingEngine] Gemini returned empty embedding values; using lexical vector fallback for chunk.");
         results.push(this.generateDeterministicVector(text));
       }
@@ -171,10 +180,10 @@ export class EmbeddingEngine {
       return Array.from(vec);
     }
 
-    const clean = text.toLowerCase().trim();
+    const clean = text.normalize("NFKC").toLowerCase().trim();
 
     // 1. Word token hashing with position decay
-    const words = clean.split(/[^a-z0-9_]+/i).filter((w) => w.length > 1);
+    const words = clean.normalize("NFKC").match(/[\p{L}\p{M}\p{N}_]+/gu)?.filter((w) => w.length > 1) ?? [];
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
       const h1 = EmbeddingEngine.hashString(w);

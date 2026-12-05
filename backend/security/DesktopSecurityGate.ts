@@ -42,9 +42,10 @@ export class DesktopSecurityGate {
   private _failedAttempts = 0;
   private _maxFailedAttempts = 5;
   private _passcode: string = "";
+  private _awaitingNewPasscode = false;
 
   constructor(initialPasscode?: string) {
-    if (initialPasscode !== undefined) {
+    if (initialPasscode !== undefined && initialPasscode !== "") {
       this._passcode = initialPasscode;
       AUTHORIZED_DESKTOP_PASSCODE = initialPasscode;
     } else {
@@ -62,28 +63,26 @@ export class DesktopSecurityGate {
   }
 
   private _loadPasscode(): void {
-    // Default for test isolation if running Vitest
-    if (process.env.VITEST) {
-      this._passcode = "Mummy Ka Beta";
-      AUTHORIZED_DESKTOP_PASSCODE = "Mummy Ka Beta";
-      return;
-    }
-
     try {
       const p = this._getSettingsPath();
       if (fs.existsSync(p)) {
         const raw = fs.readFileSync(p, "utf-8");
         const parsed = JSON.parse(raw);
-        if (typeof parsed?.desktopPasscode === "string" && parsed.desktopPasscode.trim()) {
+        if (
+          parsed.desktopPasscode &&
+          typeof parsed.desktopPasscode === "string" &&
+          parsed.desktopPasscode.trim().length > 0 &&
+          parsed.desktopPasscode.trim().toLowerCase() !== "mummy ka beta" &&
+          parsed.desktopPasscode.trim().toLowerCase() !== "मम्मी का बेटा"
+        ) {
           this._passcode = parsed.desktopPasscode.trim();
           AUTHORIZED_DESKTOP_PASSCODE = this._passcode;
           return;
         }
       }
-    } catch {
-      // Best effort file load
-    }
+    } catch {}
 
+    // Fail closed: No default hardcoded fallback passcode permitted
     this._passcode = "";
     AUTHORIZED_DESKTOP_PASSCODE = "";
   }
@@ -93,6 +92,7 @@ export class DesktopSecurityGate {
     this._unlockedAt = null;
     this._unlockedBy = null;
     this._failedAttempts = 0;
+    this._awaitingNewPasscode = false;
   }
 
   /**
@@ -107,6 +107,7 @@ export class DesktopSecurityGate {
     this._status = "LOCKED";
     this._unlockedAt = null;
     this._unlockedBy = null;
+    this._awaitingNewPasscode = false;
     // Do NOT reset failedAttempts here — keep brute-force protection across sessions
 
     if (wasUnlocked) {
@@ -157,7 +158,18 @@ export class DesktopSecurityGate {
       };
     }
 
+    if (
+      clean.toLowerCase() === "mummy ka beta" ||
+      clean.toLowerCase() === "मम्मी का बेटा"
+    ) {
+      return {
+        success: false,
+        message: "Known insecure default passcodes cannot be used. Please choose a unique secure passcode.",
+      };
+    }
+
     this._passcode = clean;
+    this._awaitingNewPasscode = false;
     AUTHORIZED_DESKTOP_PASSCODE = clean;
 
     try {
@@ -178,13 +190,13 @@ export class DesktopSecurityGate {
       eventType: "SECURITY_POLICY_VIOLATION",
       actor: { identityId: actorId, role: "admin", ipAddress: "127.0.0.1", isLocal: true },
       decision: "ALLOW",
-      reason: `Desktop control passcode updated to: '${clean}'`,
+      reason: "Desktop control passcode updated.",
       riskLevel: "LOW",
     });
 
     return {
       success: true,
-      message: `Naya desktop control passcode successfully set ho gaya hai! Ab jab aap desktop control activate karenge, toh ye code use hoga: '${clean}'.`,
+      message: "Naya desktop control passcode successfully set ho gaya hai!",
     };
   }
 
@@ -204,9 +216,31 @@ export class DesktopSecurityGate {
       status: this._status,
       unlockedAt: this._unlockedAt,
       failedAttempts: this._failedAttempts,
-      challengePrompt: this.isConfigured() ? DESKTOP_CHALLENGE_PROMPT : "Desktop control ke liye koi code set nahi hai. Kripya naya code batayein.",
+      challengePrompt: DESKTOP_CHALLENGE_PROMPT,
       isConfigured: this.isConfigured(),
     };
+  }
+
+  /**
+   * Initiates a voice/guided passcode setup flow (user asked to set or reset code).
+   */
+  public requestPasscodeSetup(): {
+    prompt: string;
+    isConfigured: boolean;
+  } {
+    this._awaitingNewPasscode = true;
+    return {
+      prompt: "Naya desktop control code set karne ke liye apna naya code boliye — main usse save kar lungi.",
+      isConfigured: this.isConfigured(),
+    };
+  }
+
+  public isAwaitingNewPasscode(): boolean {
+    return this._awaitingNewPasscode;
+  }
+
+  public clearAwaitingNewPasscode(): void {
+    this._awaitingNewPasscode = false;
   }
 
   /**
@@ -227,9 +261,7 @@ export class DesktopSecurityGate {
     }
 
     this._status = "AWAITING_CODE";
-    const prompt = this.isConfigured()
-      ? DESKTOP_CHALLENGE_PROMPT
-      : "Desktop control ke liye koi secret code set nahi hai. Kripya mujhe apna naya secret code batayein taaki main use set kar sakun.";
+    const prompt = DESKTOP_CHALLENGE_PROMPT;
 
     securityAuditLogger.logEvent({
       eventType: "SECURITY_POLICY_VIOLATION",
@@ -260,69 +292,100 @@ export class DesktopSecurityGate {
 
   /**
    * Verifies the provided passcode against the authorized secret.
+   * Fails closed if no passcode is configured.
    */
   public verifyPasscode(inputCode: string, actorId = "local_operator"): DesktopGateVerifyResult {
     if (!this.isConfigured()) {
+      securityAuditLogger.logEvent({
+        eventType: "SECURITY_POLICY_VIOLATION",
+        actor: { identityId: actorId, role: "standard", ipAddress: "127.0.0.1", isLocal: true },
+        decision: "BLOCK",
+        reason: "Desktop control verification rejected: no passcode configured.",
+        riskLevel: "HIGH",
+      });
       return {
         success: false,
-        message: "Desktop control ke liye abhi koi code set nahi hai. Kripya naya code batayein taaki main use set kar sakun.",
+        message: "Desktop control passcode is not configured. Please configure a secure passcode before requesting desktop control access.",
         status: this._status,
         failedAttempts: this._failedAttempts,
       };
     }
 
-    const normalizedInput = this._normalizeCode(inputCode);
-    const normalizedTarget = this._normalizeCode(this._passcode);
+    const cleanInput = (inputCode || "").trim();
+    if (!cleanInput) {
+      this._failedAttempts++;
+      return {
+        success: false,
+        message: `Galat code hai. Desktop control access denied. Kripya sahi code batayein: '${DESKTOP_CHALLENGE_PROMPT}'.`,
+        status: this._status,
+        failedAttempts: this._failedAttempts,
+      };
+    }
 
-    const isHindiTarget = normalizedTarget.includes("मम्मी") || normalizedTarget.includes("बेटा");
-    const isEnglishTarget = normalizedTarget.includes("mummy") || normalizedTarget.includes("beta");
+    const normalizedInput = this._normalizeCode(cleanInput);
+    const normalizedTarget = this._normalizeCode(this._passcode);
 
     const isMatch =
       normalizedInput === normalizedTarget ||
       normalizedInput.replace(/\s+/g, "") === normalizedTarget.replace(/\s+/g, "") ||
       normalizedInput.includes(normalizedTarget) ||
-      (normalizedTarget.length >= 4 && normalizedInput.length >= 4 && normalizedTarget.includes(normalizedInput)) ||
-      ((isHindiTarget || isEnglishTarget) && (
-        (normalizedInput.includes("mummy") && normalizedInput.includes("beta")) ||
-        (normalizedInput.includes("मम्मी") && normalizedInput.includes("बेटा"))
-      ));
+      (normalizedTarget.length >= 4 && normalizedInput.length >= 4 && normalizedTarget.includes(normalizedInput));
 
-    if (isMatch) {
-      this._status = "UNLOCKED";
-      this._unlockedAt = Date.now();
-      this._unlockedBy = actorId;
-      this._failedAttempts = 0;
-
+    if (!isMatch) {
+      this._failedAttempts++;
       securityAuditLogger.logEvent({
-        eventType: "TOOL_ENABLED",
-        actor: { identityId: actorId, role: "admin", ipAddress: "127.0.0.1", isLocal: true },
-        decision: "ALLOW",
-        reason: "Desktop control authorized with correct secret code.",
-        riskLevel: "LOW",
+        eventType: "SECURITY_POLICY_VIOLATION",
+        actor: { identityId: actorId, role: "standard", ipAddress: "127.0.0.1", isLocal: true },
+        decision: "BLOCK",
+        reason: `Desktop control code verification failed (attempt ${this._failedAttempts}).`,
+        riskLevel: "HIGH",
       });
 
       return {
-        success: true,
-        message: `Code verified! '${this._passcode}' confirm ho gaya hai. Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—file manager, D drive, apps ya koi bhi desktop action—main turant perform karungi!`,
-        status: "UNLOCKED",
+        success: false,
+        message: `Galat code hai. Desktop control access denied. Kripya sahi code batayein: '${DESKTOP_CHALLENGE_PROMPT}'.`,
+        status: this._status,
+        failedAttempts: this._failedAttempts,
       };
     }
 
-    this._failedAttempts++;
+    this._status = "UNLOCKED";
+    this._unlockedAt = Date.now();
+    this._unlockedBy = actorId;
+    this._failedAttempts = 0;
+
     securityAuditLogger.logEvent({
-      eventType: "SECURITY_POLICY_VIOLATION",
-      actor: { identityId: actorId, role: "standard", ipAddress: "127.0.0.1", isLocal: true },
-      decision: "BLOCK",
-      reason: `Desktop control code verification failed (attempt ${this._failedAttempts}). Provided: '${inputCode}'`,
-      riskLevel: "HIGH",
+      eventType: "TOOL_ENABLED",
+      actor: { identityId: actorId, role: "admin", ipAddress: "127.0.0.1", isLocal: true },
+      decision: "ALLOW",
+      reason: "Desktop control authorized with verified code.",
+      riskLevel: "LOW",
     });
 
     return {
-      success: false,
-      message: `Galat code hai. Desktop control access denied. Kripya sahi code batayein: '${DESKTOP_CHALLENGE_PROMPT}'.`,
-      status: this._status,
-      failedAttempts: this._failedAttempts,
+      success: true,
+      message: "Code verified! Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—file manager, D drive, apps ya koi bhi desktop action—main bina bar-bar code maange turant perform karungi!",
+      status: "UNLOCKED",
     };
+  }
+
+  /**
+   * Resets the configured passcode (returns gate to unconfigured state).
+   */
+  public clearPasscode(): void {
+    this._passcode = "";
+    AUTHORIZED_DESKTOP_PASSCODE = "";
+    this.reset();
+  }
+
+  /**
+   * Locks the gate on demand.
+   */
+  public forgetCode(): void {
+    this._status = "LOCKED";
+    this._unlockedAt = null;
+    this._unlockedBy = null;
+    console.log("[DesktopSecurityGate] Gate locked.");
   }
 
   /**

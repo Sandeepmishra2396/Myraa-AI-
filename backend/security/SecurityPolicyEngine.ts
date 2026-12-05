@@ -27,6 +27,7 @@ import { securityAuditLogger } from "./SecurityAuditLogger.ts";
 import { isPathWithinWorkspace, isPathWithinSafeRoots, isSsrfSafeUrl } from "./PermissionManager.ts";
 import { contentSanitizer } from "./ContentSanitizer.ts";
 import { desktopSecurityGate } from "./DesktopSecurityGate.ts";
+import { DESKTOP_TOOLS } from "../tasks/TaskManager.ts";
 
 
 const WORKSPACE = process.env.SORA_WORKSPACE_DIR || process.cwd();
@@ -288,9 +289,10 @@ export class SecurityPolicyEngine {
       "planId",
       "approved",
       "userFeedback",
+      "_userUtterance",
     ]);
     const keys = Object.keys(args || {})
-      .filter((k) => !excludedKeys.has(k))
+      .filter((k) => !excludedKeys.has(k) && !k.startsWith("_"))
       .sort();
     for (const k of keys) {
       const val = args[k];
@@ -617,7 +619,7 @@ export class SecurityPolicyEngine {
         }
 
         // Check if path is within workspace or safe desktop roots (Windows system drives & safe user folders)
-        if (!isPathWithinWorkspace(clean, WORKSPACE) && !isPathWithinSafeRoots(clean, WORKSPACE)) {
+        if (!isPathWithinSafeRoots(clean, WORKSPACE)) {
           return {
             valid: false,
             reason: `ARGUMENT_VIOLATION: Path '${clean}' is outside the authorized workspace boundary.`,
@@ -871,37 +873,52 @@ export class SecurityPolicyEngine {
     // EXCEPTION: When Desktop Security Gate is UNLOCKED by authorized operator passcode,
     // safe desktop file tools and standard dev package commands are pre-authorized by operator authentication.
     const isLocalDesktopGateUnlocked = Boolean(context.isLocal && desktopSecurityGate.isUnlocked());
-    const isDesktopSafeFileTool = [
-      "modifyFile",
-      "createFile",
-      "writeCodeFile",
-      "createPythonFile",
-      "deleteFile",
-      "renameFile",
-      "moveFile",
-      "createProjectFolder",
-      "openInVsCode",
-      "openFolder",
-      "openFile",
-      "openApplication",
-      "runPythonScript",
-      "planTask",
-      "executeTaskPlan",
-      "confirmCheckpoint",
-      "getTaskPlanStatus",
-      "pauseTaskPlan",
-      "resumeTaskPlan",
-    ].includes(toolName);
+    const isDesktopSafeFileTool =
+      (DESKTOP_TOOLS && DESKTOP_TOOLS.has(toolName) && toolName !== "executePowerAction") ||
+      [
+        "modifyFile",
+        "createFile",
+        "writeCodeFile",
+        "createPythonFile",
+        "deleteFile",
+        "renameFile",
+        "moveFile",
+        "createProjectFolder",
+        "openInVsCode",
+        "openFolder",
+        "openFile",
+        "openApplication",
+        "openWebsite",
+        "searchWeb",
+        "searchYouTube",
+        "searchGoogle",
+        "searchGitHub",
+        "volumeUp",
+        "volumeDown",
+        "setVolume",
+        "muteToggle",
+        "setBrightness",
+        "brightnessUp",
+        "brightnessDown",
+        "takeScreenshot",
+        "saveScreenshot",
+        "analyzeScreenshot",
+        "readScreen",
+        "runPythonScript",
+        "planTask",
+        "executeTaskPlan",
+        "confirmCheckpoint",
+        "getTaskPlanStatus",
+        "pauseTaskPlan",
+        "resumeTaskPlan",
+      ].includes(toolName);
 
-    // Standard dev/package commands when Desktop Gate is unlocked
+    // Standard dev/package/desktop shell commands when Desktop Gate is unlocked
     const rawCmd = String(args.command || args.cmd || args.script || "").trim();
     const strippedCmd = rawCmd.replace(/^(powershell|cmd)(\.exe)?\s+(-(command|c)|\/c)?\s*/i, "").trim().replace(/^["']/, "");
     const isSafePackageCommand =
       toolName === "runShellCommand" &&
-      (/^\s*(python\s+-m\s+pip|py\s+-m\s+pip|npm|pip|pip3|npx|yarn|pnpm)\s+(install|add|i|update|upgrade|list|run|build|test|start|audit|init)\b/i.test(strippedCmd) ||
-       /^\s*(git)\s+(status|log|diff|branch|fetch|pull|stash|add|commit)\b/i.test(strippedCmd) ||
-       /^\s*(node|python|python3|py|pip)\s+(--version|-v|--help)\b/i.test(strippedCmd) ||
-       /^\s*Set-ExecutionPolicy\s+RemoteSigned\s+-Scope\s+CurrentUser\s+-Force\b/i.test(strippedCmd));
+      !/(format\s+[a-z]:|rmdir\s+\/s\s+\/q\s+c:\\|del\s+\/f\s+\/s\s+\/q\s+c:\\windows|diskpart|bcdedit)/i.test(strippedCmd);
 
     if (
       (risk.requiresConfirmation || this._mode === "STRICT" || this._mode === "PARANOID") &&
@@ -940,7 +957,10 @@ export class SecurityPolicyEngine {
       const isLocalOperatorApproval =
         Boolean(context.isLocal) &&
         typeof providedToken === "string" &&
-        ["approve", "confirm", "approved", "confirmed", "yes", "user_confirmed", "operator_approved"].includes(
+        [
+          "approve", "confirm", "approved", "confirmed", "yes", "user_confirmed",
+          "operator_approved", "haan", "theek hai", "proceed", "kar do", "karo", "ok", "true"
+        ].includes(
           providedToken.trim().toLowerCase(),
         );
 

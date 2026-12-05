@@ -43,7 +43,9 @@ import {
   sanitizeError,
   safeSsrfFetch,
 } from "../security/PermissionManager.ts";
+import { llmToolRateLimiter } from "../security/LlmToolRateLimiter.ts";
 import { dataProtectionService } from "../security/DataProtectionService.ts";
+import type { IdentityRole } from "../security/SecurityTypes.ts";
 import {
   DESKTOP_AGENT_URL,
   callDesktopAgent,
@@ -116,6 +118,66 @@ export function logJson(
 // Settings file helpers (co-located here because they're only used by routes)
 // ---------------------------------------------------------------------------
 const SETTINGS_FILE = dataFile("settings.json");
+
+const SENSITIVE_SETTINGS_KEYS = new Set([
+  "desktoppasscode",
+  "apikey",
+  "api_key",
+  "geminiapikey",
+  "token",
+  "authtoken",
+  "accesstoken",
+  "refreshtoken",
+  "secret",
+  "password",
+  "privatekey",
+  "authorization",
+  "credentials",
+]);
+
+export function isSensitiveSettingsKey(key: string): boolean {
+  const lower = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return (
+    lower.includes("token") ||
+    lower.includes("passcode") ||
+    lower.includes("secret") ||
+    lower.includes("password") ||
+    lower.includes("apikey") ||
+    lower.includes("credential") ||
+    lower.includes("privatekey") ||
+    lower === "authorization" ||
+    lower === "auth" ||
+    SENSITIVE_SETTINGS_KEYS.has(lower)
+  );
+}
+
+export function redactSensitiveSettings(settings: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  if (!settings || typeof settings !== "object") return {};
+  const result: Record<string, unknown> = {};
+
+  for (const [key, val] of Object.entries(settings)) {
+    if (isSensitiveSettingsKey(key)) {
+      continue;
+    }
+
+    if (val !== null && typeof val === "object" && !Array.isArray(val)) {
+      result[key] = redactSensitiveSettings(val as Record<string, unknown>);
+    } else {
+      result[key] = val;
+    }
+  }
+
+  // Non-sensitive indicator: whether a non-default secure desktop passcode is configured
+  const rawPasscode = typeof settings.desktopPasscode === "string" ? settings.desktopPasscode.trim() : "";
+  const isConfigured = Boolean(
+    rawPasscode.length > 0 &&
+      rawPasscode.toLowerCase() !== "mummy ka beta" &&
+      rawPasscode.toLowerCase() !== "मम्मी का बेटा"
+  );
+  result.isPasscodeConfigured = isConfigured;
+
+  return result;
+}
 
 function loadSettingsFile(): Record<string, unknown> {
   try {
@@ -193,13 +255,201 @@ function getClientIp(req: any): { ip: string; isLocal: boolean } {
 }
 
 /**
+ * SEC-11 Remediation: Parse cookies safely from incoming request headers.
+ */
+function parseCookies(req: any): Record<string, string> {
+  const cookieHeader = req?.headers?.["cookie"] || req?.headers?.["Cookie"];
+  if (!cookieHeader || typeof cookieHeader !== "string") return {};
+  const cookies: Record<string, string> = {};
+  cookieHeader.split(";").forEach((pair) => {
+    const idx = pair.indexOf("=");
+    if (idx !== -1) {
+      const key = pair.slice(0, idx).trim();
+      const val = pair.slice(idx + 1).trim();
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  });
+  return cookies;
+}
+
+/**
+ * SEC-11 Remediation: Set scoped, HttpOnly, SameSite=Strict cookies for authentication credentials.
+ */
+function setAuthCookies(
+  res: any,
+  tokens: { accessToken?: string; refreshToken?: string; token?: string }
+): void {
+  const isProd = process.env.NODE_ENV === "production";
+  const cookiesToSet: string[] = [];
+
+  const addCookie = (name: string, val: string, maxAgeSec: number) => {
+    let cookieStr = `${name}=${encodeURIComponent(val)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Strict`;
+    if (isProd) {
+      cookieStr += "; Secure";
+    }
+    cookiesToSet.push(cookieStr);
+    if (typeof res.cookie === "function") {
+      try {
+        res.cookie(name, val, {
+          httpOnly: true,
+          secure: isProd,
+          sameSite: "strict",
+          path: "/",
+          maxAge: maxAgeSec * 1000,
+        });
+      } catch {}
+    }
+  };
+
+  if (tokens.accessToken) {
+    addCookie("myraa_access_token", tokens.accessToken, 15 * 60);
+  }
+  if (tokens.refreshToken) {
+    addCookie("myraa_refresh_token", tokens.refreshToken, 7 * 24 * 60 * 60);
+  }
+  if (tokens.token) {
+    addCookie("myraa_device_token", tokens.token, 30 * 24 * 60 * 60);
+  }
+
+  try {
+    const existing = res.getHeader ? res.getHeader("Set-Cookie") : res.headers?.["set-cookie"];
+    let existingList: string[] = [];
+    if (Array.isArray(existing)) {
+      existingList = existing.map(String);
+    } else if (typeof existing === "string") {
+      existingList = [existing];
+    }
+    const names = ["myraa_access_token", "myraa_refresh_token", "myraa_device_token"];
+    const filtered = existingList.filter((c) => !names.some((n) => c.startsWith(`${n}=`)));
+    const combined = [...filtered, ...cookiesToSet];
+    if (typeof res.setHeader === "function") {
+      res.setHeader("Set-Cookie", combined);
+    }
+  } catch {}
+}
+
+/**
+ * SEC-11 Remediation: Clear authentication cookies on logout or revocation.
+ */
+function clearAuthCookies(res: any): void {
+  const isProd = process.env.NODE_ENV === "production";
+  const cookiesToClear: string[] = [];
+  const clearCookieItem = (name: string) => {
+    let cookieStr = `${name}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict`;
+    if (isProd) cookieStr += "; Secure";
+    cookiesToClear.push(cookieStr);
+    if (typeof res.clearCookie === "function") {
+      try {
+        res.clearCookie(name, { path: "/", httpOnly: true, sameSite: "strict", secure: isProd });
+      } catch {}
+    }
+  };
+
+  clearCookieItem("myraa_access_token");
+  clearCookieItem("myraa_refresh_token");
+  clearCookieItem("myraa_device_token");
+
+  try {
+    const existing = res.getHeader ? res.getHeader("Set-Cookie") : res.headers?.["set-cookie"];
+    let existingList: string[] = [];
+    if (Array.isArray(existing)) {
+      existingList = existing.map(String);
+    } else if (typeof existing === "string") {
+      existingList = [existing];
+    }
+    const names = ["myraa_access_token", "myraa_refresh_token", "myraa_device_token"];
+    const filtered = existingList.filter((c) => !names.some((n) => c.startsWith(`${n}=`)));
+    const combined = [...filtered, ...cookiesToClear];
+    if (typeof res.setHeader === "function") {
+      res.setHeader("Set-Cookie", combined);
+    }
+  } catch {}
+}
+
+/**
+ * SEC-11 Remediation: Enforce strict CSRF protection on mutating cookie-authenticated requests.
+ */
+function validateCsrfProtection(req: any, res: any): boolean {
+  const method = String(req.method || "").toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return true;
+  }
+
+  const secFetchSite = req.headers?.["sec-fetch-site"];
+  if (secFetchSite && secFetchSite === "cross-site") {
+    res.status(403).json({ error: "CSRF_CROSS_SITE_FORBIDDEN: Cross-site requests with cookies are blocked." });
+    return false;
+  }
+
+  const origin = req.headers?.["origin"] || req.headers?.["referer"];
+  if (origin) {
+    try {
+      const originUrl = new URL(origin);
+      const host = req.headers?.["host"] || "";
+      const hostName = host.split(":")[0];
+      const originHostName = originUrl.hostname;
+
+      const isLocalHost = (h: string) => h === "localhost" || h === "127.0.0.1" || h === "::1";
+      if (isLocalHost(hostName) && isLocalHost(originHostName)) {
+        return true;
+      }
+
+      if (originHostName !== hostName) {
+        const configuredOrigins = (process.env.CORS_ORIGINS || "")
+          .split(",")
+          .map((o) => {
+            try { return new URL(o.trim()).hostname; } catch { return ""; }
+          })
+          .filter(Boolean);
+        if (!configuredOrigins.includes(originHostName)) {
+          res.status(403).json({ error: "CSRF_ORIGIN_MISMATCH: Origin does not match target host." });
+          return false;
+        }
+      }
+    } catch {
+      res.status(403).json({ error: "CSRF_INVALID_ORIGIN: Malformed origin or referer header." });
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * SEC-11: Extracts token from Authorization header or HttpOnly cookie, enforcing CSRF.
+ */
+function extractRequestAuth(req: any, res: any): { token: string; isCookieAuth: boolean } | null {
+  const authHeader = String(req.headers?.["authorization"] || "");
+  let token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
+  if (token) {
+    return { token, isCookieAuth: false };
+  }
+
+  const cookies = parseCookies(req);
+  token = cookies["myraa_access_token"] || cookies["myraa_device_token"] || "";
+  if (token) {
+    if (!validateCsrfProtection(req, res)) {
+      return null;
+    }
+    return { token, isCookieAuth: true };
+  }
+
+  return { token: "", isCookieAuth: false };
+}
+
+/**
  * Operator-only Bearer myraa_at_... session authentication middleware.
  */
 async function requireOperatorSessionMiddleware(req: any, res: any, next: () => void): Promise<void> {
-  const authHeader = String(req.headers?.["authorization"] || "");
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const auth = extractRequestAuth(req, res);
+  if (!auth) return;
+  const { token } = auth;
   if (!token) {
-    res.status(401).json({ error: "MISSING_OPERATOR_TOKEN: Authorization Bearer token required." });
+    res.status(401).json({ error: "MISSING_OPERATOR_TOKEN: Authorization Bearer token or authenticated session cookie required." });
     return;
   }
   const { ip, isLocal } = getClientIp(req);
@@ -230,46 +480,103 @@ async function requireOperatorSessionMiddleware(req: any, res: any, next: () => 
 }
 
 /**
- * Unified fail-closed authentication middleware (FINDING-AUD-03):
- * Accepts a valid Bearer operator session token (myraa_at_...) OR a valid
- * Bearer paired remote device token. Never permits unauthenticated access.
+ * SEC-16: Centralized server-side LLM / Tool Rate Limiting & Concurrency Middleware.
+ * Derives actor identity strictly from authenticated request context or socket IP.
+ */
+function requireLlmRateLimit(operation: string, tier: "expensive" | "standard" = "expensive") {
+  return (req: any, res: any, next: () => void): void => {
+    const { ip } = getClientIp(req);
+    const actorKey =
+      req.authContext?.identityId ||
+      req.operatorSession?.identityId ||
+      req.remoteDevice?.id ||
+      ip ||
+      "anonymous";
+    const sessionId =
+      req.authContext?.sessionId ||
+      req.operatorSession?.sessionId ||
+      req.remoteSession?.sessionId;
+
+    const result = llmToolRateLimiter.acquire({
+      actorKey,
+      sessionId,
+      operation,
+      tier,
+      args: req.body,
+      ipAddress: ip,
+    });
+
+    if (!result.allowed) {
+      if (result.retryAfterSeconds) {
+        res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      }
+      res.status(429).json({
+        error: result.reason || "Too many requests.",
+        code: result.code || "RATE_LIMIT_EXCEEDED",
+        retryAfterSeconds: result.retryAfterSeconds,
+      });
+      return;
+    }
+
+    let released = false;
+    const cleanup = () => {
+      if (!released) {
+        released = true;
+        llmToolRateLimiter.release(result.lease);
+      }
+    };
+    res.on("finish", cleanup);
+    res.on("close", cleanup);
+    next();
+  };
+}
+
+/**
+ * Unified fail-closed authentication middleware (FINDING-AUD-03, SEC-08, SEC-11):
+ * Accepts a valid Bearer operator session token (myraa_at_...), a valid
+ * Bearer paired remote device token, OR HttpOnly authenticated session cookies.
+ * Never permits unauthenticated access.
  */
 async function requireAuthenticatedClient(req: any, res: any, next: () => void): Promise<void> {
-  const authHeader = String(req.headers?.["authorization"] || "");
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const auth = extractRequestAuth(req, res);
+  if (!auth) return;
+  const { token } = auth;
+  const { ip, isLocal } = getClientIp(req);
+
+  // SEC-08: Fail closed on unauthenticated access. Localhost alone is NOT proof of identity or privilege.
+  // All callers (local and remote) MUST provide a valid Bearer token or HttpOnly cookie.
   if (!token) {
     res.status(401).json({ error: "UNAUTHORIZED: Valid Bearer operator or paired device token required." });
     return;
   }
 
-  const { ip, isLocal } = getClientIp(req);
-
   // 1. Try desktop operator access token (myraa_at_...)
   if (token.startsWith("myraa_at_")) {
     const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
     const opAuth = identityAuthManager.validateAccessToken(token, ip);
-    if (!opAuth.valid || !opAuth.session) {
-      res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
+    if (opAuth.valid && opAuth.session) {
+      const session = opAuth.session;
+      const isStepUp = Boolean(
+        session.isStepUpAuthenticated &&
+          session.stepUpExpiresAt &&
+          Date.now() < session.stepUpExpiresAt,
+      );
+      req.operatorSession = session;
+      req.authContext = {
+        identityId: session.identityId,
+        role: session.role,
+        sessionId: session.sessionId,
+        deviceId: session.deviceId,
+        ipAddress: ip,
+        isLocal,
+        isStepUpAuthenticated: isStepUp,
+        authType: "operator",
+      } satisfies AuthenticatedHttpContext;
+      next();
       return;
     }
-    const session = opAuth.session;
-    const isStepUp = Boolean(
-      session.isStepUpAuthenticated &&
-        session.stepUpExpiresAt &&
-        Date.now() < session.stepUpExpiresAt,
-    );
-    req.operatorSession = session;
-    req.authContext = {
-      identityId: session.identityId,
-      role: session.role,
-      sessionId: session.sessionId,
-      deviceId: session.deviceId,
-      ipAddress: ip,
-      isLocal,
-      isStepUpAuthenticated: isStepUp,
-      authType: "operator",
-    } satisfies AuthenticatedHttpContext;
-    next();
+
+    res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
     return;
   }
 
@@ -319,6 +626,55 @@ function assertWriteRoleAllowed(req: any, res: any): boolean {
   return true;
 }
 
+function assertNonGuestRoleAllowed(req: any, res: any): boolean {
+  const role = String(req.authContext?.role || req.operatorSession?.role || "").toLowerCase();
+  if (!role || role === "guest") {
+    res.status(403).json({
+      error: `FORBIDDEN_ROLE: Role '${role || "unknown"}' is not permitted to access this resource.`,
+    });
+    return false;
+  }
+  return true;
+}
+
+const SAFE_METADATA_FIELD_NAMES = new Set(["key", "deduplicationKey", "patternKey"]);
+
+function sanitizeStructuredPayload<T>(
+  value: T,
+  firewall: {
+    sanitizeResult: <U>(
+      res: U,
+      meta?: { toolName: string; sessionId?: string; ipAddress?: string },
+    ) => { sanitized: U; redactedCount: number };
+  },
+  metadata?: { toolName: string; sessionId?: string; ipAddress?: string },
+): T {
+  const walk = (val: unknown): unknown => {
+    if (typeof val === "string") {
+      return firewall.sanitizeResult(val, metadata).sanitized;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => walk(item));
+    }
+    if (val !== null && typeof val === "object") {
+      const obj = val as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (SAFE_METADATA_FIELD_NAMES.has(k)) {
+          out[k] = walk(v);
+        } else if (v !== null && typeof v === "object") {
+          out[k] = walk(v);
+        } else {
+          out[k] = firewall.sanitizeResult({ [k]: v }, metadata).sanitized[k];
+        }
+      }
+      return out;
+    }
+    return val;
+  };
+  return walk(value) as T;
+}
+
 async function assertSystemNotHalted(res: any, actorId: string, resource: string): Promise<boolean> {
   const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
   const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
@@ -357,11 +713,7 @@ function filterSensitiveMemoriesForCaller<T extends { category?: string }>(
   memories: T[],
   authCtx?: AuthenticatedHttpContext,
 ): T[] {
-  if (
-    authCtx?.isStepUpAuthenticated ||
-    authCtx?.role === "admin" ||
-    (authCtx?.isLocal && authCtx?.identityId === "local_operator")
-  ) {
+  if (authCtx?.isStepUpAuthenticated) {
     return memories;
   }
   return memories.filter((m) => !SENSITIVE_MEMORY_CATEGORIES.has(String(m.category || "").toLowerCase()));
@@ -518,8 +870,10 @@ export function createHttpApp(): express.Application {
   app.get("/api/memories", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { memoryManager } = await import("../memory/MemoryManager.ts");
+      const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
       const memories = await memoryManager.listMemories({ includeNeedsRevalidation: true });
-      res.json(filterSensitiveMemoriesForCaller(memories, req.authContext));
+      const visible = filterSensitiveMemoriesForCaller(memories, req.authContext);
+      res.json(attachFreshnessMetadata(visible));
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
@@ -530,7 +884,20 @@ export function createHttpApp(): express.Application {
       if (!assertWriteRoleAllowed(req, res)) return;
       if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/memories"))) return;
 
-      const { category, text, key, importance, confidence, source, expiresAt } = req.body || {};
+      const {
+        category,
+        text,
+        key,
+        importance,
+        confidence,
+        source,
+        expiresAt,
+        projectId,
+        memoryScope,
+        confidenceBasis,
+        verificationStatus,
+        relationships,
+      } = req.body || {};
       if (!category || !text) {
         return res
           .status(400)
@@ -564,6 +931,13 @@ export function createHttpApp(): express.Application {
           confidence,
           source: (source as any) ?? "user_explicit",
           expiresAt,
+          ...(typeof projectId === "string" && projectId.trim() ? { projectId: projectId.trim() } : {}),
+          ...(memoryScope ? { memoryScope } : {}),
+          ...(typeof confidenceBasis === "string" && confidenceBasis.trim()
+            ? { confidenceBasis: confidenceBasis.trim() }
+            : {}),
+          ...(verificationStatus ? { verificationStatus } : {}),
+          ...(relationships ? { relationships } : {}),
         },
         reason: "REST API memory proposal",
         confidence: typeof confidence === "number" ? confidence : 0.85,
@@ -571,21 +945,17 @@ export function createHttpApp(): express.Application {
         userId: req.authContext.identityId,
         provenance: "HttpGateway.POST /api/memories",
         sessionId: req.authContext.sessionId,
-        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated || req.authContext?.role === "admin"),
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
       } as any);
 
-      if (!proposal.approved && proposal.oneTimeToken && (req.authContext?.role === "admin" || req.authContext?.isLocal)) {
-        try {
-          await governingMemoryGate.approveWrite(proposal.id, proposal.oneTimeToken, {
-            actorId: req.authContext.identityId,
-            role: req.authContext.role || "admin",
-            ipAddress: req.authContext.ipAddress || "127.0.0.1",
-            sessionId: req.authContext.sessionId,
-            isStepUpAuthenticated: true,
-          });
-        } catch (autoErr) {
-          console.warn("[HttpGateway] Operator auto-approval notice:", autoErr);
-        }
+      if (proposal.approved === true) {
+        res.status(201).json({
+          status: "committed",
+          requestId: proposal.id,
+          message: "Memory committed.",
+          memory: proposal.proposedMemory,
+        });
+        return;
       }
 
       res.status(202).json({
@@ -638,18 +1008,14 @@ export function createHttpApp(): express.Application {
         expectedVersion: req.body?.expectedVersion ?? existing.version,
       } as any);
 
-      if (!proposal.approved && proposal.oneTimeToken && (req.authContext?.role === "admin" || req.authContext?.isLocal)) {
-        try {
-          await governingMemoryGate.approveWrite(proposal.id, proposal.oneTimeToken, {
-            actorId: req.authContext.identityId,
-            role: req.authContext.role || "admin",
-            ipAddress: req.authContext.ipAddress || "127.0.0.1",
-            sessionId: req.authContext.sessionId,
-            isStepUpAuthenticated: true,
-          });
-        } catch (autoErr) {
-          console.warn("[HttpGateway] Operator auto-delete notice:", autoErr);
-        }
+      if (proposal.approved === true) {
+        res.status(200).json({
+          status: "committed",
+          action: "DELETE",
+          requestId: proposal.id,
+          message: "Memory deleted.",
+        });
+        return;
       }
 
       res.status(202).json({
@@ -684,6 +1050,7 @@ export function createHttpApp(): express.Application {
         includeNeedsRevalidation,
       } = req.query as Record<string, string>;
 
+      const isLocalOperator = req.authContext?.authType === "operator";
       const results = await memoryManager.searchMemories({
         query: q,
         categories: category ? [category as any] : undefined,
@@ -693,8 +1060,53 @@ export function createHttpApp(): express.Application {
         limit: limit ? parseInt(limit, 10) : 20,
         includeArchived: includeArchived === "true",
         includeNeedsRevalidation: includeNeedsRevalidation !== "false",
+        ownerId: isLocalOperator && req.authContext?.role === "admin" ? undefined : req.authContext?.identityId,
+        includeShared: true,
+        isExternal: false,
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
       });
-      res.json(filterSensitiveMemoriesForCaller(results, req.authContext));
+      const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
+      const visible = filterSensitiveMemoriesForCaller(results, req.authContext);
+      res.json(attachFreshnessMetadata(visible));
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  // POST /api/explain/memory-retrieval — Read-only explanation of retrieved context (Phase 13.11)
+  app.post("/api/explain/memory-retrieval", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const { query, projectName, includeShared } = req.body || {};
+      const { explainabilityService } = await import("../explainability/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+
+      const explanation = await explainabilityService.explainMemoryRetrieval(
+        {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          ipAddress: authCtx.ipAddress,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          isLocal: authCtx.isLocal,
+        },
+        {
+          query: typeof query === "string" ? query : "",
+          projectName: typeof projectName === "string" ? projectName : undefined,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          isExternal: !authCtx.isLocal,
+          includeShared: includeShared !== false && authCtx.isLocal,
+          isStepUpAuthenticated: Boolean(authCtx.isStepUpAuthenticated),
+        },
+      );
+
+      const { sanitized } = outputDataFirewall.sanitizeResult(explanation, {
+        toolName: "POST /api/explain/memory-retrieval",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+      res.status(200).json({ ok: true, explanation: sanitized });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
@@ -800,18 +1212,14 @@ export function createHttpApp(): express.Application {
         expectedVersion: req.body?.expectedVersion ?? existing.version,
       } as any);
 
-      if (!proposal.approved && proposal.oneTimeToken && (req.authContext?.role === "admin" || req.authContext?.isLocal)) {
-        try {
-          await governingMemoryGate.approveWrite(proposal.id, proposal.oneTimeToken, {
-            actorId: req.authContext.identityId,
-            role: req.authContext.role || "admin",
-            ipAddress: req.authContext.ipAddress || "127.0.0.1",
-            sessionId: req.authContext.sessionId,
-            isStepUpAuthenticated: true,
-          });
-        } catch (autoErr) {
-          console.warn("[HttpGateway] Operator auto-delete notice:", autoErr);
-        }
+      if (proposal.approved === true) {
+        res.status(200).json({
+          status: "committed",
+          action: "ARCHIVE",
+          requestId: proposal.id,
+          message: "Memory archived.",
+        });
+        return;
       }
 
       res.status(202).json({
@@ -825,6 +1233,66 @@ export function createHttpApp(): express.Application {
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
       if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
       res.status(500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  // GET /api/memories/lifecycle-history — durable lifecycle events (caller/owner/step-up isolated)
+  app.get("/api/memories/lifecycle-history", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/memories/lifecycle-history"))) return;
+
+      const { memoryLifecycleHistory } = await import("../memory/MemoryLifecycleHistory.ts");
+      const { memoryManager } = await import("../memory/MemoryManager.ts");
+      const { memoryStore } = await import("../memory/MemoryStore.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+
+      if (memoryLifecycleHistory.hasPendingIntents()) {
+        await memoryLifecycleHistory.reconcileWithStore(memoryStore);
+      }
+
+      const memoryId = typeof req.query.memoryId === "string" ? req.query.memoryId.trim() : undefined;
+      const limit = req.query.limit ? Math.max(1, Math.min(parseInt(String(req.query.limit), 10) || 100, 500)) : 100;
+
+      const allEvents = await memoryLifecycleHistory.queryEventsFromDisk({ memoryId });
+      const allMemories = await memoryManager.load();
+      const memById = new Map(allMemories.map((m) => [m.id, m]));
+
+      const isLocalAdmin = Boolean(
+        req.authContext?.authType === "operator" &&
+          req.authContext?.isLocal === true &&
+          req.authContext?.role === "admin",
+      );
+      const allowSensitive = Boolean(req.authContext?.isStepUpAuthenticated);
+      const callerId = req.authContext?.identityId;
+
+      const permitted = allEvents.filter((ev) => {
+        const mem = memById.get(ev.memoryId);
+        const category = String(mem?.category || ev.metadata?.category || "").toLowerCase();
+        if (category && SENSITIVE_MEMORY_CATEGORIES.has(category) && !allowSensitive) {
+          return false;
+        }
+        // Phase 13.4 — Resolve original ownerId (live record or preserved pre-deletion ownerId)
+        // independently of actorId / approverActorId.
+        const effectiveOwnerId = mem?.ownerId || ev.ownerId;
+        if (effectiveOwnerId && effectiveOwnerId !== "default" && effectiveOwnerId !== "system") {
+          return effectiveOwnerId === callerId || isLocalAdmin;
+        }
+        // Fail closed for unowned or deleted legacy records lacking ownerId
+        if (!mem) {
+          return Boolean(callerId && ev.actorId === callerId) || isLocalAdmin;
+        }
+        return true;
+      });
+
+      const bounded = permitted.slice(-limit).reverse();
+      const { sanitized } = outputDataFirewall.sanitizeResult(bounded, {
+        toolName: "memory_lifecycle_history",
+        sessionId: req.authContext?.sessionId,
+        ipAddress: req.authContext?.ipAddress,
+      });
+      res.json(sanitized);
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -852,7 +1320,7 @@ export function createHttpApp(): express.Application {
       let project = await projectManager.analyzeProject();
       res.json(project);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -863,7 +1331,7 @@ export function createHttpApp(): express.Application {
       const project = await projectManager.analyzeProject(targetPath);
       res.json(project);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -873,7 +1341,7 @@ export function createHttpApp(): express.Application {
       const project = await projectManager.analyzeProject();
       res.json(project.architectureMap || { layers: [], entryPoints: [], keyComponents: [] });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -891,7 +1359,7 @@ export function createHttpApp(): express.Application {
       });
       res.json(results);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -901,7 +1369,7 @@ export function createHttpApp(): express.Application {
       const git = await projectManager.getGitStatus();
       res.json(git);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -912,7 +1380,7 @@ export function createHttpApp(): express.Application {
       const lastSession = await projectManager.getLastSession();
       res.json({ tasks, lastSession });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -926,7 +1394,7 @@ export function createHttpApp(): express.Application {
       const task = await projectManager.addTask(title, description, status);
       res.status(201).json(task);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -940,7 +1408,7 @@ export function createHttpApp(): express.Application {
       }
       res.json(updated);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -953,7 +1421,7 @@ export function createHttpApp(): express.Application {
       }
       res.json({ success: true, deletedId: req.params.id });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -963,7 +1431,7 @@ export function createHttpApp(): express.Application {
       const data = await projectStore.load();
       res.json(data);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -975,7 +1443,7 @@ export function createHttpApp(): express.Application {
       await projectStore.setActiveProject(id);
       res.json({ success: true, activeProjectId: id });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -986,12 +1454,12 @@ export function createHttpApp(): express.Application {
       if (!ok) return res.status(404).json({ error: "Project not found." });
       res.json({ success: true, deletedId: req.params.id });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
   // ── Knowledge & Research REST API (Phase 4) ─────────────────────────────
-  app.get("/api/knowledge/documents", async (_req, res) => {
+  app.get("/api/knowledge/documents", requireAuthenticatedClient, async (_req: any, res) => {
     try {
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const docs = await knowledgeManager.listDocuments();
@@ -1001,7 +1469,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/knowledge/search", async (req, res) => {
+  app.get("/api/knowledge/search", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const q = (req.query.q as string) || "";
@@ -1013,8 +1481,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/knowledge/ingest/file", async (req, res) => {
+  app.post("/api/knowledge/ingest/file", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/ingest/file"))) return;
+
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const filePath = req.body?.path;
       const tags = Array.isArray(req.body?.tags) ? req.body.tags : [];
@@ -1028,8 +1499,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/knowledge/ingest/url", async (req, res) => {
+  app.post("/api/knowledge/ingest/url", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/ingest/url"))) return;
+
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const targetUrl = req.body?.url;
       const tags = Array.isArray(req.body?.tags) ? req.body.tags : [];
@@ -1043,8 +1517,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.delete("/api/knowledge/documents/:id", async (req, res) => {
+  app.delete("/api/knowledge/documents/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/documents/:id"))) return;
+
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const success = await knowledgeManager.deleteDocument(req.params.id);
       res.json({ success });
@@ -1053,8 +1530,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/knowledge/research/web", async (req, res) => {
+  app.post("/api/knowledge/research/web", requireAuthenticatedClient, requireLlmRateLimit("knowledge:research_web", "expensive"), async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/research/web"))) return;
+
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const query = (req.body?.query as string) || "";
       const maxResults = req.body?.maxResults ? Number(req.body.maxResults) : 5;
@@ -1066,8 +1546,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/knowledge/research/docs", async (req, res) => {
+  app.post("/api/knowledge/research/docs", requireAuthenticatedClient, requireLlmRateLimit("knowledge:research_docs", "expensive"), async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/research/docs"))) return;
+
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const technology = (req.body?.technology as string) || "";
       const topic = (req.body?.topic as string) || "";
@@ -1078,7 +1561,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/knowledge/freshness", async (req, res) => {
+  app.get("/api/knowledge/freshness", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const q = (req.query.q as string) || "";
@@ -1090,7 +1573,7 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Agent Planner REST API (Phase 5 + Stage 10.3 P2) ────────────────────
-  app.post("/api/planner/plan", requireAuthenticatedClient, async (req: any, res) => {
+  app.post("/api/planner/plan", requireAuthenticatedClient, requireLlmRateLimit("planner:plan", "expensive"), async (req: any, res) => {
     try {
       if (!assertWriteRoleAllowed(req, res)) return;
       const actorId = req.authContext?.identityId || "unknown";
@@ -1173,7 +1656,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/planner/plans/:id/execute", async (req, res) => {
+  app.post("/api/planner/plans/:id/execute", requireLlmRateLimit("planner:execute", "expensive"), async (req, res) => {
     try {
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.executePlan(req.params.id);
@@ -1401,39 +1884,68 @@ export function createHttpApp(): express.Application {
       : req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || "";
     const isLocal = !forwardedIp && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost");
 
-    const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
+    const auth = extractRequestAuth(req, res);
+    if (!auth) return;
+    const { token } = auth;
 
-    if (token) {
-      try {
-        const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
-        const auth = await remoteSecurityCoordinator.authenticateRemoteCredential(token, ip, req.headers["user-agent"]);
-        if (!auth.authenticated || !auth.device) {
-          return res.status(401).json({ error: auth.error || "Unauthorized: Invalid or revoked device token." });
-        }
-        req.remoteDevice = auth.device;
-        req.securitySession = auth.session;
+    // SEC-08 & SEC-11: Fail closed on unauthenticated access. Localhost alone is NOT proof of identity or privilege.
+    if (!token) {
+      return res.status(401).json({ error: "Unauthorized: Valid Bearer operator or paired device token required." });
+    }
+
+    // 1. Try operator token (myraa_at_...)
+    if (token.startsWith("myraa_at_")) {
+      const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+      const opAuth = identityAuthManager.validateAccessToken(token, ip);
+      if (opAuth.valid && opAuth.session) {
+        req.operatorSession = opAuth.session;
+        req.authContext = {
+          identityId: opAuth.session.identityId,
+          role: opAuth.session.role,
+          sessionId: opAuth.session.sessionId,
+          deviceId: opAuth.session.deviceId,
+          ipAddress: ip,
+          isLocal,
+          isStepUpAuthenticated: Boolean(
+            opAuth.session.isStepUpAuthenticated &&
+              opAuth.session.stepUpExpiresAt &&
+              Date.now() < opAuth.session.stepUpExpiresAt,
+          ),
+          authType: "operator",
+        };
+        req.remoteDevice = {
+          id: opAuth.session.deviceId,
+          name: "Local Operator Console",
+          role: opAuth.session.role,
+          deviceType: "desktop",
+        };
         return next();
-      } catch (e: any) {
-        return res.status(500).json({ error: sanitizeError(e?.message || e) });
       }
+      return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator session token." });
     }
 
-    if (isLocal) {
+    // 2. Try paired device token
+    try {
+      const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
+      const auth = await remoteSecurityCoordinator.authenticateRemoteCredential(token, ip, req.headers["user-agent"]);
+      if (!auth.authenticated || !auth.device) {
+        return res.status(401).json({ error: auth.error || "Unauthorized: Invalid or revoked device token." });
+      }
+      req.remoteDevice = auth.device;
+      req.securitySession = auth.session;
       return next();
+    } catch (e: any) {
+      return res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
-
-    return res.status(401).json({ error: "Unauthorized: Localhost access or valid Bearer device token required." });
   };
 
-  // Generate a new 5-minute pairing code (localhost, paired admin, or atomic first-device bootstrap)
+  // Generate a new 5-minute pairing code (admin operator, paired admin device, or atomic first-device bootstrap)
   app.post("/api/remote/pair-code", async (req: any, res) => {
     try {
       const forwardedIp = req.headers["x-forwarded-for"];
       const ip = forwardedIp
         ? String(forwardedIp).split(",")[0].trim()
         : req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || "";
-      const isLocal = !forwardedIp && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost");
 
       const authHeader = req.headers.authorization || "";
       const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
@@ -1441,7 +1953,21 @@ export function createHttpApp(): express.Application {
       const { remoteStore } = await import("../remote/RemoteStore.ts");
       const { pairingManager } = await import("../remote/PairingManager.ts");
 
-      // 1. Authenticated Remote Admin Device
+      // 1. Authenticated Operator Token (myraa_at_...)
+      if (token && token.startsWith("myraa_at_")) {
+        const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+        const opAuth = identityAuthManager.validateAccessToken(token, ip);
+        if (!opAuth.valid || !opAuth.session) {
+          return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator token." });
+        }
+        if (opAuth.session.role !== "admin") {
+          return res.status(403).json({ error: "Forbidden: Only admins can generate device pairing codes." });
+        }
+        const codeInfo = pairingManager.generatePairCode(ip);
+        return res.status(201).json(codeInfo);
+      }
+
+      // 2. Authenticated Remote Admin Device
       if (token) {
         const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
         const auth = await remoteSecurityCoordinator.authenticateRemoteCredential(token, ip, req.headers["user-agent"]);
@@ -1455,15 +1981,17 @@ export function createHttpApp(): express.Application {
         return res.status(201).json(codeInfo);
       }
 
-      // 2. Localhost Access (Loopback desktop)
-      if (isLocal) {
-        const codeInfo = pairingManager.generatePairCode(ip);
-        return res.status(201).json(codeInfo);
+      // 3. Atomic First-Device Bootstrap (when zero devices exist in database)
+      const devices = await remoteStore.listDevices();
+      if (devices.length === 0) {
+        const bootstrapCode = await pairingManager.generateBootstrapPairCode(ip);
+        return res.status(201).json(bootstrapCode);
       }
 
-      // 3. Atomic First-Device Bootstrap (Remote caller when zero devices exist in database)
-      const bootstrapCode = await pairingManager.generateBootstrapPairCode(ip);
-      return res.status(201).json(bootstrapCode);
+      // SEC-08: Unauthenticated loopback callers can NOT bypass once bootstrap is closed!
+      return res.status(401).json({
+        error: "Unauthorized: Admin authorization required to generate pair codes once devices are enrolled.",
+      });
     } catch (e: any) {
       const msg = sanitizeError(e?.message || e);
       const status = msg.includes("BOOTSTRAP_CONFLICT")
@@ -1516,6 +2044,13 @@ export function createHttpApp(): express.Application {
         req.headers["user-agent"]
       );
 
+      // SEC-11: Set HttpOnly, SameSite=Strict cookies for paired credentials
+      setAuthCookies(res, {
+        token: result.token,
+        accessToken: sessionResult.tokens.accessToken,
+        refreshToken: sessionResult.tokens.refreshToken,
+      });
+
       res.status(201).json({
         success: true,
         device: {
@@ -1543,7 +2078,9 @@ export function createHttpApp(): express.Application {
   // Rotate session tokens with strict replay attack detection (Phase 17) & durable device token fallback
   app.post("/api/remote/token/refresh", async (req, res) => {
     try {
-      const { refreshToken, deviceToken } = req.body || {};
+      const cookies = parseCookies(req);
+      const refreshToken = req.body?.refreshToken || cookies["myraa_refresh_token"];
+      const deviceToken = req.body?.deviceToken || cookies["myraa_device_token"];
       const forwardedIp = req.headers["x-forwarded-for"];
       const clientIp = forwardedIp
         ? String(forwardedIp).split(",")[0].trim()
@@ -1553,12 +2090,20 @@ export function createHttpApp(): express.Application {
         return res.status(400).json({ error: "Missing required 'refreshToken' or 'deviceToken' parameter." });
       }
 
+      if (!req.body?.refreshToken && !req.body?.deviceToken && (cookies["myraa_refresh_token"] || cookies["myraa_device_token"])) {
+        if (!validateCsrfProtection(req, res)) return;
+      }
+
       const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
 
       // 1. Refresh token flow (Primary rotating path)
       if (refreshToken) {
         try {
           const result = await remoteSecurityCoordinator.rotateSessionToken(refreshToken, clientIp);
+          setAuthCookies(res, {
+            accessToken: result.tokens.accessToken,
+            refreshToken: result.tokens.refreshToken,
+          });
           return res.json({
             success: true,
             accessToken: result.tokens.accessToken,
@@ -1595,6 +2140,10 @@ export function createHttpApp(): express.Application {
           clientIp,
           req.headers["user-agent"]
         );
+        setAuthCookies(res, {
+          accessToken: sessionResult.tokens.accessToken,
+          refreshToken: sessionResult.tokens.refreshToken,
+        });
         return res.json({
           success: true,
           accessToken: sessionResult.tokens.accessToken,
@@ -1666,15 +2215,61 @@ export function createHttpApp(): express.Application {
       if (!success) {
         return res.status(404).json({ error: `Device '${req.params.id}' not found.` });
       }
+      if (req.remoteDevice?.id === req.params.id || req.operatorSession?.deviceId === req.params.id) {
+        clearAuthCookies(res);
+      }
       res.json({ success: true, message: `Device '${req.params.id}' revoked.` });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
-  // Update a paired device's role (localhost only)
-  app.patch("/api/remote/devices/:id/role", requireLocalhost, async (req, res) => {
+  // POST /api/remote/logout & POST /api/auth/logout — Explicit Session Logout (SEC-14)
+  const handleSessionLogout = async (req: any, res: any) => {
     try {
+      const auth = extractRequestAuth(req, res);
+      const token = auth?.token;
+      let sessionId = (req as any).operatorSession?.sessionId || (req as any).authContext?.sessionId;
+      let deviceId = (req as any).remoteDevice?.id || (req as any).operatorSession?.deviceId;
+
+      const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+
+      if (!sessionId && token && token.startsWith("myraa_at_")) {
+        const validation = identityAuthManager.validateAccessToken(token, req.ip);
+        if (validation.session) {
+          sessionId = validation.session.sessionId;
+          deviceId = deviceId || validation.session.deviceId;
+        }
+      }
+
+      if (sessionId) {
+        identityAuthManager.revokeSession(sessionId, "Explicit user logout");
+        const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
+        remoteSessionManager.terminateSession(sessionId, "User logout");
+      }
+
+      if (deviceId) {
+        const { remoteStore } = await import("../remote/RemoteStore.ts");
+        await remoteStore.deleteSessionSnapshot(deviceId).catch(() => {});
+      }
+
+      clearAuthCookies(res);
+      res.status(200).json({ success: true, message: "Logged out successfully." });
+    } catch {
+      clearAuthCookies(res);
+      res.status(200).json({ success: true, message: "Logged out." });
+    }
+  };
+
+  app.post("/api/remote/logout", handleSessionLogout);
+  app.post("/api/auth/logout", handleSessionLogout);
+
+  // Update a paired device's role (localhost admin operator only)
+  app.patch("/api/remote/devices/:id/role", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
+    try {
+      if (req.operatorSession?.role !== "admin") {
+        return res.status(403).json({ error: "Forbidden: Admin role required to update device roles." });
+      }
       const { role } = req.body || {};
       const validRoles = ["read_only", "standard", "admin"];
       if (!validRoles.includes(role)) {
@@ -1693,9 +2288,22 @@ export function createHttpApp(): express.Application {
 
   // Get current caller session profile
   app.get("/api/remote/session", requireLocalhostOrPairedDevice, async (req: any, res) => {
+    if (req.operatorSession) {
+      return res.json({
+        type: "operator",
+        role: req.operatorSession.role,
+        session: {
+          sessionId: req.operatorSession.sessionId,
+          identityId: req.operatorSession.identityId,
+          role: req.operatorSession.role,
+          deviceId: req.operatorSession.deviceId,
+        },
+      });
+    }
     if (req.remoteDevice) {
       return res.json({
         type: "remote_device",
+        role: req.remoteDevice.role,
         device: {
           id: req.remoteDevice.id,
           name: req.remoteDevice.name,
@@ -1704,7 +2312,7 @@ export function createHttpApp(): express.Application {
         },
       });
     }
-    res.json({ type: "localhost", role: "admin" });
+    return res.status(401).json({ error: "Unauthorized: Valid operator or device session required." });
   });
 
   // Safe Connection & Session Observability Endpoint (never exposes credentials)
@@ -1807,7 +2415,7 @@ export function createHttpApp(): express.Application {
 
   // ── Phase 19 Android Capability Execution Endpoint ─────────────────────
   // POST /api/remote/capability/execute — Execute a native Android capability
-  app.post("/api/remote/capability/execute", requireLocalhostOrPairedDevice, async (req: any, res) => {
+  app.post("/api/remote/capability/execute", requireLocalhostOrPairedDevice, requireLlmRateLimit("remote:capability", "standard"), async (req: any, res) => {
     try {
       const { capability, args, confirmationToken } = req.body || {};
       if (!capability || typeof capability !== "string") {
@@ -1916,7 +2524,8 @@ export function createHttpApp(): express.Application {
         return true;
       });
 
-      res.json(permitted);
+      const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
+      res.json(attachFreshnessMetadata(permitted));
     } catch (e: any) {
       const msg = e.message || String(e);
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) {
@@ -2032,11 +2641,17 @@ export function createHttpApp(): express.Application {
           limit: limit ? parseInt(limit, 10) : 20,
           includeArchived: includeArchived === "true",
           includeNeedsRevalidation: includeNeedsRevalidation !== "false",
+          ownerId: isLocal && role === "admin" ? undefined : deviceId,
+          includeShared: true,
+          isExternal: false,
+          isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
         },
         secContext,
       );
 
-      res.json(filterSensitiveMemoriesForCaller(results, req.authContext));
+      const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
+      const visible = filterSensitiveMemoriesForCaller(results, req.authContext);
+      res.json(attachFreshnessMetadata(visible));
     } catch (e: any) {
       const msg = e.message || String(e);
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) {
@@ -2287,9 +2902,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/handoff — Create handoff snapshot
   app.post("/api/remote/handoff", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2322,9 +2937,9 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/handoff — List available handoffs for calling device
   app.get("/api/remote/handoff", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2359,9 +2974,9 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/handoff/:id — Get details of a single handoff
   app.get("/api/remote/handoff/:id", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2391,9 +3006,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/handoff/:id/accept — Accept handoff on target device
   app.post("/api/remote/handoff/:id/accept", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2442,9 +3057,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/handoff/:id/resume — Resume handoff task/conversation
   app.post("/api/remote/handoff/:id/resume", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2490,9 +3105,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/handoff/:id/cancel — Cancel/revoke handoff
   app.post("/api/remote/handoff/:id/cancel", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2743,7 +3358,7 @@ export function createHttpApp(): express.Application {
   // ── Phase 27 — Mobile Autonomous Workflow Endpoints ──────────────────────
 
   // POST /api/remote/workflow/execute — Execute or preview autonomous voice workflow
-  app.post("/api/remote/workflow/execute", requireLocalhostOrPairedDevice, async (req: any, res) => {
+  app.post("/api/remote/workflow/execute", requireLocalhostOrPairedDevice, requireLlmRateLimit("remote:workflow", "expensive"), async (req: any, res) => {
     try {
       const deviceId = req.remoteDevice?.id || req.body?.deviceId || "local_operator";
       const role = req.remoteDevice?.role || "admin";
@@ -2811,9 +3426,9 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/workflow/:id — Retrieve workflow status and progress
   app.get("/api/remote/workflow/:id", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2837,9 +3452,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/confirm — Confirm or reject a pending checkpoint
   app.post("/api/remote/workflow/:id/confirm", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2881,9 +3496,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/pause — Pause an active workflow
   app.post("/api/remote/workflow/:id/pause", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2903,9 +3518,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/resume — Resume a paused workflow
   app.post("/api/remote/workflow/:id/resume", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2929,9 +3544,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/cancel — Cancel a workflow
   app.post("/api/remote/workflow/:id/cancel", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -2968,11 +3583,14 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // Emergency Stop Reset (localhost only)
-  app.post("/api/remote/emergency-stop/reset", requireLocalhost, async (req, res) => {
+  // Emergency Stop Reset (localhost admin operator only)
+  app.post("/api/remote/emergency-stop/reset", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
     try {
+      if (req.operatorSession?.role !== "admin") {
+        return res.status(403).json({ error: "Forbidden: Admin role required to reset emergency stop." });
+      }
       const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
-      const state = await emergencyStopCoordinator.reset(req.ip || "localhost");
+      const state = await emergencyStopCoordinator.reset(req.operatorSession?.identityId || req.ip || "localhost");
       res.json({ success: true, active: state.active, state });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -2994,9 +3612,9 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/security/status — Sanitized security status aggregate
   app.get("/api/remote/security/status", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3026,9 +3644,9 @@ export function createHttpApp(): express.Application {
   // DELETE /api/remote/security/sessions/:id — Terminate specific remote session
   app.delete("/api/remote/security/sessions/:id", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3052,9 +3670,9 @@ export function createHttpApp(): express.Application {
   // DELETE /api/remote/security/sessions — Terminate all remote sessions [admin/localhost]
   app.delete("/api/remote/security/sessions", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3078,9 +3696,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/security/lockdown — Trigger global Security Lockdown [admin/localhost]
   app.post("/api/remote/security/lockdown", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3111,9 +3729,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/security/lockdown/recover — Recover from Security Lockdown [admin/localhost]
   app.post("/api/remote/security/lockdown/recover", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3144,9 +3762,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/security/lost-device/enable — Enable lost-device mode [admin/localhost]
   app.post("/api/remote/security/lost-device/enable", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3180,9 +3798,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/security/lost-device/recover — Recover device from lost-device mode [admin/localhost]
   app.post("/api/remote/security/lost-device/recover", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3216,9 +3834,9 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/security/logout-all — Global logout all devices [admin/localhost]
   app.post("/api/remote/security/logout-all", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
+      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
+      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
+      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
       const secContext = {
         identityId: deviceId,
         role,
@@ -3240,6 +3858,7 @@ export function createHttpApp(): express.Application {
         const code = result.errorCode === "UNAUTHORIZED" ? 403 : 400;
         return res.status(code).json(result);
       }
+      clearAuthCookies(res);
       res.json(result);
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -3343,7 +3962,7 @@ export function createHttpApp(): express.Application {
   });
 
   // POST /api/multimodal/code/analyze
-  app.post("/api/multimodal/code/analyze", requireLocalhostOrPairedDevice, async (req: any, res) => {
+  app.post("/api/multimodal/code/analyze", requireLocalhostOrPairedDevice, requireLlmRateLimit("multimodal:code", "expensive"), async (req: any, res) => {
     try {
       const { codeScreenshotAnalyzer } = await import("../multimodal/CodeScreenshotAnalyzer.ts");
       const { screenContextManager } = await import("../multimodal/ScreenContextManager.ts");
@@ -3375,7 +3994,7 @@ export function createHttpApp(): express.Application {
   });
 
   // POST /api/multimodal/document/analyze
-  app.post("/api/multimodal/document/analyze", requireLocalhostOrPairedDevice, async (req: any, res) => {
+  app.post("/api/multimodal/document/analyze", requireLocalhostOrPairedDevice, requireLlmRateLimit("multimodal:document", "expensive"), async (req: any, res) => {
     try {
       const docPath = req.body?.path;
       if (!docPath || typeof docPath !== "string") {
@@ -3420,47 +4039,161 @@ export function createHttpApp(): express.Application {
 
   // ── Settings API ───────────────────────────────────────────────────────
   app.get("/api/settings", async (_req, res) => {
-
     try {
-      res.json(loadSettingsFile());
+      const raw = loadSettingsFile();
+      res.json(redactSensitiveSettings(raw));
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
-  app.post("/api/settings", async (req, res) => {
+  const ALLOWED_SETTINGS_FIELDS: Record<string, (val: any) => boolean> = {
+    autoStart: (v) => typeof v === "boolean",
+    wakeWordEnabled: (v) => typeof v === "boolean",
+    wakePhrase: (v) => typeof v === "string" && v.trim().length > 0 && v.length <= 100,
+    micDeviceId: (v) => typeof v === "string" && v.length <= 100,
+    sensitivity: (v) => typeof v === "number" && !isNaN(v) && v >= 0 && v <= 100,
+    animations: (v) => typeof v === "boolean",
+    languagePreference: (v) =>
+      typeof v === "string" &&
+      [
+        "auto",
+        "hindi",
+        "english",
+        "hinglish",
+        "bengali",
+        "bhojpuri",
+        "maithili",
+        "japanese",
+        "tamil",
+        "telugu",
+        "russian",
+      ].includes(v.toLowerCase()),
+  };
+
+  app.post("/api/settings", requireOperatorSessionMiddleware, async (req: any, res) => {
     try {
       const patch = req.body;
-      if (!patch || typeof patch !== "object") {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
         return res
           .status(400)
           .json({ error: "Request body must be a JSON object." });
       }
+
+      // Check for sensitive or unapproved field injection attempts
+      for (const key of Object.keys(patch)) {
+        if (isSensitiveSettingsKey(key)) {
+          return res.status(400).json({
+            error: "Cannot modify security credentials, passcodes, or tokens via generic settings API.",
+          });
+        }
+        if (!(key in ALLOWED_SETTINGS_FIELDS)) {
+          return res.status(400).json({
+            error: `Unrecognized or unauthorized settings field: '${key}'.`,
+          });
+        }
+        const validator = ALLOWED_SETTINGS_FIELDS[key];
+        if (!validator(patch[key])) {
+          return res.status(400).json({
+            error: `Invalid value or type for setting: '${key}'.`,
+          });
+        }
+      }
+
       const current = loadSettingsFile();
-      const next = { ...current, ...patch };
+      const validatedPatch: Record<string, unknown> = {};
+      for (const key of Object.keys(patch)) {
+        if (key in ALLOWED_SETTINGS_FIELDS) {
+          validatedPatch[key] = patch[key];
+        }
+      }
+
+      const next = { ...current, ...validatedPatch };
       saveSettingsFile(next);
 
       // If auto-start toggled, relay to the desktop agent immediately
-      if ("autoStart" in patch) {
+      if ("autoStart" in validatedPatch) {
         callDesktopAgent(
-          patch.autoStart ? "enableAutoStart" : "disableAutoStart",
+          validatedPatch.autoStart ? "enableAutoStart" : "disableAutoStart",
           {},
         ).catch(() => {});
       }
 
       // If language preference changed, sync to languageManager immediately
-      if ("languagePreference" in patch && typeof patch.languagePreference === "string") {
+      if ("languagePreference" in validatedPatch && typeof validatedPatch.languagePreference === "string") {
         const { languageManager } = await import("../voice/index.ts");
-        languageManager.setPreferredLanguage(patch.languagePreference as any);
+        languageManager.setPreferredLanguage(validatedPatch.languagePreference as any);
       }
 
-      logCommand(`SETTINGS_UPDATED ${JSON.stringify(patch)}`);
-      logJson("info", "settings_updated", { patch });
-      res.json(next);
+      logCommand(`SETTINGS_UPDATED ${JSON.stringify(validatedPatch)}`);
+      logJson("info", "settings_updated", { patch: validatedPatch });
+      res.json(redactSensitiveSettings(next));
     } catch (e: any) {
-      logError(`SETTINGS_SAVE_ERROR: ${e.message}`);
-      logJson("error", "settings_save_error", { error: e.message });
-      res.status(500).json({ error: e.message });
+      logError(`SETTINGS_SAVE_ERROR: ${sanitizeError(e?.message || e)}`);
+      logJson("error", "settings_save_error", { error: sanitizeError(e?.message || e) });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  // ── Dedicated Authenticated Desktop Passcode Management ─────────────────
+  app.post("/api/security/desktop-passcode", requireOperatorSessionMiddleware, async (req: any, res) => {
+    try {
+      const { newPasscode } = req.body || {};
+      if (!newPasscode || typeof newPasscode !== "string" || !newPasscode.trim()) {
+        return res.status(400).json({ error: "newPasscode string is required." });
+      }
+      const actorId = req.authContext?.identityId || "local_operator";
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+      const result = desktopSecurityGate.setPasscode(newPasscode.trim(), actorId);
+      if (!result.success) {
+        return res.status(400).json({ error: result.message });
+      }
+      res.json({ success: true, message: result.message, isPasscodeConfigured: true });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  // ── Desktop Security Gate Status & Control Endpoints (SEC-04) ────────────
+  app.get("/api/security/desktop-gate/status", async (_req, res) => {
+    try {
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+      const gateStatus = desktopSecurityGate.getStatus();
+      res.json({
+        unlocked: gateStatus.unlocked,
+        status: gateStatus.status,
+        isConfigured: gateStatus.isConfigured,
+        unlockedAt: gateStatus.unlockedAt,
+        failedAttempts: gateStatus.failedAttempts,
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  app.post("/api/security/desktop-gate/verify", requireOperatorSessionMiddleware, async (req: any, res) => {
+    try {
+      const { passcode } = req.body || {};
+      if (!passcode || typeof passcode !== "string" || !passcode.trim()) {
+        return res.status(400).json({ error: "Passcode string is required." });
+      }
+      const actorId = req.authContext?.identityId || "local_operator";
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+      const result = desktopSecurityGate.verifyPasscode(passcode.trim(), actorId);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  app.post("/api/security/desktop-gate/lock", requireOperatorSessionMiddleware, async (req: any, res) => {
+    try {
+      const reason = typeof req.body?.reason === "string" ? req.body.reason : "API request";
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+      const result = desktopSecurityGate.lock(reason);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -3623,8 +4356,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Operator Diagnostic Endpoints (Strictly Authenticated / Localhost) ──
-  app.get("/api/diagnostics/metrics", requireLocalhost, async (_req, res) => {
+  // ── Operator Diagnostic Endpoints (Strictly Authenticated / Localhost / Admin Only) ──
+  app.get("/api/diagnostics/metrics", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
+    if (req.operatorSession?.role !== "admin") {
+      return res.status(403).json({ error: "FORBIDDEN: Admin role required for diagnostic metrics." });
+    }
     try {
       res.json({ ok: true, metrics: runtimeMetrics.getMetricsSummary() });
     } catch (e: any) {
@@ -3632,7 +4368,10 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/diagnostics/health", requireLocalhost, async (_req, res) => {
+  app.get("/api/diagnostics/health", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
+    if (req.operatorSession?.role !== "admin") {
+      return res.status(403).json({ error: "FORBIDDEN: Admin role required for diagnostic health." });
+    }
     try {
       const detailed = await runtimeHealthMonitor.getComponentHealth();
       res.json({ ok: true, health: detailed });
@@ -3641,7 +4380,10 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/diagnostics/events", requireLocalhost, async (req, res) => {
+  app.get("/api/diagnostics/events", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
+    if (req.operatorSession?.role !== "admin") {
+      return res.status(403).json({ error: "FORBIDDEN: Admin role required for diagnostic events." });
+    }
     try {
       const limit = parseInt(req.query.limit as string, 10) || 50;
       const events = boundedLogStore.getRecentEvents(limit);
@@ -3671,8 +4413,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Logs API ───────────────────────────────────────────────────────────
-  app.get("/api/logs/:file", requireLocalhost, async (req, res) => {
+  // ── Logs API (Strictly Authenticated / Localhost / Admin Only & Sanitized) ──
+  app.get("/api/logs/:file", requireLocalhost, requireOperatorSessionMiddleware, async (req: any, res) => {
+    if (req.operatorSession?.role !== "admin") {
+      return res.status(403).json({ error: "FORBIDDEN: Admin role required to view server logs." });
+    }
     try {
       const fileName = String(req.params.file);
       if (!["commands", "startup", "errors"].includes(fileName)) {
@@ -3685,10 +4430,14 @@ export function createHttpApp(): express.Application {
         return res.json({ lines: [], file: fileName });
       }
       const content = fs.readFileSync(logPath, "utf-8");
-      const lines = content.split("\n").filter(Boolean).slice(-100);
+      const lines = content
+        .split("\n")
+        .filter(Boolean)
+        .slice(-100)
+        .map((l) => sanitizeError(l));
       res.json({ lines, file: fileName });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
@@ -3784,7 +4533,7 @@ export function createHttpApp(): express.Application {
         `[Proxy Scraper] Error fetching ${req.query.url}:`,
         err.message,
       );
-      res.status(500).json({ error: `Scraper error: ${err.message}` });
+      res.status(500).json({ error: sanitizeError(`Scraper error: ${err?.message || err}`) });
     }
   });
 
@@ -3801,14 +4550,23 @@ export function createHttpApp(): express.Application {
 
       targetUrl = urlParam.trim();
 
-      if (targetUrl.startsWith("/")) {
+      // Block relative paths, local file paths, and dangerous schemes
+      if (
+        targetUrl.startsWith("/") ||
+        targetUrl.startsWith("\\") ||
+        /^javascript:/i.test(targetUrl) ||
+        /^data:/i.test(targetUrl) ||
+        /^file:/i.test(targetUrl) ||
+        /^blob:/i.test(targetUrl)
+      ) {
         return res
           .status(400)
           .send(
-            `Myraa Web Proxy Error: Relative paths are not supported directly (${targetUrl}).`,
+            `Myraa Web Proxy Error: Unsupported or dangerous URL scheme in "${targetUrl}".`,
           );
       }
 
+      let parsed: URL;
       try {
         if (
           !targetUrl.startsWith("http://") &&
@@ -3816,13 +4574,37 @@ export function createHttpApp(): express.Application {
         ) {
           targetUrl = "https://" + targetUrl;
         }
-        const parsed = new URL(targetUrl);
-        if (!parsed.hostname || !parsed.hostname.includes(".")) {
+        parsed = new URL(targetUrl);
+        const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
+        // Explicitly block internal loopback, private IP ranges, and cloud metadata endpoints
+        if (
+          hostname === "localhost" ||
+          hostname === "127.0.0.1" ||
+          hostname === "::1" ||
+          hostname === "0.0.0.0" ||
+          hostname.endsWith(".local") ||
+          hostname.endsWith(".localhost") ||
+          hostname.endsWith(".internal") ||
+          /^10\./.test(hostname) ||
+          /^192\.168\./.test(hostname) ||
+          /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname) ||
+          /^169\.254\./.test(hostname)
+        ) {
+          return res
+            .status(403)
+            .send(
+              "Myraa Web Proxy Error: Access to internal or loopback destinations is forbidden.",
+            );
+        }
+
+        if (!parsed.hostname || (!parsed.hostname.includes(".") && !/^\[?[0-9a-f:]+\]?$/i.test(parsed.hostname))) {
           throw new Error(
             "Missing or invalid domain name extension (e.g. .com, .org, .net).",
           );
         }
       } catch (err: any) {
+        if (res.headersSent) return;
         return res
           .status(400)
           .send(
@@ -3830,16 +4612,18 @@ export function createHttpApp(): express.Application {
           );
       }
 
-      console.log(`[Web Proxy] Routing connection through proxy: ${targetUrl}`);
+      console.log(`[Web Proxy] Routing connection through isolated proxy: ${targetUrl}`);
 
       let response;
       try {
+        // Strip incoming cookies and authorization headers to prevent credential leakage
         response = await safeSsrfFetch(targetUrl, {
           headers: {
             "User-Agent":
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
             Accept:
               "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
           },
         });
       } catch (fetchErr: any) {
@@ -3862,20 +4646,45 @@ export function createHttpApp(): express.Application {
           );
       }
 
+      // Security: Strip remote Set-Cookie headers so remote site cannot plant cookies on Myraa's origin
+      res.removeHeader("Set-Cookie");
+      res.removeHeader("set-cookie");
+
       const contentType = response.headers.get("content-type") || "";
 
+      // Non-HTML media/assets (images, stylesheets, fonts, pdfs)
       if (!contentType.includes("text/html")) {
         const arrayBuffer = await response.arrayBuffer();
         res.setHeader("Content-Type", contentType);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+        res.setHeader("Cache-Control", "public, max-age=3600");
         return res.send(Buffer.from(arrayBuffer));
       }
 
       let htmlContents = await response.text();
 
+      // SEC-13: Compute trusted client origin for message passing (never use wildcard '*' or reflect untrusted Origin header)
+      const reqHost = req.get("host") || "127.0.0.1";
+      const selfOrigin = `${req.protocol}://${reqHost}`;
+      const originHeader = req.get("origin");
+      let clientOrigin = selfOrigin;
+      if (originHeader) {
+        try {
+          const originUrl = new URL(originHeader);
+          const isLocal = originUrl.hostname === "localhost" || originUrl.hostname === "127.0.0.1" || originUrl.hostname === "::1";
+          const hostName = reqHost.split(":")[0];
+          if (originUrl.hostname === hostName || isLocal) {
+            clientOrigin = originUrl.origin;
+          }
+        } catch {}
+      }
+
       const baseUrlTag = `<base href="${targetUrl}" />`;
       const interceptorScript = `
         <script>
           (function() {
+            var TARGET_PARENT_ORIGIN = ${JSON.stringify(clientOrigin)};
             document.addEventListener('click', function(e) {
               var anchor = e.target.closest('a');
               if (anchor) {
@@ -3884,7 +4693,9 @@ export function createHttpApp(): express.Application {
                   e.preventDefault();
                   try {
                     var resolvedUrl = new URL(href, window.location.href).href;
-                    window.parent.postMessage({ type: 'NAVIGATE', url: resolvedUrl }, '*');
+                    if (resolvedUrl.startsWith('http://') || resolvedUrl.startsWith('https://')) {
+                      window.parent.postMessage({ type: 'NAVIGATE', url: resolvedUrl }, TARGET_PARENT_ORIGIN);
+                    }
                   } catch (err) {
                     console.error("[Proxy Interceptor] Failed resolving link:", err);
                   }
@@ -3909,16 +4720,23 @@ export function createHttpApp(): express.Application {
                   if (form.method.toLowerCase() === 'get') {
                     actionUrl += (actionUrl.indexOf('?') !== -1 ? '&' : '?') + params.toString();
                   }
-                  window.parent.postMessage({ type: 'NAVIGATE', url: actionUrl }, '*');
+                  if (actionUrl.startsWith('http://') || actionUrl.startsWith('https://')) {
+                    window.parent.postMessage({ type: 'NAVIGATE', url: actionUrl }, TARGET_PARENT_ORIGIN);
+                  }
                 } catch (err) {
                   console.error("[Proxy Interceptor] Failed submitting form:", err);
                 }
               }
             }, true);
 
-            window.alert = function(msg) { console.log("[Myraa Browser alert bypassed]:", msg); };
-            window.confirm = function(msg) { console.log("[Myraa Browser confirm bypassed]:", msg); return true; };
-            window.open = function(url) { window.parent.postMessage({ type: 'NAVIGATE', url: url }, '*'); return null; };
+            window.alert = function(msg) { console.log("[Myraa Browser alert intercepted]:", msg); };
+            window.confirm = function(msg) { console.log("[Myraa Browser confirm intercepted]:", msg); return true; };
+            window.open = function(url) {
+              if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+                window.parent.postMessage({ type: 'NAVIGATE', url: url }, TARGET_PARENT_ORIGIN);
+              }
+              return null;
+            };
           })();
         </script>
       `;
@@ -3938,12 +4756,26 @@ export function createHttpApp(): express.Application {
           baseUrlTag + "\n" + interceptorScript + "\n" + htmlContents;
       }
 
-      res.setHeader("Content-Type", "text/html");
+      // SEC-05: Preserve remote CSP if provided, and enforce strict sandbox isolation.
+      // Opaque null origin prevents remote JS from accessing Myraa's local APIs, tokens, or parent DOM.
+      const remoteCsp = response.headers.get("content-security-policy");
+      const sandboxCspDirective = "sandbox allow-scripts allow-forms allow-popups";
+
+      let finalCsp: string;
+      if (remoteCsp && remoteCsp.trim()) {
+        finalCsp = `${sandboxCspDirective}; ${remoteCsp.trim()}`;
+      } else {
+        finalCsp = `${sandboxCspDirective}; default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; frame-ancestors 'self'`;
+      }
+
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Content-Security-Policy", finalCsp);
+      res.setHeader("X-Frame-Options", "SAMEORIGIN");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
       res.setHeader("X-Myraa-Proxied", "true");
-      res.removeHeader("X-Frame-Options");
-      res.removeHeader("Content-Security-Policy");
-      res.removeHeader("content-security-policy");
-      res.removeHeader("x-frame-options");
 
       res.status(200).send(htmlContents);
     } catch (e: any) {
@@ -4198,7 +5030,7 @@ export function createHttpApp(): express.Application {
       res.status(200).json({ results: topSlice });
     } catch (err: any) {
       console.error("[YouTube Search Error]:", err.message);
-      res.status(500).json({ error: err.message, results: [] });
+      res.status(500).json({ error: sanitizeError(err?.message || err), results: [] });
     }
   });
 
@@ -4675,17 +5507,61 @@ export function createHttpApp(): express.Application {
   // POST /api/security/session — Establish secure session with access + refresh token
   app.post("/api/security/session", async (req, res) => {
     try {
-      const { deviceId, identityId, role } = req.body || {};
+      const { deviceId, identityId, role, passcode } = req.body || {};
       const ipAddress = req.socket?.remoteAddress || req.ip || "unknown";
       const userAgent = req.headers["user-agent"] || "unknown";
+
+      const requestedRole: IdentityRole = role || "standard";
+      if (requestedRole === "admin") {
+        const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+        if (desktopSecurityGate.isConfigured()) {
+          // SEC-10: Never trust ambient gate unlock state for new session creation!
+          // New admin session MUST verify passcode explicitly.
+          if (!passcode || typeof passcode !== "string" || !passcode.trim()) {
+            res.status(401).json({
+              error: "UNAUTHORIZED: Admin role requires valid desktop passcode verification.",
+            });
+            return;
+          }
+          const verified = desktopSecurityGate.verifyPasscode(passcode.trim(), identityId || "local_operator").success;
+          if (!verified) {
+            res.status(401).json({
+              error: "UNAUTHORIZED: Admin role requires valid desktop passcode verification.",
+            });
+            return;
+          }
+        } else {
+          // Gate is NOT configured yet (First-Run Setup)
+          // SEC-10: Prevent unauthenticated takeover & race conditions on first run.
+          // Admin role cannot be established without setting the initial passcode!
+          if (!passcode || typeof passcode !== "string" || !passcode.trim()) {
+            res.status(401).json({
+              error: "UNAUTHORIZED: Admin role cannot be established before first-run passcode initialization. Please supply initial passcode.",
+            });
+            return;
+          }
+          // Atomic First-Run Owner Initialization
+          const setResult = desktopSecurityGate.setPasscode(passcode.trim(), identityId || "initial_owner");
+          if (!setResult.success) {
+            res.status(400).json({ error: setResult.message });
+            return;
+          }
+        }
+      }
 
       const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
       const result = identityAuthManager.createSession({
         deviceId: deviceId || "default_device",
         identityId: identityId || "user",
-        role: role || "standard",
+        role: requestedRole,
         ipAddress,
         userAgent,
+      });
+
+      // SEC-11: Set HttpOnly, SameSite=Strict cookies for operator session tokens
+      setAuthCookies(res, {
+        accessToken: result.tokens?.accessToken,
+        refreshToken: result.tokens?.refreshToken,
       });
 
       res.status(200).json({ success: true, ...result });
@@ -4697,7 +5573,8 @@ export function createHttpApp(): express.Application {
   // POST /api/security/refresh — Rotate refresh token with replay attack detection
   app.post("/api/security/refresh", async (req, res) => {
     try {
-      const { refreshToken } = req.body || {};
+      const cookies = parseCookies(req);
+      const refreshToken = req.body?.refreshToken || cookies["myraa_refresh_token"];
       const ipAddress = req.socket?.remoteAddress || req.ip || "unknown";
 
       if (!refreshToken) {
@@ -4705,8 +5582,19 @@ export function createHttpApp(): express.Application {
         return;
       }
 
+      if (!req.body?.refreshToken && cookies["myraa_refresh_token"]) {
+        if (!validateCsrfProtection(req, res)) return;
+      }
+
       const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
       const result = identityAuthManager.refreshSession(refreshToken, ipAddress);
+
+      // SEC-11: Rotate HttpOnly cookies
+      setAuthCookies(res, {
+        accessToken: result.tokens?.accessToken,
+        refreshToken: result.tokens?.refreshToken,
+      });
+
       res.status(200).json({ success: true, ...result });
     } catch (err: any) {
       const status = err?.message?.includes("REPLAY") ? 403 : 400;
@@ -4714,20 +5602,35 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // POST /api/security/revoke — Revoke a session or device
-  app.post("/api/security/revoke", async (req, res) => {
+  // POST /api/security/revoke — Revoke a session or device (SEC-10: Authenticated & Ownership-Enforced)
+  app.post("/api/security/revoke", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { sessionId, deviceId, reason } = req.body || {};
       const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+      const callerRole = req.authContext?.role;
+      const callerSessionId = req.authContext?.sessionId;
+      const callerDeviceId = req.authContext?.deviceId;
 
       if (sessionId) {
+        // Ownership validation: Non-admin can only revoke their own session
+        if (callerRole !== "admin" && sessionId !== callerSessionId) {
+          res.status(403).json({ error: "FORBIDDEN: Standard operators can only revoke their own session." });
+          return;
+        }
         const ok = identityAuthManager.revokeSession(sessionId, reason || "Revoked by operator");
+        clearAuthCookies(res);
         res.status(200).json({ success: ok, revokedSessionId: sessionId });
         return;
       }
 
       if (deviceId) {
+        // Ownership validation: Non-admin can only revoke their own device
+        if (callerRole !== "admin" && deviceId !== callerDeviceId) {
+          res.status(403).json({ error: "FORBIDDEN: Standard operators can only revoke their own device." });
+          return;
+        }
         const count = identityAuthManager.revokeDevice(deviceId, reason || "Device revoked by operator");
+        clearAuthCookies(res);
         res.status(200).json({ success: count > 0, revokedDeviceSessions: count });
         return;
       }
@@ -4810,22 +5713,55 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // GET /api/security/audit — Fetch tamper-evident audit logs (localhost only)
-  app.get("/api/security/audit", requireLocalhost, async (req, res) => {
+  // GET /api/security/audit — Fetch tamper-evident audit logs (Localhost + Admin only, authenticated)
+  app.get("/api/security/audit", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect security audit logs.",
+      });
+      if (!authCtx) return;
+
+      const parsedLimit = req.query.limit ? Number(req.query.limit) : 50;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 200) : 50;
       const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
-      const events = securityAuditLogger.getRecentEvents(limit);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawEvents = securityAuditLogger.getRecentEvents(limit);
+      const events = sanitizeStructuredPayload(rawEvents, outputDataFirewall, {
+        toolName: "GET /api/security/audit",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       const integrity = securityAuditLogger.verifyChainIntegrity();
+
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/security/audit" },
+        decision: "ALLOW",
+        reason: `Administrator inspected ${events.length} security audit log entry/entries.`,
+        riskLevel: "LOW",
+        metadata: { _streamOrigin: true },
+      });
+
       res.status(200).json({ success: true, integrity, count: events.length, events });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to fetch audit log.") });
     }
   });
 
-  // GET /api/security/policy — Fetch active security policy and risk engine state
-  app.get("/api/security/policy", async (_req, res) => {
+  // GET /api/security/policy — Fetch active security policy mode (authenticated, non-guest)
+  app.get("/api/security/policy", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
       const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
       res.status(200).json({
         success: true,
@@ -4836,94 +5772,201 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // POST /api/security/policy/mode — Update security policy mode (localhost only)
-  app.post("/api/security/policy/mode", requireLocalhost, async (req, res) => {
+  const handleSetSecurityPolicyMode = async (req: any, res: any, routePath: string) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: true,
+        requireRemoteStepUp: true,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can modify security policy mode.",
+        stepUpMessage: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to change security policy mode.",
+      });
+      if (!authCtx) return;
+
       const { mode } = req.body || {};
       if (!["BALANCED", "STRICT", "PARANOID", "LOCKDOWN"].includes(mode)) {
         res.status(400).json({ error: "Invalid mode. Must be BALANCED, STRICT, PARANOID, or LOCKDOWN." });
         return;
       }
+
       const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+      const { threatContainmentManager } = await import("../security/ThreatContainmentManager.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      const prevMode = securityPolicyEngine.getMode();
+
+      if (prevMode === "LOCKDOWN" && mode !== "LOCKDOWN" && threatContainmentManager.getActiveContainments().length > 0) {
+        res.status(403).json({
+          success: false,
+          error: "ACTIVE_CONTAINMENTS_EXIST: Lift active threat containments via /api/security/containments/lift before exiting Security Lockdown.",
+        });
+        return;
+      }
+
       securityPolicyEngine.setMode(mode);
+      securityAuditLogger.logEvent({
+        eventType:
+          mode === "LOCKDOWN"
+            ? "LOCKDOWN_INITIATED"
+            : prevMode === "LOCKDOWN"
+              ? "LOCKDOWN_RESET"
+              : "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: routePath },
+        decision: "ALLOW",
+        reason: `Administrator changed security policy mode from ${prevMode} to ${mode}.`,
+        riskLevel: mode === "LOCKDOWN" ? "HIGH" : "MEDIUM",
+      });
+
       res.status(200).json({ success: true, mode });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to set security mode.") });
     }
+  };
+
+  // POST /api/security/policy/mode — Update security policy mode (Localhost + Admin + Step-up)
+  app.post("/api/security/policy/mode", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
+    await handleSetSecurityPolicyMode(req, res, "/api/security/policy/mode");
   });
 
   // POST /api/security/mode — Alias to /api/security/policy/mode
-  app.post("/api/security/mode", requireLocalhost, async (req, res) => {
-    try {
-      const { mode } = req.body || {};
-      if (!["BALANCED", "STRICT", "PARANOID", "LOCKDOWN"].includes(mode)) {
-        res.status(400).json({ error: "Invalid mode. Must be BALANCED, STRICT, PARANOID, or LOCKDOWN." });
-        return;
-      }
-      const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
-      securityPolicyEngine.setMode(mode);
-      res.status(200).json({ success: true, mode });
-    } catch (err: any) {
-      res.status(500).json({ error: sanitizeError(err?.message || "Failed to set security mode.") });
-    }
+  app.post("/api/security/mode", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
+    await handleSetSecurityPolicyMode(req, res, "/api/security/mode");
   });
 
-  // GET /api/security/alerts — Fetch sanitized security alerts
-  app.get("/api/security/alerts", async (req, res) => {
+  // GET /api/security/alerts — Fetch sanitized security alerts (Admin only, authenticated)
+  app.get("/api/security/alerts", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect security alerts.",
+      });
+      if (!authCtx) return;
+
+      const parsedLimit = req.query.limit ? Number(req.query.limit) : 50;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 200) : 50;
       const risk = req.query.risk as any;
       const unacknowledgedOnly = req.query.unacknowledged === "true";
       const { securityAlertManager } = await import("../security/SecurityAlertManager.ts");
-      const alerts = securityAlertManager.getAlerts(limit, { risk, unacknowledgedOnly });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawAlerts = securityAlertManager.getAlerts(limit, { risk, unacknowledgedOnly });
+      const alerts = sanitizeStructuredPayload(rawAlerts, outputDataFirewall, {
+        toolName: "GET /api/security/alerts",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ success: true, count: alerts.length, alerts });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to fetch security alerts.") });
     }
   });
 
-  // POST /api/security/alerts/acknowledge — Acknowledge an alert by ID
-  app.post("/api/security/alerts/acknowledge", async (req, res) => {
+  // POST /api/security/alerts/acknowledge — Acknowledge an alert by ID (Admin only, authenticated)
+  app.post("/api/security/alerts/acknowledge", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: true,
+        requireRemoteStepUp: true,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can acknowledge security alerts.",
+        stepUpMessage: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to acknowledge alerts.",
+      });
+      if (!authCtx) return;
+
       const { alertId } = req.body || {};
-      if (!alertId) {
+      if (!alertId || typeof alertId !== "string") {
         res.status(400).json({ error: "alertId is required." });
         return;
       }
       const { securityAlertManager } = await import("../security/SecurityAlertManager.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       const ok = securityAlertManager.acknowledgeAlert(alertId);
       if (!ok) {
         res.status(404).json({ error: "Alert not found." });
         return;
       }
+
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: `/api/security/alerts/acknowledge:${alertId}` },
+        decision: "ALLOW",
+        reason: `Administrator acknowledged security alert '${alertId}'.`,
+        riskLevel: "LOW",
+        metadata: { _streamOrigin: true },
+      });
+
       res.status(200).json({ success: true, acknowledged: true, alertId });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to acknowledge alert.") });
     }
   });
 
-  // GET /api/security/events — Fetch recent normalized security events
-  app.get("/api/security/events", async (req, res) => {
+  // GET /api/security/events — Fetch recent normalized security events (Admin only, authenticated)
+  app.get("/api/security/events", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect normalized security events.",
+      });
+      if (!authCtx) return;
+
+      const parsedLimit = req.query.limit ? Number(req.query.limit) : 50;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 200) : 50;
       const { securityEventStream } = await import("../security/SecurityEventStream.ts");
-      const events = securityEventStream.getRecentEvents(limit);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawEvents = securityEventStream.getRecentEvents(limit);
+      const events = sanitizeStructuredPayload(rawEvents, outputDataFirewall, {
+        toolName: "GET /api/security/events",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ success: true, count: events.length, events });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to fetch security events.") });
     }
   });
 
-  // GET /api/security/status — Comprehensive security monitoring status
-  app.get("/api/security/status", async (_req, res) => {
+  // GET /api/security/status — Comprehensive security monitoring status (Admin only, authenticated)
+  app.get("/api/security/status", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect security status.",
+      });
+      if (!authCtx) return;
+
       const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
       const { securityMonitor } = await import("../security/SecurityMonitor.ts");
       const { securityAlertManager } = await import("../security/SecurityAlertManager.ts");
       const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const meta = {
+        toolName: "GET /api/security/status",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      };
 
-      const recentThreats = securityMonitor.getDetectedThreats(10);
-      const activeAlerts = securityAlertManager.getAlerts(10, { unacknowledgedOnly: true });
+      const recentThreats = sanitizeStructuredPayload(securityMonitor.getDetectedThreats(10), outputDataFirewall, meta);
+      const activeAlerts = sanitizeStructuredPayload(
+        securityAlertManager.getAlerts(10, { unacknowledgedOnly: true }),
+        outputDataFirewall,
+        meta,
+      );
       const chainStatus = securityAuditLogger.verifyChainIntegrity();
 
       res.status(200).json({
@@ -4943,14 +5986,60 @@ export function createHttpApp(): express.Application {
 
   // ── Phase 10D: Automatic Containment & Integrity REST Endpoints ───────────
 
-  // GET /api/security/containments — List active/historical threat containments and disabled tools
-  app.get("/api/security/containments", async (_req, res) => {
+  const assertAdminSecurityAccess = (
+    req: any,
+    res: any,
+    options: {
+      requireWrite: boolean;
+      requireRemoteStepUp: boolean;
+      permissionMessage: string;
+      stepUpMessage?: string;
+    },
+  ): AuthenticatedHttpContext | null => {
+    if (options.requireWrite && !assertWriteRoleAllowed(req, res)) {
+      return null;
+    }
+    const authCtx: AuthenticatedHttpContext | undefined = req.authContext;
+    if (!authCtx || String(authCtx.role || "").toLowerCase() !== "admin") {
+      res.status(403).json({
+        success: false,
+        error: options.permissionMessage,
+      });
+      return null;
+    }
+    if (options.requireRemoteStepUp && !authCtx.isLocal && !authCtx.isStepUpAuthenticated) {
+      res.status(403).json({
+        success: false,
+        error:
+          options.stepUpMessage ||
+          "STEP_UP_REQUIRED: Remote operators must complete step-up authentication.",
+      });
+      return null;
+    }
+    return authCtx;
+  };
+
+  // GET /api/security/containments — List active/historical threat containments and disabled tools (Admin only, authenticated)
+  app.get("/api/security/containments", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect automated threat containments.",
+      });
+      if (!authCtx) return;
+
       const { threatContainmentManager } = await import("../security/ThreatContainmentManager.ts");
       const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
-      const active = threatContainmentManager.getActiveContainments();
-      const all = threatContainmentManager.getAllContainments();
-      const disabledTools = securityPolicyEngine.getDisabledTools();
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const meta = {
+        toolName: "GET /api/security/containments",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      };
+      const active = outputDataFirewall.sanitizeResult(threatContainmentManager.getActiveContainments(), meta).sanitized;
+      const all = outputDataFirewall.sanitizeResult(threatContainmentManager.getAllContainments(), meta).sanitized;
+      const disabledTools = outputDataFirewall.sanitizeResult(securityPolicyEngine.getDisabledTools(), meta).sanitized;
 
       res.status(200).json({
         success: true,
@@ -4964,33 +6053,46 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // POST /api/security/containments/lift — Lift an active containment (Admin only)
-  app.post("/api/security/containments/lift", async (req: any, res) => {
+  // POST /api/security/containments/lift — Lift an active containment (Admin only, authenticated)
+  app.post("/api/security/containments/lift", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { containmentId, stepUpPin } = req.body || {};
+      if (!assertWriteRoleAllowed(req, res)) return;
+
+      const { containmentId } = req.body || {};
       if (!containmentId) {
         res.status(400).json({ error: "containmentId is required." });
         return;
       }
 
-      const isLocal =
-        req.ip === "127.0.0.1" ||
-        req.ip === "::1" ||
-        req.ip === "localhost" ||
-        req.hostname === "localhost" ||
-        req.headers["host"]?.includes("localhost") ||
-        req.headers["host"]?.includes("127.0.0.1");
+      const authCtx = req.authContext;
+      if (String(authCtx?.role || "").toLowerCase() !== "admin") {
+        res.status(403).json({
+          success: false,
+          error: "PERMISSION_DENIED: Only administrators can lift automated threat containment.",
+        });
+        return;
+      }
 
       const operatorContext = {
-        identityId: "admin",
-        role: "admin" as const,
-        ipAddress: req.ip || "127.0.0.1",
-        isLocal,
-        isStepUpAuthenticated: Boolean(stepUpPin),
+        identityId: authCtx.identityId,
+        role: authCtx.role,
+        sessionId: authCtx.sessionId,
+        deviceId: authCtx.deviceId,
+        ipAddress: authCtx.ipAddress,
+        isLocal: Boolean(authCtx.isLocal),
+        isStepUpAuthenticated: Boolean(authCtx.isStepUpAuthenticated),
       };
 
+      if (!operatorContext.isLocal && !operatorContext.isStepUpAuthenticated) {
+        res.status(403).json({
+          success: false,
+          error: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to lift containment.",
+        });
+        return;
+      }
+
       const { threatContainmentManager } = await import("../security/ThreatContainmentManager.ts");
-      const result = await threatContainmentManager.liftContainment(containmentId, operatorContext, stepUpPin);
+      const result = await threatContainmentManager.liftContainment(containmentId, operatorContext);
 
       if (!result.success) {
         res.status(403).json({ success: false, error: result.reason });
@@ -5003,12 +6105,27 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // GET /api/security/integrity — Get integrity monitor status & baseline manifest info
-  app.get("/api/security/integrity", async (_req, res) => {
+  // GET /api/security/integrity — Get integrity monitor status & baseline manifest info (Admin only, authenticated)
+  app.get("/api/security/integrity", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect integrity monitoring status.",
+      });
+      if (!authCtx) return;
+
       const { integrityMonitor } = await import("../security/IntegrityMonitor.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
       const baseline = integrityMonitor.getBaselineManifest();
-      const lastReport = integrityMonitor.getLastReport();
+      const rawLastReport = integrityMonitor.getLastReport();
+      const lastReport = rawLastReport
+        ? outputDataFirewall.sanitizeResult(rawLastReport, {
+            toolName: "GET /api/security/integrity",
+            sessionId: authCtx.sessionId,
+            ipAddress: authCtx.ipAddress,
+          }).sanitized
+        : null;
 
       res.status(200).json({
         success: true,
@@ -5021,42 +6138,91 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // POST /api/security/integrity/verify — Trigger manual integrity scan
-  app.post("/api/security/integrity/verify", async (req, res) => {
+  // POST /api/security/integrity/verify — Trigger manual integrity scan (Admin only, authenticated)
+  app.post("/api/security/integrity/verify", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: true,
+        requireRemoteStepUp: true,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can trigger integrity verification.",
+        stepUpMessage: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to trigger integrity verification.",
+      });
+      if (!authCtx) return;
+
       const { quarantineOnTamper } = req.body || {};
       const { integrityMonitor } = await import("../security/IntegrityMonitor.ts");
-      const report = await integrityMonitor.verifyIntegrity({
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+
+      const rawReport = await integrityMonitor.verifyIntegrity({
         quarantineOnTamper: quarantineOnTamper !== false,
       });
+      const report = outputDataFirewall.sanitizeResult(rawReport, {
+        toolName: "POST /api/security/integrity/verify",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      }).sanitized;
+
+      securityAuditLogger.logEvent({
+        eventType: "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/security/integrity/verify" },
+        decision: "ALLOW",
+        reason: `Administrator triggered manual integrity verification (tampered=${report.tampered}, filesChecked=${report.filesChecked}).`,
+        riskLevel: report.tampered ? "HIGH" : "LOW",
+      });
+
       res.status(200).json({ success: true, report });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Integrity verification failed.") });
     }
   });
 
-  // POST /api/security/integrity/rebaseline — Re-establish trusted cryptographic baseline (Admin only)
-  app.post("/api/security/integrity/rebaseline", async (req: any, res) => {
+  // POST /api/security/integrity/rebaseline — Re-establish trusted cryptographic baseline (Admin only, authenticated)
+  app.post("/api/security/integrity/rebaseline", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+
       const { confirmationToken } = req.body || {};
-      const isLocal =
-        req.ip === "127.0.0.1" ||
-        req.ip === "::1" ||
-        req.ip === "localhost" ||
-        req.hostname === "localhost" ||
-        req.headers["host"]?.includes("localhost") ||
-        req.headers["host"]?.includes("127.0.0.1");
+      const authCtx = req.authContext;
+      if (String(authCtx?.role || "").toLowerCase() !== "admin") {
+        res.status(403).json({
+          success: false,
+          error: "PERMISSION_DENIED: Only administrators can update the integrity baseline.",
+        });
+        return;
+      }
 
       const operatorContext = {
-        identityId: "admin",
-        role: "admin" as const,
-        ipAddress: req.ip || "127.0.0.1",
-        isLocal,
-        isStepUpAuthenticated: Boolean(confirmationToken),
+        identityId: authCtx.identityId,
+        role: authCtx.role,
+        sessionId: authCtx.sessionId,
+        deviceId: authCtx.deviceId,
+        ipAddress: authCtx.ipAddress,
+        isLocal: Boolean(authCtx.isLocal),
+        isStepUpAuthenticated: Boolean(authCtx.isStepUpAuthenticated),
       };
 
+      if (!operatorContext.isLocal && !operatorContext.isStepUpAuthenticated) {
+        res.status(403).json({
+          success: false,
+          error: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to re-baseline.",
+        });
+        return;
+      }
+
       const { integrityMonitor } = await import("../security/IntegrityMonitor.ts");
-      const result = await integrityMonitor.rebaseline(operatorContext, confirmationToken);
+      const result = await integrityMonitor.rebaseline(
+        operatorContext,
+        operatorContext.isStepUpAuthenticated ? confirmationToken : undefined,
+      );
 
       if (!result.success) {
         res.status(403).json({ success: false, error: result.reason });
@@ -5372,45 +6538,116 @@ export function createHttpApp(): express.Application {
         deviceId,
         online,
         reason,
+        passcode,
+        role: requestedRole,
       } = req.body || {};
       const {
         productionUxController,
         sharedAccountMemoryManager,
       } = await import("../device/index.ts");
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+
+      // SEC-10: Determine caller authentication context
+      const authHeader = String(req.headers?.["authorization"] || "");
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      let callerRole: IdentityRole = "guest";
+      let callerIdentityId = "";
+      let isAuthenticated = false;
+
+      if (token && token.startsWith("myraa_at_")) {
+        const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+        const { ip } = getClientIp(req);
+        const opAuth = identityAuthManager.validateAccessToken(token, ip);
+        if (opAuth.valid && opAuth.session) {
+          isAuthenticated = true;
+          callerRole = opAuth.session.role;
+          callerIdentityId = opAuth.session.identityId;
+        }
+      }
+
+      // Check if valid passcode is provided for admin authentication / first-run setup
+      const isPasscodeValid = Boolean(
+        passcode &&
+        typeof passcode === "string" &&
+        passcode.trim() &&
+        (desktopSecurityGate.isConfigured()
+          ? desktopSecurityGate.verifyPasscode(passcode.trim(), accountId).success
+          : desktopSecurityGate.setPasscode(passcode.trim(), accountId).success)
+      );
+
+      if (isPasscodeValid) {
+        isAuthenticated = true;
+        callerRole = "admin";
+        callerIdentityId = accountId;
+      }
 
       if (action === "login") {
+        const existing = sharedAccountMemoryManager.getAccount(accountId);
+        // SEC-10: Ownership & Takeover Protection
+        // If account exists, unauthenticated caller CANNOT access, mutate or re-login without credentials!
+        if (existing && !isAuthenticated) {
+          res.status(403).json({
+            error: "ACCOUNT_EXISTS_AUTH_REQUIRED: Account already exists. Bearer token or valid passcode required.",
+          });
+          return;
+        }
+
+        if (existing && isAuthenticated && callerRole !== "admin" && callerIdentityId !== accountId) {
+          res.status(403).json({
+            error: "FORBIDDEN: You do not have permission to access or mutate this account.",
+          });
+          return;
+        }
+
+        // SEC-10: Privilege Escalation Prevention
+        // An account only receives "admin" if caller is authenticated admin or provided valid passcode!
+        const effectiveRole: IdentityRole = (callerRole === "admin" || isPasscodeValid)
+          ? (requestedRole || "admin")
+          : "standard";
+
         sharedAccountMemoryManager.registerAccount({
           accountId,
           displayName,
           email,
-          role: "admin",
+          role: effectiveRole,
+          actorRole: callerRole,
+          actorIdentityId: callerIdentityId,
         });
+
         sharedAccountMemoryManager.registerAccountDevice({
           accountId,
           deviceId: DEFAULT_MOBILE_UX_ID,
           deviceName: "MYRAA Android Phone",
           productType: "MYRAA_MOBILE",
-          role: "admin",
+          role: effectiveRole,
           online: true,
+          actorRole: callerRole,
+          actorIdentityId: callerIdentityId,
         });
+
         sharedAccountMemoryManager.registerAccountDevice({
           accountId,
           deviceId: DEFAULT_DESKTOP_UX_ID,
           deviceName: "MYRAA Windows Workstation",
           productType: "MYRAA_DESKTOP",
-          role: "admin",
+          role: effectiveRole,
           online: true,
+          actorRole: callerRole,
+          actorIdentityId: callerIdentityId,
         });
+
         productionUxController.initMobileUxSession({
           deviceId: DEFAULT_MOBILE_UX_ID,
           deviceName: "MYRAA Android Phone",
           accountId,
         });
+
         productionUxController.initDesktopUxSession({
           deviceId: DEFAULT_DESKTOP_UX_ID,
           deviceName: "MYRAA Windows Workstation",
           accountId,
         });
+
         // Seed default Hinglish preference in Shared Account Preferences
         sharedAccountMemoryManager.setSharedPreference({
           accountId,
@@ -5418,6 +6655,7 @@ export function createHttpApp(): express.Application {
           key: "hinglish_preference",
           value: "hinglish",
         });
+
         // Seed mobile-local foreground_app context so both devices have distinct local context
         sharedAccountMemoryManager.writeDeviceLocalMemory({
           deviceId: DEFAULT_MOBILE_UX_ID,
@@ -5427,6 +6665,16 @@ export function createHttpApp(): express.Application {
           value: "com.myraa.mobile",
         });
       } else if (action === "logout") {
+        if (!isAuthenticated) {
+          res.status(401).json({ error: "UNAUTHORIZED: Authentication required to log out." });
+          return;
+        }
+        clearAuthCookies(res);
+        const activeSid = (req as any).operatorSession?.sessionId || (req as any).authContext?.sessionId;
+        if (activeSid) {
+          const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+          identityAuthManager.revokeSession(activeSid, "UX session logout");
+        }
         productionUxController.initMobileUxSession({
           deviceId: DEFAULT_MOBILE_UX_ID,
           accountId: null,
@@ -5436,10 +6684,34 @@ export function createHttpApp(): express.Application {
           accountId: null,
         });
       } else if (action === "set_online" && deviceId) {
+        if (!isAuthenticated) {
+          res.status(401).json({ error: "UNAUTHORIZED: Authentication required to update device status." });
+          return;
+        }
+        if (callerRole !== "admin" && callerIdentityId !== accountId) {
+          res.status(403).json({ error: "FORBIDDEN: Cannot mutate devices for another account." });
+          return;
+        }
         sharedAccountMemoryManager.setDeviceOnline(accountId, deviceId, Boolean(online));
       } else if (action === "revoke_device" && deviceId) {
+        if (!isAuthenticated) {
+          res.status(401).json({ error: "UNAUTHORIZED: Authentication required to revoke devices." });
+          return;
+        }
+        if (callerRole !== "admin" && callerIdentityId !== accountId) {
+          res.status(403).json({ error: "FORBIDDEN: Cannot revoke devices for another account." });
+          return;
+        }
         sharedAccountMemoryManager.revokeAccountDevice(accountId, deviceId, reason || "Revoked via UX");
       } else if (action === "mark_lost" && deviceId) {
+        if (!isAuthenticated) {
+          res.status(401).json({ error: "UNAUTHORIZED: Authentication required to mark devices lost." });
+          return;
+        }
+        if (callerRole !== "admin" && callerIdentityId !== accountId) {
+          res.status(403).json({ error: "FORBIDDEN: Cannot mark devices lost for another account." });
+          return;
+        }
         sharedAccountMemoryManager.markAccountDeviceLost(accountId, deviceId, reason || "Marked lost via UX");
       }
 
@@ -5647,7 +6919,7 @@ export function createHttpApp(): express.Application {
         sharedAccountMemoryManager.registerAccount({
           accountId,
           displayName: "Sandeep Mishra",
-          role: "admin",
+          role: "standard",
         });
       }
       if (!sharedAccountMemoryManager.getAccountDevice(accountId, DEFAULT_MOBILE_UX_ID)) {
@@ -5656,7 +6928,7 @@ export function createHttpApp(): express.Application {
           deviceId: DEFAULT_MOBILE_UX_ID,
           deviceName: "MYRAA Android Phone",
           productType: "MYRAA_MOBILE",
-          role: "admin",
+          role: "standard",
           online: true,
         });
       }
@@ -5666,7 +6938,7 @@ export function createHttpApp(): express.Application {
           deviceId: DEFAULT_DESKTOP_UX_ID,
           deviceName: "MYRAA Windows Workstation",
           productType: "MYRAA_DESKTOP",
-          role: "admin",
+          role: "standard",
           online: true,
         });
       }
@@ -5778,29 +7050,78 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/ux/security/emergency-stop", async (req, res) => {
+  app.post("/api/ux/security/emergency-stop", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
       const {
         active,
         action,
         reason = "Triggered from Production UX Control Center",
-        deviceId = DEFAULT_DESKTOP_UX_ID,
       } = req.body || {};
       const shouldActivate = action ? action === "trigger" : Boolean(active);
+
       const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+
       if (shouldActivate) {
+        const deviceId =
+          authCtx.deviceId ||
+          (authCtx.authType === "remote_device" ? DEFAULT_MOBILE_UX_ID : DEFAULT_DESKTOP_UX_ID);
         await emergencyStopCoordinator.trigger({
-          source: deviceId === DEFAULT_MOBILE_UX_ID ? "remote_device" : "desktop_ui",
+          source: authCtx.authType === "remote_device" ? "remote_device" : "desktop_ui",
           deviceId,
           deviceName:
-            deviceId === DEFAULT_MOBILE_UX_ID
+            authCtx.authType === "remote_device"
               ? "MYRAA Android Phone"
               : "MYRAA Windows Workstation",
-          reason,
+          ipAddress: authCtx.ipAddress,
+          reason: typeof reason === "string" && reason.trim() ? reason.trim() : "Triggered from Production UX Control Center",
+        });
+        securityAuditLogger.logEvent({
+          eventType: "EMERGENCY_STOP_TRIGGERED",
+          actor: {
+            identityId: authCtx.identityId,
+            role: authCtx.role as IdentityRole,
+            sessionId: authCtx.sessionId,
+            deviceId: authCtx.deviceId,
+            ipAddress: authCtx.ipAddress,
+            isLocal: authCtx.isLocal,
+          },
+          target: { resource: "/api/ux/security/emergency-stop" },
+          decision: "BLOCK",
+          reason: "Operator triggered Emergency Stop via UX Security Control Center.",
+          riskLevel: "HIGH",
         });
       } else {
-        await emergencyStopCoordinator.reset("local_admin_operator");
+        if (String(authCtx.role || "").toLowerCase() !== "admin") {
+          return res.status(403).json({
+            error: "PERMISSION_DENIED: Only administrators can reset Emergency Stop.",
+          });
+        }
+        if (!authCtx.isLocal && !authCtx.isStepUpAuthenticated) {
+          return res.status(403).json({
+            error: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to reset Emergency Stop.",
+          });
+        }
+        await emergencyStopCoordinator.reset(authCtx.identityId);
+        securityAuditLogger.logEvent({
+          eventType: "ADMIN_RECOVERY",
+          actor: {
+            identityId: authCtx.identityId,
+            role: authCtx.role as IdentityRole,
+            sessionId: authCtx.sessionId,
+            deviceId: authCtx.deviceId,
+            ipAddress: authCtx.ipAddress,
+            isLocal: authCtx.isLocal,
+          },
+          target: { resource: "/api/ux/security/emergency-stop" },
+          decision: "ALLOW",
+          reason: "Administrator reset Emergency Stop via UX Security Control Center.",
+          riskLevel: "MEDIUM",
+        });
       }
+
       const snap = await buildUxSnapshot(DEFAULT_MOBILE_UX_ID, DEFAULT_DESKTOP_UX_ID);
       res.status(200).json(snap);
     } catch (err: any) {
@@ -5808,24 +7129,71 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/ux/security/lockdown", async (req, res) => {
+  app.post("/api/ux/security/lockdown", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: true,
+        requireRemoteStepUp: true,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can modify Security Lockdown mode.",
+        stepUpMessage:
+          "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to modify Security Lockdown mode.",
+      });
+      if (!authCtx) return;
+
       const { active, mode } = req.body || {};
       const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+      const { threatContainmentManager } = await import("../security/ThreatContainmentManager.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+
+      let nextMode: "BALANCED" | "STRICT" | "PARANOID" | "LOCKDOWN";
       if (typeof mode === "string") {
         const upper = mode.toUpperCase();
         if (upper === "LOCKDOWN") {
-          securityPolicyEngine.setMode("LOCKDOWN");
+          nextMode = "LOCKDOWN";
         } else if (upper === "ELEVATED" || upper === "STRICT") {
-          securityPolicyEngine.setMode("STRICT");
+          nextMode = "STRICT";
         } else if (upper === "PARANOID") {
-          securityPolicyEngine.setMode("PARANOID");
+          nextMode = "PARANOID";
+        } else if (upper === "NORMAL" || upper === "BALANCED") {
+          nextMode = "BALANCED";
         } else {
-          securityPolicyEngine.setMode("BALANCED");
+          return res.status(400).json({ error: `Invalid security mode '${mode}'.` });
         }
       } else {
-        securityPolicyEngine.setMode(active ? "LOCKDOWN" : "BALANCED");
+        nextMode = active ? "LOCKDOWN" : "BALANCED";
       }
+
+      const prevMode = securityPolicyEngine.getMode();
+      if (prevMode === "LOCKDOWN" && nextMode !== "LOCKDOWN" && threatContainmentManager.getActiveContainments().length > 0) {
+        return res.status(403).json({
+          success: false,
+          error:
+            "ACTIVE_CONTAINMENTS_EXIST: Lift active threat containments via /api/security/containments/lift before exiting Security Lockdown.",
+        });
+      }
+
+      securityPolicyEngine.setMode(nextMode);
+      securityAuditLogger.logEvent({
+        eventType:
+          nextMode === "LOCKDOWN"
+            ? "LOCKDOWN_INITIATED"
+            : prevMode === "LOCKDOWN"
+              ? "LOCKDOWN_RESET"
+              : "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/ux/security/lockdown" },
+        decision: "ALLOW",
+        reason: `Administrator changed security mode from ${prevMode} to ${nextMode} via UX Control Hub.`,
+        riskLevel: nextMode === "LOCKDOWN" ? "HIGH" : "MEDIUM",
+      });
+
       const snap = await buildUxSnapshot(DEFAULT_MOBILE_UX_ID, DEFAULT_DESKTOP_UX_ID);
       res.status(200).json(snap);
     } catch (err: any) {
@@ -6057,8 +7425,10 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 17 — Intelligence 2.0 REST Endpoints ───────────────────────────
-  app.post("/api/intelligence/evaluate", async (req, res) => {
+  app.post("/api/intelligence/evaluate", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/intelligence/evaluate"))) return;
+
       const { input, contextId, device } = req.body || {};
       if (!input || typeof input !== "string") {
         res.status(400).json({ error: "Missing required string 'input'" });
@@ -6072,8 +7442,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/intelligence/execute", async (req, res) => {
+  app.post("/api/intelligence/execute", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/intelligence/execute"))) return;
+
       const { input, contextId, device } = req.body || {};
       if (!input || typeof input !== "string") {
         res.status(400).json({ error: "Missing required string 'input'" });
@@ -6087,7 +7460,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/intelligence/task/active", async (req, res) => {
+  app.get("/api/intelligence/task/active", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const contextId = (req.query.contextId as string) || "default";
       const { contextFusionEngine } = await import("../intelligence/index.ts");
@@ -6098,7 +7471,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/intelligence/traces", async (req, res) => {
+  app.get("/api/intelligence/traces", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const limit = parseInt((req.query.limit as string) || "50", 10);
       const { intelligenceTrace } = await import("../intelligence/index.ts");
@@ -6274,8 +7647,10 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 19 — Advanced Context Fusion REST Endpoints ────────────────────
-  app.post(["/api/intelligence/unified-context", "/api/context/unified"], async (req, res) => {
+  app.post(["/api/intelligence/unified-context", "/api/context/unified"], requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/context/unified"))) return;
+
       const { contextId, overrides, device, input } = req.body || {};
       const { contextFusionCoordinator } = await import("../intelligence/index.ts");
       const unifiedContext = await contextFusionCoordinator.fuseUnifiedContext(
@@ -6290,8 +7665,10 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post(["/api/intelligence/resolve-reference", "/api/context/resolve-reference"], async (req, res) => {
+  app.post(["/api/intelligence/resolve-reference", "/api/context/resolve-reference"], requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/context/resolve-reference"))) return;
+
       const { input, contextId } = req.body || {};
       if (!input || typeof input !== "string") {
         res.status(400).json({ error: "Missing required string 'input'" });
@@ -6306,7 +7683,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get(["/api/intelligence/provenance", "/api/context/provenance"], async (req, res) => {
+  app.get(["/api/intelligence/provenance", "/api/context/provenance"], requireAuthenticatedClient, async (req: any, res) => {
     try {
       const limit = parseInt((req.query.limit as string) || "50", 10);
       const { contextProvenanceTracker } = await import("../intelligence/index.ts");
@@ -6318,19 +7695,123 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 18 — Adaptive Personal Brain REST Endpoints (secured FINDING-AUD-03) ──
+  const ALLOWED_BRAIN_ROLES = new Set([
+    "admin",
+    "standard",
+    "operator",
+    "restricted",
+    "guest",
+    "read_only",
+  ]);
+  const ALLOWED_BRAIN_CATEGORIES = new Set([
+    "preference",
+    "correction",
+    "communication_style",
+    "command_pattern",
+    "coding_preference",
+    "workflow_preference",
+    "ui_preference",
+    "identity",
+    "behavior",
+    "credentials",
+  ]);
+
+  const validateBrainCallerContext = (req: any, res: any): {
+    authCtx: AuthenticatedHttpContext;
+    role: string;
+    isLocalAdmin: boolean;
+    hasGenuineStepUp: boolean;
+  } | null => {
+    const authCtx: AuthenticatedHttpContext | undefined = req.authContext;
+    const role = String(authCtx?.role || "").toLowerCase();
+    if (!authCtx || !ALLOWED_BRAIN_ROLES.has(role)) {
+      res.status(403).json({
+        ok: false,
+        error: `FORBIDDEN_ROLE: Role '${role || "unknown"}' is not permitted to access brain endpoints.`,
+      });
+      return null;
+    }
+    const isReadOnlyRole = READ_ONLY_ROLES.has(role);
+    const isLocalAdmin = Boolean(
+      authCtx.authType === "operator" && authCtx.isLocal && role === "admin",
+    );
+    const hasGenuineStepUp = Boolean(authCtx.isStepUpAuthenticated) && !isReadOnlyRole;
+    return { authCtx, role, isLocalAdmin, hasGenuineStepUp };
+  };
+
   app.post("/api/brain/learn", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
       if (!assertWriteRoleAllowed(req, res)) return;
-      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/brain/learn"))) return;
+      if (!(await assertSystemNotHalted(res, caller.authCtx.identityId, "/api/brain/learn"))) return;
 
-      const { utterance } = req.body || {};
+      const body = req.body || {};
+      if (
+        body.approved === true ||
+        body.isStepUpAuthenticated === true ||
+        body.autoApprove === true ||
+        body.bypassApproval === true
+      ) {
+        const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: {
+            identityId: caller.authCtx.identityId,
+            role: caller.authCtx.role as IdentityRole,
+            ipAddress: caller.authCtx.ipAddress || "127.0.0.1",
+            sessionId: caller.authCtx.sessionId,
+          },
+          target: { resource: "/api/brain/learn" },
+          decision: "BLOCK",
+          reason: "SPOOFED_TRUST_REJECTED: Client supplied privilege/approval flags in /api/brain/learn body.",
+          riskLevel: "HIGH",
+        });
+        res.status(403).json({
+          ok: false,
+          error: "SPOOFED_TRUST_REJECTED: Approval and step-up trust flags must be authenticated server-side.",
+        });
+        return;
+      }
+
+      const { utterance, category: requestedCategory, key: requestedKey, userId: requestedUserId } = body;
       if (!utterance || typeof utterance !== "string") {
         res.status(400).json({ error: "Missing required string 'utterance'" });
         return;
       }
+      if (requestedCategory !== undefined && !ALLOWED_BRAIN_CATEGORIES.has(String(requestedCategory))) {
+        res.status(400).json({ ok: false, error: `Invalid category '${String(requestedCategory)}'.` });
+        return;
+      }
+
+      const targetUserId =
+        typeof requestedUserId === "string" && requestedUserId.trim().length > 0
+          ? requestedUserId.trim()
+          : caller.authCtx.identityId;
+      if (targetUserId !== caller.authCtx.identityId) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: "FORBIDDEN: Cross-user brain mutation is not permitted.",
+          });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({
+            ok: false,
+            error: "STEP_UP_REQUIRED: Cross-user brain mutation requires genuine step-up verification.",
+          });
+          return;
+        }
+      }
 
       const { isDlpClean } = await import("../memory/SharedMemoryManager.ts");
-      if (!isDlpClean(utterance)) {
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      if (
+        !isDlpClean(utterance) ||
+        outputDataFirewall.sanitizeResult(utterance).redactedCount > 0 ||
+        (requestedKey && !isDlpClean(String(requestedKey)))
+      ) {
         return res.status(422).json({
           error: "DLP_SECRET_REJECTED: Secrets or credentials cannot be stored via brain learning.",
           blocked: true,
@@ -6344,20 +7825,64 @@ export function createHttpApp(): express.Application {
         });
       }
 
+      const {
+        learningSignalDetector,
+        preferenceExtractor,
+        mapCognitiveCategoryToCanonical,
+        isSensitiveCognitiveRecord,
+      } = await import("../brain/index.ts");
+      const detectedSignal = learningSignalDetector.detectSignal(utterance);
+      const extracted = detectedSignal ? preferenceExtractor.extractMemory(detectedSignal) : null;
+
+      const cogCategory = (requestedCategory || extracted?.category || "preference") as any;
+      const cogKey =
+        typeof requestedKey === "string" && requestedKey.trim().length > 0
+          ? requestedKey.trim()
+          : extracted?.key || `preference.custom_${Date.now()}`;
+
+      if (
+        (requestedCategory || requestedKey) &&
+        isSensitiveCognitiveRecord(cogCategory, cogKey) &&
+        !caller.hasGenuineStepUp
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: "STEP_UP_REQUIRED: Writing sensitive brain category requires genuine step-up verification.",
+        });
+        return;
+      }
+
+      const canonicalCategory = mapCognitiveCategoryToCanonical(cogCategory, cogKey);
       const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
       const proposal = await governingMemoryGate.requestWrite({
         action: "CREATE",
         proposedMemory: {
-          category: "preference",
-          text: utterance.trim(),
+          id: extracted?.id,
+          category: canonicalCategory,
+          key: cogKey,
+          text: extracted?.text || utterance.trim(),
           source: "user_explicit",
+          cognitiveMeta: {
+            category: cogCategory,
+            key: cogKey,
+            value: extracted?.value ?? utterance.trim(),
+            importance: extracted?.importance ?? 3,
+            confidence: extracted?.confidence ?? 0.8,
+            sourceSignal: extracted?.sourceSignal ?? "explicit_statement",
+            status: "active",
+            usageCount: 1,
+            reinforcementCount: 1,
+            rawSignal: utterance.trim(),
+          },
         },
         reason: "Adaptive brain learning proposal",
-        confidence: 0.8,
+        confidence: extracted?.confidence ?? 0.8,
         source: "user_explicit",
-        userId: req.authContext.identityId,
+        userId: targetUserId,
+        actorRole: caller.authCtx.role,
         provenance: "HttpGateway.POST /api/brain/learn",
-        sessionId: req.authContext.sessionId,
+        sessionId: caller.authCtx.sessionId,
+        isStepUpAuthenticated: caller.hasGenuineStepUp,
       } as any);
 
       res.status(202).json({
@@ -6373,43 +7898,203 @@ export function createHttpApp(): express.Application {
       }
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
       if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
+      if (msg.includes("FORBIDDEN") || msg.includes("STEP_UP_REQUIRED")) {
+        return res.status(403).json({ ok: false, error: msg });
+      }
       res.status(500).json({ error: sanitizeError(msg) });
     }
   });
 
-  app.get("/api/brain/preferences", requireAuthenticatedClient, async (req, res) => {
+  app.get("/api/brain/preferences", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const category = req.query.category as any;
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
+
+      const category = req.query.category as string | undefined;
       const status = req.query.status as any;
       const minConfidence = req.query.minConfidence ? parseFloat(req.query.minConfidence as string) : undefined;
+      const requestedUserId =
+        typeof req.query.userId === "string" && req.query.userId.trim().length > 0
+          ? req.query.userId.trim()
+          : caller.authCtx.identityId;
+      const scopeAll = req.query.scope === "all";
+      const includeSensitive = req.query.includeSensitive === "true";
 
-      const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
+      if (scopeAll || requestedUserId !== caller.authCtx.identityId) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: "FORBIDDEN: Cannot access another user's or global brain preferences.",
+          });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({
+            ok: false,
+            error: "STEP_UP_REQUIRED: Cross-user or global brain preference access requires genuine step-up verification.",
+          });
+          return;
+        }
+      }
+
+      const {
+        cognitiveLearningCoordinator,
+        isSensitiveCognitiveRecord,
+      } = await import("../brain/index.ts");
+
+      if (
+        (includeSensitive || (category && isSensitiveCognitiveRecord(category))) &&
+        !caller.hasGenuineStepUp
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: "STEP_UP_REQUIRED: Accessing sensitive brain preference categories requires genuine step-up verification.",
+        });
+        return;
+      }
+
       const preferences = await cognitiveLearningCoordinator.listPreferences({
-        category,
+        category: category as any,
         status,
         minConfidence,
+        ownerId: scopeAll ? undefined : requestedUserId,
+        includeShared: scopeAll && caller.isLocalAdmin && caller.hasGenuineStepUp,
       });
-      res.status(200).json({ ok: true, preferences });
+
+      const roleSafe = caller.hasGenuineStepUp
+        ? preferences
+        : preferences.filter((p) => !isSensitiveCognitiveRecord(p.category, p.key));
+
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const sanitized = outputDataFirewall.sanitizeResult(roleSafe, {
+        toolName: "GET /api/brain/preferences",
+        sessionId: caller.authCtx.sessionId,
+        ipAddress: caller.authCtx.ipAddress,
+      }).sanitized;
+
+      res.status(200).json({ ok: true, preferences: sanitized });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to list cognitive preferences") });
     }
   });
 
-  app.get("/api/brain/prompt", requireAuthenticatedClient, async (_req, res) => {
+  app.get("/api/brain/prompt", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
+
+      const requestedUserId =
+        typeof req.query.userId === "string" && req.query.userId.trim().length > 0
+          ? req.query.userId.trim()
+          : caller.authCtx.identityId;
+      const includeSensitive = req.query.includeSensitive === "true";
+
+      if (requestedUserId !== caller.authCtx.identityId) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: "FORBIDDEN: Cannot read another user's adaptive brain prompt.",
+          });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({
+            ok: false,
+            error: "STEP_UP_REQUIRED: Cross-user adaptive prompt access requires genuine step-up verification.",
+          });
+          return;
+        }
+      }
+
+      if (includeSensitive && !caller.hasGenuineStepUp) {
+        res.status(403).json({
+          ok: false,
+          error: "STEP_UP_REQUIRED: Sensitive preferences in adaptive prompt require genuine step-up verification.",
+        });
+        return;
+      }
+
       const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
-      const prompt = await cognitiveLearningCoordinator.getAdaptivePrompt();
+      const rawPrompt = await cognitiveLearningCoordinator.getAdaptivePrompt(800, 0.6, {
+        ownerId: requestedUserId,
+        includeShared: false,
+        includeSensitive: caller.hasGenuineStepUp && includeSensitive,
+      });
+
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const prompt = outputDataFirewall.sanitizeResult(rawPrompt, {
+        toolName: "GET /api/brain/prompt",
+        sessionId: caller.authCtx.sessionId,
+        ipAddress: caller.authCtx.ipAddress,
+      }).sanitized;
+
       res.status(200).json({ ok: true, prompt });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to synthesize adaptive prompt") });
     }
   });
 
-  app.get("/api/brain/patterns", requireAuthenticatedClient, async (req, res) => {
+  app.get("/api/brain/patterns", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const minFreq = req.query.minFrequency ? parseInt(req.query.minFrequency as string, 10) : 3;
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
+
+      if (caller.role === "guest") {
+        res.status(403).json({
+          ok: false,
+          error: "FORBIDDEN_ROLE: Guests are not permitted to inspect command execution patterns.",
+        });
+        return;
+      }
+
+      const requestedUserId =
+        typeof req.query.userId === "string" && req.query.userId.trim().length > 0
+          ? req.query.userId.trim()
+          : caller.authCtx.identityId;
+      const scopeAll = req.query.scope === "all";
+
+      if (scopeAll || requestedUserId !== caller.authCtx.identityId) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: "FORBIDDEN: Cannot access another user's command patterns.",
+          });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({
+            ok: false,
+            error: "STEP_UP_REQUIRED: Cross-user or global command pattern inspection requires genuine step-up verification.",
+          });
+          return;
+        }
+      }
+
+      const minFreqRaw = req.query.minFrequency ? parseInt(req.query.minFrequency as string, 10) : 3;
+      const minFreq = Number.isFinite(minFreqRaw) && minFreqRaw >= 1 ? minFreqRaw : 3;
       const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
-      const patterns = await cognitiveLearningCoordinator.getFrequentCommands(minFreq);
+      const rawPatterns = await cognitiveLearningCoordinator.getFrequentCommands(
+        minFreq,
+        scopeAll ? undefined : { ownerId: requestedUserId, includeShared: caller.isLocalAdmin && caller.hasGenuineStepUp },
+      );
+
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const patterns = rawPatterns.map((p) => ({
+        ...p,
+        patternKey: outputDataFirewall.sanitizeResult(p.patternKey).sanitized,
+        toolName: outputDataFirewall.sanitizeResult(p.toolName).sanitized,
+        target: outputDataFirewall.sanitizeResult(p.target).sanitized,
+        ...(p.contextHints
+          ? {
+              contextHints: outputDataFirewall.sanitizeResult(p.contextHints, {
+                toolName: "GET /api/brain/patterns",
+                sessionId: caller.authCtx.sessionId,
+                ipAddress: caller.authCtx.ipAddress,
+              }).sanitized,
+            }
+          : {}),
+      }));
+
       res.status(200).json({ ok: true, patterns });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get command patterns") });
@@ -6418,17 +8103,57 @@ export function createHttpApp(): express.Application {
 
   app.post("/api/brain/feedback", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
       if (!assertWriteRoleAllowed(req, res)) return;
-      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/brain/feedback"))) return;
+      if (!(await assertSystemNotHalted(res, caller.authCtx.identityId, "/api/brain/feedback"))) return;
 
-      const { text } = req.body || {};
+      const body = req.body || {};
+      if (
+        body.approved === true ||
+        body.isStepUpAuthenticated === true ||
+        body.autoApprove === true ||
+        body.bypassApproval === true
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: "SPOOFED_TRUST_REJECTED: Approval and step-up trust flags must be authenticated server-side.",
+        });
+        return;
+      }
+
+      const { text, category: requestedCategory, key: requestedKey, userId: requestedUserId } = body;
       if (!text || typeof text !== "string") {
         res.status(400).json({ error: "Missing required string 'text'" });
         return;
       }
+      if (requestedCategory !== undefined && !ALLOWED_BRAIN_CATEGORIES.has(String(requestedCategory))) {
+        res.status(400).json({ ok: false, error: `Invalid category '${String(requestedCategory)}'.` });
+        return;
+      }
+
+      const targetUserId =
+        typeof requestedUserId === "string" && requestedUserId.trim().length > 0
+          ? requestedUserId.trim()
+          : caller.authCtx.identityId;
+      if (targetUserId !== caller.authCtx.identityId) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({ ok: false, error: "FORBIDDEN: Cross-user brain feedback is not permitted." });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({ ok: false, error: "STEP_UP_REQUIRED: Cross-user feedback requires genuine step-up verification." });
+          return;
+        }
+      }
 
       const { isDlpClean } = await import("../memory/SharedMemoryManager.ts");
-      if (!isDlpClean(text)) {
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      if (
+        !isDlpClean(text) ||
+        outputDataFirewall.sanitizeResult(text).redactedCount > 0 ||
+        (requestedKey && !isDlpClean(String(requestedKey)))
+      ) {
         return res.status(422).json({
           error: "DLP_SECRET_REJECTED: Secrets or credentials cannot be stored via brain feedback.",
           blocked: true,
@@ -6442,20 +8167,63 @@ export function createHttpApp(): express.Application {
         });
       }
 
+      const {
+        learningSignalDetector,
+        preferenceExtractor,
+        mapCognitiveCategoryToCanonical,
+        isSensitiveCognitiveRecord,
+      } = await import("../brain/index.ts");
+      const detectedSignal = learningSignalDetector.detectSignal(text);
+      const extracted = detectedSignal ? preferenceExtractor.extractMemory(detectedSignal) : null;
+      const cogCategory = (requestedCategory || extracted?.category || "correction") as any;
+      const cogKey =
+        typeof requestedKey === "string" && requestedKey.trim().length > 0
+          ? requestedKey.trim()
+          : extracted?.key || `feedback.custom_${Date.now()}`;
+
+      if (
+        (requestedCategory || requestedKey) &&
+        isSensitiveCognitiveRecord(cogCategory, cogKey) &&
+        !caller.hasGenuineStepUp
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: "STEP_UP_REQUIRED: Feedback targeting a sensitive brain category requires genuine step-up verification.",
+        });
+        return;
+      }
+
+      const canonicalCategory = mapCognitiveCategoryToCanonical(cogCategory, cogKey);
       const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
       const proposal = await governingMemoryGate.requestWrite({
         action: "CREATE",
         proposedMemory: {
-          category: "preference",
-          text: text.trim(),
+          id: extracted?.id,
+          category: canonicalCategory,
+          key: cogKey,
+          text: extracted?.text || text.trim(),
           source: "user_explicit",
+          cognitiveMeta: {
+            category: cogCategory,
+            key: cogKey,
+            value: extracted?.value ?? text.trim(),
+            importance: extracted?.importance ?? 4,
+            confidence: extracted?.confidence ?? 0.85,
+            sourceSignal: extracted?.sourceSignal ?? "explicit_correction",
+            status: "active",
+            usageCount: 1,
+            reinforcementCount: 1,
+            rawSignal: text.trim(),
+          },
         },
         reason: "Adaptive brain feedback proposal",
-        confidence: 0.8,
+        confidence: extracted?.confidence ?? 0.85,
         source: "user_explicit",
-        userId: req.authContext.identityId,
+        userId: targetUserId,
+        actorRole: caller.authCtx.role,
         provenance: "HttpGateway.POST /api/brain/feedback",
-        sessionId: req.authContext.sessionId,
+        sessionId: caller.authCtx.sessionId,
+        isStepUpAuthenticated: caller.hasGenuineStepUp,
       } as any);
 
       res.status(202).json({
@@ -6472,38 +8240,97 @@ export function createHttpApp(): express.Application {
       }
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
       if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
+      if (msg.includes("FORBIDDEN") || msg.includes("STEP_UP_REQUIRED")) {
+        return res.status(403).json({ ok: false, error: msg });
+      }
       res.status(500).json({ error: sanitizeError(msg) });
     }
   });
 
   app.delete("/api/brain/preferences/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
       if (!assertWriteRoleAllowed(req, res)) return;
-      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/brain/preferences/:id"))) return;
+      if (!(await assertSystemNotHalted(res, caller.authCtx.identityId, "/api/brain/preferences/:id"))) return;
 
       const { id } = req.params;
-      const { cognitiveMemoryStore } = await import("../brain/CognitiveMemoryStore.ts");
-      const existing = await cognitiveMemoryStore.getMemory(id);
-      if (!existing) {
+      const {
+        cognitiveMemoryStore,
+        isSensitiveCognitiveRecord,
+        mapCognitiveCategoryToCanonical,
+      } = await import("../brain/CognitiveMemoryStore.ts");
+      const { memoryManager } = await import("../memory/MemoryManager.ts");
+
+      const cogExisting = await cognitiveMemoryStore.getMemory(id);
+      const canonicalExisting = await memoryManager.getMemory(id);
+      if (!cogExisting && !canonicalExisting) {
         res.status(404).json({ ok: false, error: "Cognitive preference not found." });
         return;
       }
+
+      const ownerId = canonicalExisting?.ownerId || cogExisting?.ownerId;
+      if (
+        ownerId &&
+        ownerId !== "default" &&
+        ownerId !== "system" &&
+        ownerId !== caller.authCtx.identityId
+      ) {
+        if (!caller.isLocalAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: "FORBIDDEN: Cannot delete another user's cognitive preference.",
+          });
+          return;
+        }
+        if (!caller.hasGenuineStepUp) {
+          res.status(403).json({
+            ok: false,
+            error: "STEP_UP_REQUIRED: Deleting another user's cognitive preference requires genuine step-up verification.",
+          });
+          return;
+        }
+      }
+
+      const effectiveKey = canonicalExisting?.key || cogExisting?.key;
+      const effectiveCogOrCanonicalCat = canonicalExisting?.category || cogExisting?.category || "preference";
+      if (
+        (isSensitiveCognitiveRecord(cogExisting?.category || effectiveCogOrCanonicalCat, effectiveKey) ||
+          SENSITIVE_MEMORY_CATEGORIES.has(String(effectiveCogOrCanonicalCat).toLowerCase())) &&
+        !caller.hasGenuineStepUp
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: "STEP_UP_REQUIRED: Deleting a sensitive cognitive preference requires genuine step-up verification.",
+        });
+        return;
+      }
+
+      const canonicalCategory =
+        canonicalExisting?.category ||
+        mapCognitiveCategoryToCanonical(cogExisting?.category || "preference", effectiveKey);
 
       const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
       const proposal = await governingMemoryGate.requestWrite({
         action: "DELETE",
         proposedMemory: {
           id,
-          category: "preference",
-          key: existing.key,
-          text: `${existing.key}: ${typeof existing.value === "string" ? existing.value : JSON.stringify(existing.value)}`,
+          category: canonicalCategory,
+          key: effectiveKey,
+          text:
+            canonicalExisting?.text ||
+            cogExisting?.text ||
+            `${effectiveKey}: ${typeof cogExisting?.value === "string" ? cogExisting.value : JSON.stringify(cogExisting?.value ?? "")}`,
         },
         reason: `Governed cognitive preference deletion for '${id}'`,
         confidence: 0.85,
         source: "user_explicit",
-        userId: req.authContext.identityId,
+        userId: caller.authCtx.identityId,
+        actorRole: caller.authCtx.role,
         provenance: "HttpGateway.DELETE /api/brain/preferences/:id",
-        sessionId: req.authContext.sessionId,
+        sessionId: caller.authCtx.sessionId,
+        expectedVersion: req.body?.expectedVersion ?? canonicalExisting?.version,
+        isStepUpAuthenticated: caller.hasGenuineStepUp,
       } as any);
 
       res.status(202).json({
@@ -6517,13 +8344,19 @@ export function createHttpApp(): express.Application {
       const msg = err?.message || "Failed to delete cognitive preference";
       if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
       if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
+      if (msg.includes("FORBIDDEN") || msg.includes("STEP_UP_REQUIRED")) {
+        return res.status(403).json({ ok: false, error: msg });
+      }
       res.status(500).json({ error: sanitizeError(msg) });
     }
   });
 
   // ── Phase 20 — Advanced Natural Conversation REST Endpoints ───────────────
-  app.post("/api/conversation/message", async (req, res) => {
+  app.post("/api/conversation/message", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/conversation/message"))) return;
+
       const { message, contextId } = req.body || {};
       if (!message || typeof message !== "string") {
         res.status(400).json({ error: "Missing required string 'message'" });
@@ -6537,8 +8370,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/conversation/interrupt", async (req, res) => {
+  app.post("/api/conversation/interrupt", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/conversation/interrupt"))) return;
+
       const { utterance, contextId } = req.body || {};
       if (!utterance || typeof utterance !== "string") {
         res.status(400).json({ error: "Missing required string 'utterance'" });
@@ -6552,7 +8388,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/conversation/state", async (req, res) => {
+  app.get("/api/conversation/state", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const contextId = (req.query.contextId as string) || "default";
       const { naturalConversationEngine } = await import("../conversation/index.ts");
@@ -6563,8 +8399,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/conversation/confirm", async (req, res) => {
+  app.post("/api/conversation/confirm", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/conversation/confirm"))) return;
+
       const { contextId } = req.body || {};
       const { naturalConversationEngine } = await import("../conversation/index.ts");
       const outcome = await naturalConversationEngine.confirmPending(contextId || "default");
@@ -6574,8 +8413,10 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/conversation/cancel", async (req, res) => {
+  app.post("/api/conversation/cancel", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+
       const { contextId } = req.body || {};
       const { naturalConversationEngine } = await import("../conversation/index.ts");
       const outcome = await naturalConversationEngine.cancelPending(contextId || "default");
@@ -6585,8 +8426,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/conversation/reset", async (req, res) => {
+  app.post("/api/conversation/reset", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/conversation/reset"))) return;
+
       const { contextId } = req.body || {};
       const { naturalConversationEngine } = await import("../conversation/index.ts");
       naturalConversationEngine.reset(contextId || "default");
@@ -6597,53 +8441,148 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 21: Predictive / Proactive Intelligence Endpoints ───────────────
-  app.post("/api/proactive/observe", async (req, res) => {
+  app.post("/api/proactive/observe", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const signal = req.body || {};
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/proactive/observe"))) return;
+
+      const signal = req.body && typeof req.body === "object" ? req.body : {};
       const { predictiveContextCoordinator } = await import("../proactive/index.ts");
-      const event = await predictiveContextCoordinator.observeSignal(signal);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawEvent = await predictiveContextCoordinator.observeSignal(signal);
+      const event = rawEvent
+        ? sanitizeStructuredPayload(rawEvent, outputDataFirewall, {
+            toolName: "POST /api/proactive/observe",
+            sessionId: authCtx.sessionId,
+            ipAddress: authCtx.ipAddress,
+          })
+        : null;
       res.status(200).json({ ok: true, event });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Signal observation failed") });
     }
   });
 
-  app.get("/api/proactive/pending", async (_req, res) => {
+  app.get("/api/proactive/pending", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+
       const { predictiveContextCoordinator } = await import("../proactive/index.ts");
-      const pending = predictiveContextCoordinator.getPendingProactiveEvent();
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawPending = predictiveContextCoordinator.getPendingProactiveEvent();
+      const pending = rawPending
+        ? sanitizeStructuredPayload(rawPending, outputDataFirewall, {
+            toolName: "GET /api/proactive/pending",
+            sessionId: authCtx.sessionId,
+            ipAddress: authCtx.ipAddress,
+          })
+        : null;
       res.status(200).json({ ok: true, pending });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get pending proactive event") });
     }
   });
 
-  app.post("/api/proactive/respond", async (req, res) => {
+  app.post("/api/proactive/respond", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/proactive/respond"))) return;
+
       const { userUtterance, contextId } = req.body || {};
       const { predictiveContextCoordinator } = await import("../proactive/index.ts");
-      const resolution = await predictiveContextCoordinator.handleUserResponse(userUtterance || "", contextId || "default");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+
+      const rawResolution = await predictiveContextCoordinator.handleUserResponse(
+        typeof userUtterance === "string" ? userUtterance : "",
+        typeof contextId === "string" && contextId.trim() ? contextId.trim() : "default",
+      );
+      const resolution = sanitizeStructuredPayload(rawResolution, outputDataFirewall, {
+        toolName: "POST /api/proactive/respond",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+
+      if (resolution.resolved) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_ALLOW",
+          actor: {
+            identityId: authCtx.identityId,
+            role: authCtx.role as IdentityRole,
+            sessionId: authCtx.sessionId,
+            deviceId: authCtx.deviceId,
+            ipAddress: authCtx.ipAddress,
+            isLocal: authCtx.isLocal,
+          },
+          target: { resource: "/api/proactive/respond" },
+          decision: resolution.actionTaken === "BLOCKED" ? "BLOCK" : "ALLOW",
+          reason: `Proactive response handled (${resolution.actionTaken}: ${resolution.reason}).`,
+          riskLevel: resolution.actionTaken === "APPROVED_AND_EXECUTED" ? "MEDIUM" : "LOW",
+        });
+      }
+
       res.status(200).json({ ok: true, resolution });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Proactive response failed") });
     }
   });
 
-  app.get("/api/proactive/events", async (req, res) => {
+  app.get("/api/proactive/events", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const limit = parseInt(req.query.limit as string, 10) || 20;
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+
+      const parsed = parseInt(req.query.limit as string, 10);
+      const limit = Number.isFinite(parsed) ? Math.min(Math.max(parsed, 1), 100) : 20;
       const { predictiveContextCoordinator } = await import("../proactive/index.ts");
-      const events = predictiveContextCoordinator.listEvents(limit);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawEvents = predictiveContextCoordinator.listEvents(limit);
+      const events = sanitizeStructuredPayload(rawEvents, outputDataFirewall, {
+        toolName: "GET /api/proactive/events",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ ok: true, events });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to list proactive events") });
     }
   });
 
-  app.post("/api/proactive/reset", async (_req, res) => {
+  app.post("/api/proactive/reset", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (String(authCtx.role || "").toLowerCase() !== "admin") {
+        res.status(403).json({
+          error: "PERMISSION_DENIED: Only administrators can reset proactive engine state.",
+        });
+        return;
+      }
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/proactive/reset"))) return;
+
       const { predictiveContextCoordinator } = await import("../proactive/index.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       predictiveContextCoordinator.reset();
+
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/proactive/reset" },
+        decision: "ALLOW",
+        reason: "Administrator reset proactive engine state.",
+        riskLevel: "MEDIUM",
+      });
+
       res.status(200).json({ ok: true, message: "Proactive engine state reset" });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Reset failed") });
@@ -6651,8 +8590,11 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 22: Multi-Agent Brain Endpoints ─────────────────────────────────
-  app.post("/api/multiagent/orchestrate", async (req, res) => {
+  app.post("/api/multiagent/orchestrate", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/multiagent/orchestrate"))) return;
+
       const request = req.body || {};
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       const result = await multiAgentBrainCoordinator.orchestrate(request);
@@ -6662,8 +8604,10 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/multiagent/cancel", async (req, res) => {
+  app.post("/api/multiagent/cancel", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+
       const { reason } = req.body || {};
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       multiAgentBrainCoordinator.cancel(reason || "User requested cancellation");
@@ -6673,7 +8617,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/multiagent/traces", async (req, res) => {
+  app.get("/api/multiagent/traces", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const limit = parseInt(req.query.limit as string, 10) || 20;
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
@@ -6684,8 +8628,11 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/multiagent/reset", async (_req, res) => {
+  app.post("/api/multiagent/reset", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/multiagent/reset"))) return;
+
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       multiAgentBrainCoordinator.reset();
       res.status(200).json({ ok: true, message: "Multi-agent coordinator reset" });
@@ -6695,33 +8642,94 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Phase 23: Autonomous Coding Engineer Endpoints ─────────────────────────
-  app.post("/api/coding/process", async (req, res) => {
+  app.post("/api/coding/process", requireAuthenticatedClient, requireLlmRateLimit("coding:process", "expensive"), async (req: any, res) => {
     try {
-      const request = req.body || {};
+      const rawBody = req.body || {};
+      // SEC-09: Unconditionally strip unverified userApprovalGranted. Execution requires a valid approvalToken.
+      const request: any = {
+        goal: rawBody.goal,
+        project: rawBody.project,
+        subsystem: rawBody.subsystem,
+        file: rawBody.file,
+        changeSetId: rawBody.changeSetId,
+        mockCompilerError: rawBody.mockCompilerError,
+        mockLogOutput: rawBody.mockLogOutput,
+        mockTestFailure: rawBody.mockTestFailure,
+        allowResearch: rawBody.allowResearch,
+        conversationalConfirmation: rawBody.conversationalConfirmation,
+        contextId: rawBody.contextId,
+      };
+      if (rawBody.approvalToken) {
+        request.approvalToken = String(rawBody.approvalToken).trim();
+        request.userApprovalGranted = true;
+      }
+
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
       const result = await autonomousCodingEngineer.processRequest(request);
+      if (result.status === "BLOCKED" && (result.blockReason?.includes("TOKEN") || result.blockReason?.includes("APPROVAL"))) {
+        res.status(403).json({ ok: false, error: result.blockReason || result.finalAnswer, result });
+        return;
+      }
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Autonomous coding process failed") });
     }
   });
 
-  app.post("/api/coding/apply", async (req, res) => {
+  app.post("/api/coding/apply", requireAuthenticatedClient, requireLlmRateLimit("coding:apply", "expensive"), async (req: any, res) => {
     try {
-      const { changeSetId } = req.body || {};
+      const { changeSetId, approvalToken } = req.body || {};
+
+      // SEC-09: Remove hardcoded userApprovalGranted: true bypass.
+      // Require both changeSetId and cryptographic approvalToken.
+      if (!changeSetId || typeof changeSetId !== "string" || !approvalToken || typeof approvalToken !== "string") {
+        res.status(400).json({
+          error: "MISSING_REQUIRED_PARAMS: Both 'changeSetId' and cryptographic 'approvalToken' are required to apply code modifications.",
+        });
+        return;
+      }
+
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
       const result = await autonomousCodingEngineer.processRequest({
         goal: "Apply approved changes",
+        changeSetId: changeSetId.trim(),
+        approvalToken: approvalToken.trim(),
         userApprovalGranted: true,
-        changeSetId,
       });
+
+      if (result.status === "BLOCKED") {
+        const isAuthOrTokenError =
+          result.blockReason?.includes("TOKEN") ||
+          result.blockReason?.includes("APPROVAL") ||
+          result.blockReason?.includes("INVALID") ||
+          result.blockReason?.includes("EXPIRED") ||
+          result.blockReason?.includes("CONSUMED") ||
+          result.blockReason?.includes("INTEGRITY") ||
+          result.blockReason?.includes("ALREADY_EXECUTED");
+        res.status(isAuthOrTokenError ? 403 : 400).json({
+          ok: false,
+          error: result.blockReason || result.finalAnswer,
+          result,
+        });
+        return;
+      }
+
+      if (result.status === "FAILED") {
+        res.status(500).json({
+          ok: false,
+          error: result.blockReason || result.finalAnswer,
+          result,
+        });
+        return;
+      }
+
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Apply changes failed") });
     }
   });
 
-  app.get("/api/coding/changeset", async (req, res) => {
+  app.get("/api/coding/changeset", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { changeSetId } = req.query as { changeSetId?: string };
       const { changeSetManager } = await import("../coding/index.ts");
@@ -6734,7 +8742,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/coding/reset", async (_req, res) => {
+  app.post("/api/coding/reset", requireAuthenticatedClient, async (_req: any, res) => {
     try {
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
       autonomousCodingEngineer.reset();
@@ -6753,7 +8761,7 @@ export function createHttpApp(): express.Application {
    * Execute a full research query with multi-source search, claim extraction,
    * contradiction detection, and citation-backed synthesis.
    */
-  app.post("/api/research/query", requireLocalhost, async (req, res) => {
+  app.post("/api/research/query", requireLocalhost, requireLlmRateLimit("research:query", "expensive"), async (req, res) => {
     try {
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { question, projectPath, browserContext, maxSources, requireOfficial } = req.body || {};
@@ -6778,7 +8786,7 @@ export function createHttpApp(): express.Application {
    * Compare a documentation URL against the project implementation.
    * Returns a structured ComparisonReport with MATCH/MISMATCH findings.
    */
-  app.post("/api/research/compare", requireLocalhost, async (req, res) => {
+  app.post("/api/research/compare", requireLocalhost, requireLlmRateLimit("research:compare", "expensive"), async (req, res) => {
     try {
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { documentationUrl, projectPath, specificFiles, focusArea } = req.body || {};
@@ -6805,7 +8813,7 @@ export function createHttpApp(): express.Application {
    * Process a browser page context (user has a docs page open) and analyze it
    * against the project implementation.
    */
-  app.post("/api/research/browser-context", requireLocalhost, async (req, res) => {
+  app.post("/api/research/browser-context", requireLocalhost, requireLlmRateLimit("research:browser_context", "expensive"), async (req, res) => {
     try {
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { browserContext, projectPath, question } = req.body || {};
@@ -7601,7 +9609,7 @@ export function createHttpApp(): express.Application {
    * POST /api/research/epistemic-query
    * Executes epistemic research query with claim verification, contradiction resolution, and uncertainty reporting.
    */
-  app.post("/api/research/epistemic-query", requireLocalhost, async (req, res) => {
+  app.post("/api/research/epistemic-query", requireLocalhost, requireLlmRateLimit("research:epistemic", "expensive"), async (req, res) => {
     try {
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { question, maxSources, requireOfficial, projectPath, allowRefinement } = req.body || {};
@@ -7671,18 +9679,96 @@ export function createHttpApp(): express.Application {
   // Security: All graph endpoints are strictly localhost-only and protected
   // by Emergency Stop and Security Policy assertions.
 
+  // ── Phase 24 KG Isolation & OutputDataFirewall DLP helpers ──────────────────
+  const resolveKnowledgeScope = (
+    req: any,
+    res: any,
+    requestedOwner?: string,
+    requestedProject?: string,
+  ): {
+    authCtx: AuthenticatedHttpContext;
+    scope: import("../knowledge/KnowledgeGraphTypes.ts").GraphAccessScope;
+    isLocalAdmin: boolean;
+    hasGenuineStepUp: boolean;
+  } | null => {
+    const authCtx: AuthenticatedHttpContext | undefined = req.authContext;
+    const role = String(authCtx?.role || "").toLowerCase();
+    if (!authCtx || !role) {
+      res.status(403).json({ error: "FORBIDDEN: Authenticated caller context is required." });
+      return null;
+    }
+    const isReadOnlyRole = READ_ONLY_ROLES.has(role);
+    const isLocalAdmin = Boolean(
+      authCtx.authType === "operator" && authCtx.isLocal && role === "admin",
+    );
+    const hasGenuineStepUp = Boolean(authCtx.isStepUpAuthenticated) && !isReadOnlyRole;
+
+    const targetOwner =
+      typeof requestedOwner === "string" && requestedOwner.trim().length > 0
+        ? requestedOwner.trim()
+        : undefined;
+    const scopeAll =
+      targetOwner === "*" || req.query?.scope === "all" || req.body?.scope === "all";
+
+    if (scopeAll || (targetOwner && targetOwner !== authCtx.identityId)) {
+      if (!isLocalAdmin) {
+        res.status(403).json({
+          error: "FORBIDDEN: Cross-user or global Knowledge Graph access is not permitted.",
+        });
+        return null;
+      }
+      if (!hasGenuineStepUp) {
+        res.status(403).json({
+          error: "STEP_UP_REQUIRED: Cross-user or global Knowledge Graph access requires genuine step-up verification.",
+        });
+        return null;
+      }
+    }
+
+    const headerProj =
+      typeof req.headers?.["x-project-id"] === "string" ? req.headers["x-project-id"].trim() : "";
+    const bodyOrQueryProj =
+      typeof requestedProject === "string" ? requestedProject.trim() : "";
+    const projectId = bodyOrQueryProj || headerProj || undefined;
+
+    return {
+      authCtx,
+      scope: {
+        ownerId: targetOwner || authCtx.identityId,
+        ...(projectId ? { projectId } : {}),
+        ...(authCtx.deviceId ? { deviceId: authCtx.deviceId } : {}),
+        ...(authCtx.sessionId ? { sessionId: authCtx.sessionId } : {}),
+        isAdmin: Boolean(scopeAll && isLocalAdmin && hasGenuineStepUp),
+        isExternal: !authCtx.isLocal,
+        isStepUpAuthenticated: hasGenuineStepUp,
+        // Named callers never fall back to DEFAULT_GRAPH_OWNER; explicit scope="all" admin+step-up uses isAdmin=true
+        includeUnscopedDefault: false,
+      },
+      isLocalAdmin,
+      hasGenuineStepUp,
+    };
+  };
+
   /**
    * POST /api/knowledge/node
-   * Creates a new KnowledgeNode.
+   * Creates a new KnowledgeNode with caller owner/project binding and DLP filtering.
    */
-  app.post("/api/knowledge/node", requireLocalhost, async (req, res) => {
+  app.post("/api/knowledge/node", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const { type, canonicalName, aliases, attributes, confidence, importance, provenance } = req.body || {};
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/node"))) return;
+
+      const { type, canonicalName, aliases, attributes, confidence, importance, provenance, ownerId: reqOwnerId, projectId: reqProjectId } = req.body || {};
+      const resolved = resolveKnowledgeScope(req, res, reqOwnerId, reqProjectId);
+      if (!resolved) return;
+
       if (!type || !canonicalName) {
         return res.status(400).json({ error: "Missing required fields: type, canonicalName" });
       }
-      const node = await knowledgeGraphCoordinator.createNode({
+
+      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawNode = await knowledgeGraphCoordinator.createNode({
         type,
         canonicalName,
         aliases: Array.isArray(aliases) ? aliases : [],
@@ -7692,24 +9778,53 @@ export function createHttpApp(): express.Application {
         provenance: Array.isArray(provenance) ? provenance : [
           { source: "api", sourceType: "EXPLICIT_USER", timestamp: Date.now(), confidence: 0.95 },
         ],
+        ownerId: resolved.scope.ownerId,
+        projectId: resolved.scope.projectId,
       });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const node = outputDataFirewall.sanitizeResult(rawNode, {
+        toolName: "POST /api/knowledge/node",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, node });
     } catch (err: any) {
-      res.status(500).json({ error: sanitizeError(err?.message || "Failed to create node") });
+      const msg = err?.message || "Failed to create node";
+      if (msg.includes("FORBIDDEN")) return res.status(403).json({ error: msg });
+      res.status(500).json({ error: sanitizeError(msg) });
     }
   });
 
   /**
    * GET /api/knowledge/node/:id
-   * Retrieves a node by its ID.
+   * Retrieves a node by its ID with strict owner/project isolation and DLP filtering.
    */
-  app.get("/api/knowledge/node/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/knowledge/node/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const node = knowledgeGraphCoordinator.nodes.getNode(req.params.id);
-      if (!node) {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
+      const { knowledgeGraphCoordinator, isNodeAccessibleInScope } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawNode = knowledgeGraphCoordinator.nodes.getNode(req.params.id);
+      if (!rawNode) {
         return res.status(404).json({ error: "Node not found" });
       }
+      if (!isNodeAccessibleInScope(rawNode, resolved.scope)) {
+        return res.status(403).json({ error: "FORBIDDEN: Node belongs to another user or project scope." });
+      }
+
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const node = outputDataFirewall.sanitizeResult(rawNode, {
+        toolName: "GET /api/knowledge/node/:id",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, node });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get node") });
@@ -7718,16 +9833,24 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/knowledge/edge
-   * Creates a controlled relationship between two nodes.
+   * Creates a controlled relationship between two nodes within caller's isolation scope.
    */
-  app.post("/api/knowledge/edge", requireLocalhost, async (req, res) => {
+  app.post("/api/knowledge/edge", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const { sourceNodeId, relationType, targetNodeId, confidence, importance, weight, provenance } = req.body || {};
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/edge"))) return;
+
+      const { sourceNodeId, relationType, targetNodeId, confidence, importance, weight, provenance, ownerId: reqOwnerId, projectId: reqProjectId } = req.body || {};
+      const resolved = resolveKnowledgeScope(req, res, reqOwnerId, reqProjectId);
+      if (!resolved) return;
+
       if (!sourceNodeId || !relationType || !targetNodeId) {
         return res.status(400).json({ error: "Missing required fields: sourceNodeId, relationType, targetNodeId" });
       }
-      const edge = await knowledgeGraphCoordinator.createEdge({
+
+      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawEdge = await knowledgeGraphCoordinator.createEdge({
         sourceNodeId,
         relationType,
         targetNodeId,
@@ -7737,34 +9860,76 @@ export function createHttpApp(): express.Application {
         provenance: Array.isArray(provenance) ? provenance : [
           { source: "api", sourceType: "EXPLICIT_USER", timestamp: Date.now(), confidence: 0.95 },
         ],
+        ownerId: resolved.scope.ownerId,
+        projectId: resolved.scope.projectId,
+        callerScope: resolved.scope,
       });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const edge = outputDataFirewall.sanitizeResult(rawEdge, {
+        toolName: "POST /api/knowledge/edge",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, edge });
     } catch (err: any) {
-      res.status(500).json({ error: sanitizeError(err?.message || "Failed to create edge") });
+      const msg = err?.message || "Failed to create edge";
+      if (msg.includes("FORBIDDEN")) return res.status(403).json({ error: msg });
+      res.status(500).json({ error: sanitizeError(msg) });
     }
   });
 
   /**
    * GET /api/knowledge/related/:id
-   * Retrieves all connected relationships and neighbor nodes for a node ID.
+   * Retrieves connected relationships and neighbor nodes within caller's isolation scope, with DLP sanitization.
    */
-  app.get("/api/knowledge/related/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/knowledge/related/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
+      const {
+        knowledgeGraphCoordinator,
+        isNodeAccessibleInScope,
+        isEdgeAccessibleInScope,
+      } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
       const node = knowledgeGraphCoordinator.nodes.getNode(req.params.id);
       if (!node) {
         return res.status(404).json({ error: "Node not found" });
       }
-      const edges = knowledgeGraphCoordinator.edges.getAllConnectedEdges(req.params.id, "ACTIVE");
+      if (!isNodeAccessibleInScope(node, resolved.scope)) {
+        return res.status(403).json({ error: "FORBIDDEN: Node belongs to another user or project scope." });
+      }
+
+      const rawEdges = knowledgeGraphCoordinator.edges
+        .getAllConnectedEdges(req.params.id, "ACTIVE")
+        .filter((e) =>
+          isEdgeAccessibleInScope(e, resolved.scope, (id) => knowledgeGraphCoordinator.nodes.getNode(id)),
+        );
       const neighborIds = new Set<string>();
-      for (const e of edges) {
+      for (const e of rawEdges) {
         neighborIds.add(e.sourceNodeId === node.id ? e.targetNodeId : e.sourceNodeId);
       }
-      const neighbors = Array.from(neighborIds)
+      const rawNeighbors = Array.from(neighborIds)
         .map((id) => knowledgeGraphCoordinator.nodes.getNode(id))
-        .filter(Boolean);
+        .filter((n): n is NonNullable<typeof n> => Boolean(n) && isNodeAccessibleInScope(n, resolved.scope));
 
-      res.status(200).json({ ok: true, node, edges, neighbors });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const payload = outputDataFirewall.sanitizeResult(
+        { node, edges: rawEdges, neighbors: rawNeighbors },
+        {
+          toolName: "GET /api/knowledge/related/:id",
+          sessionId: resolved.authCtx.sessionId,
+          ipAddress: resolved.authCtx.ipAddress,
+        },
+      ).sanitized;
+
+      res.status(200).json({ ok: true, ...payload });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get related nodes") });
     }
@@ -7772,12 +9937,32 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/knowledge/query
-   * Executes relationship-aware queries.
+   * Executes relationship-aware queries strictly scoped to caller identity/project and DLP filtered.
    */
-  app.post("/api/knowledge/query", requireLocalhost, async (req, res) => {
+  app.post("/api/knowledge/query", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const body = req.body || {};
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        body.userId || body.ownerId,
+        body.projectId || body.filter?.project,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const result = knowledgeGraphCoordinator.query(req.body || {});
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      // Server-derived scope always overrides any client-supplied scope object
+      const rawResult = knowledgeGraphCoordinator.query({
+        ...body,
+        scope: resolved.scope,
+      });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const result = outputDataFirewall.sanitizeResult(rawResult, {
+        toolName: "POST /api/knowledge/query",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Knowledge graph query failed") });
@@ -7786,23 +9971,46 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/knowledge/traverse
-   * Bounded graph traversal from a start node.
+   * Bounded graph traversal from a start node within caller's isolation scope + DLP sanitization.
    */
-  app.post("/api/knowledge/traverse", requireLocalhost, async (req, res) => {
+  app.post("/api/knowledge/traverse", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const { startNodeId, maxDepth, direction, relationTypes, nodeTypes, status } = req.body || {};
+      const body = req.body || {};
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        body.userId || body.ownerId,
+        body.projectId,
+      );
+      if (!resolved) return;
+
+      const { startNodeId, maxDepth, direction, relationTypes, nodeTypes, status } = body;
       if (!startNodeId) {
         return res.status(400).json({ error: "Missing required field: startNodeId" });
       }
-      const result = knowledgeGraphCoordinator.traverse({
+
+      const { knowledgeGraphCoordinator, isNodeAccessibleInScope } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const startNode = knowledgeGraphCoordinator.nodes.getNode(startNodeId);
+      if (startNode && !isNodeAccessibleInScope(startNode, resolved.scope)) {
+        return res.status(403).json({ error: "FORBIDDEN: Start node belongs to another user or project scope." });
+      }
+
+      const rawResult = knowledgeGraphCoordinator.traverse({
         startNodeId,
         maxDepth: typeof maxDepth === "number" ? maxDepth : undefined,
         direction: direction || "OUTGOING",
         relationTypes: Array.isArray(relationTypes) ? relationTypes : undefined,
         nodeTypes: Array.isArray(nodeTypes) ? nodeTypes : undefined,
         status: status || "ACTIVE",
+        scope: resolved.scope,
       });
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const result = outputDataFirewall.sanitizeResult(rawResult, {
+        toolName: "POST /api/knowledge/traverse",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Traversal failed") });
@@ -7811,12 +10019,29 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/projects
-   * Retrieves all active project nodes in the graph.
+   * Retrieves active project nodes accessible within caller's scope with DLP filtering.
    */
-  app.get("/api/knowledge/projects", requireLocalhost, async (_req, res) => {
+  app.get("/api/knowledge/projects", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const projects = knowledgeGraphCoordinator.nodes.findByType("PROJECT").filter((p) => p.status === "ACTIVE");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawProjects = knowledgeGraphCoordinator.nodes
+        .findByTypeInScope("PROJECT", resolved.scope)
+        .filter((p) => p.status === "ACTIVE");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const projects = outputDataFirewall.sanitizeResult(rawProjects, {
+        toolName: "GET /api/knowledge/projects",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, projects, count: projects.length });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get projects") });
@@ -7825,12 +10050,29 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/preferences
-   * Retrieves all active preference nodes.
+   * Retrieves active preference nodes accessible within caller's scope with DLP filtering.
    */
-  app.get("/api/knowledge/preferences", requireLocalhost, async (_req, res) => {
+  app.get("/api/knowledge/preferences", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const preferences = knowledgeGraphCoordinator.nodes.findByType("PREFERENCE").filter((p) => p.status === "ACTIVE");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawPrefs = knowledgeGraphCoordinator.nodes
+        .findByTypeInScope("PREFERENCE", resolved.scope)
+        .filter((p) => p.status === "ACTIVE");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const preferences = outputDataFirewall.sanitizeResult(rawPrefs, {
+        toolName: "GET /api/knowledge/preferences",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, preferences, count: preferences.length });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get preferences") });
@@ -7839,12 +10081,29 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/tasks
-   * Retrieves all active task nodes.
+   * Retrieves active task nodes accessible within caller's scope with DLP filtering.
    */
-  app.get("/api/knowledge/tasks", requireLocalhost, async (_req, res) => {
+  app.get("/api/knowledge/tasks", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const tasks = knowledgeGraphCoordinator.nodes.findByType("TASK").filter((t) => t.status === "ACTIVE");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawTasks = knowledgeGraphCoordinator.nodes
+        .findByTypeInScope("TASK", resolved.scope)
+        .filter((t) => t.status === "ACTIVE");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const tasks = outputDataFirewall.sanitizeResult(rawTasks, {
+        toolName: "GET /api/knowledge/tasks",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, tasks, count: tasks.length });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get tasks") });
@@ -7853,12 +10112,29 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/skills
-   * Retrieves all active skill nodes.
+   * Retrieves active skill nodes accessible within caller's scope with DLP filtering.
    */
-  app.get("/api/knowledge/skills", requireLocalhost, async (_req, res) => {
+  app.get("/api/knowledge/skills", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const skills = knowledgeGraphCoordinator.nodes.findByType("SKILL").filter((s) => s.status === "ACTIVE");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawSkills = knowledgeGraphCoordinator.nodes
+        .findByTypeInScope("SKILL", resolved.scope)
+        .filter((s) => s.status === "ACTIVE");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const skills = outputDataFirewall.sanitizeResult(rawSkills, {
+        toolName: "GET /api/knowledge/skills",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, skills, count: skills.length });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get skills") });
@@ -7867,12 +10143,44 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/provenance/:id
-   * Explains provenance for a node or relationship ("Why do you know this?").
+   * Explains provenance for a node or relationship within caller scope + DLP filtering.
    */
-  app.get("/api/knowledge/provenance/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/knowledge/provenance/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const explanation = knowledgeGraphCoordinator.explainKnowledge(req.params.id);
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
+      const {
+        knowledgeGraphCoordinator,
+        isNodeAccessibleInScope,
+        isEdgeAccessibleInScope,
+      } = await import("../knowledge/index.ts");
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+
+      const existingNode = knowledgeGraphCoordinator.nodes.getNode(req.params.id);
+      if (existingNode && !isNodeAccessibleInScope(existingNode, resolved.scope)) {
+        return res.status(403).json({ error: "FORBIDDEN: Node provenance belongs to another user or project scope." });
+      }
+      const existingEdge = knowledgeGraphCoordinator.edges.getEdge(req.params.id);
+      if (
+        existingEdge &&
+        !isEdgeAccessibleInScope(existingEdge, resolved.scope, (id) => knowledgeGraphCoordinator.nodes.getNode(id))
+      ) {
+        return res.status(403).json({ error: "FORBIDDEN: Edge provenance belongs to another user or project scope." });
+      }
+
+      const rawExplanation = knowledgeGraphCoordinator.explainKnowledge(req.params.id, resolved.scope);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const explanation = outputDataFirewall.sanitizeResult(rawExplanation, {
+        toolName: "GET /api/knowledge/provenance/:id",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, explanation });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get provenance") });
@@ -7881,12 +10189,27 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/knowledge/stats
-   * Retrieves graph statistics.
+   * Retrieves graph statistics strictly within caller's isolation scope.
    */
-  app.get("/api/knowledge/stats", requireLocalhost, async (_req, res) => {
+  app.get("/api/knowledge/stats", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      const resolved = resolveKnowledgeScope(
+        req,
+        res,
+        req.query?.userId as string | undefined,
+        req.query?.projectId as string | undefined,
+      );
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const stats = knowledgeGraphCoordinator.getStats();
+      if (!knowledgeGraphCoordinator.isInitialized()) await knowledgeGraphCoordinator.initialize();
+      const rawStats = knowledgeGraphCoordinator.getStats(resolved.scope);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const stats = outputDataFirewall.sanitizeResult(rawStats, {
+        toolName: "GET /api/knowledge/stats",
+        sessionId: resolved.authCtx.sessionId,
+        ipAddress: resolved.authCtx.ipAddress,
+      }).sanitized;
       res.status(200).json({ ok: true, stats });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get stats") });
@@ -7895,12 +10218,19 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/knowledge/refresh
-   * Synchronizes memories from Phase 18 CognitiveMemoryStore into the graph.
+   * Synchronizes scoped cognitive memories into the graph.
    */
-  app.post("/api/knowledge/refresh", requireLocalhost, async (_req, res) => {
+  app.post("/api/knowledge/refresh", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/refresh"))) return;
+
+      const body = req.body || {};
+      const resolved = resolveKnowledgeScope(req, res, body.userId || body.ownerId, body.projectId);
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      const result = await knowledgeGraphCoordinator.refreshFromMemory();
+      const result = await knowledgeGraphCoordinator.refreshFromMemory(resolved.scope);
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to refresh knowledge graph") });
@@ -7909,12 +10239,19 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/knowledge/reset
-   * Resets the entire knowledge graph.
+   * Resets the caller's scoped knowledge graph (global reset requires local admin + step-up + scope="all").
    */
-  app.post("/api/knowledge/reset", requireLocalhost, async (_req, res) => {
+  app.post("/api/knowledge/reset", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/knowledge/reset"))) return;
+
+      const body = req.body || {};
+      const resolved = resolveKnowledgeScope(req, res, body.userId || body.ownerId, body.projectId);
+      if (!resolved) return;
+
       const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
-      await knowledgeGraphCoordinator.reset();
+      await knowledgeGraphCoordinator.reset(resolved.scope);
       res.status(200).json({ ok: true, message: "Personal Knowledge Graph reset" });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Reset failed") });
@@ -7929,14 +10266,19 @@ export function createHttpApp(): express.Application {
    * POST /api/recovery/analyze
    * Ingests an error or operation failure and produces root cause analysis and candidates.
    */
-  app.post("/api/recovery/analyze", requireLocalhost, async (req, res) => {
+  app.post("/api/recovery/analyze", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/recovery/analyze"))) return;
+
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
       const { operation, errorMessage, stdout, stderr, exitCode, targetResource, actionId, taskId, context } = req.body || {};
       if (!operation && !errorMessage) {
         return res.status(400).json({ error: "Missing required fields: operation or errorMessage" });
       }
-      const response = selfCorrectionCoordinator.handleFailure({
+      const rawResponse = selfCorrectionCoordinator.handleFailure({
         operation: operation || "unknown_operation",
         errorMessage,
         stdout,
@@ -7945,7 +10287,15 @@ export function createHttpApp(): express.Application {
         targetResource,
         actionId,
         taskId,
-        context,
+        context:
+          context && typeof context === "object"
+            ? { ...context, authenticatedActorId: authCtx.identityId, role: authCtx.role }
+            : { authenticatedActorId: authCtx.identityId, role: authCtx.role },
+      });
+      const response = sanitizeStructuredPayload(rawResponse, outputDataFirewall, {
+        toolName: "POST /api/recovery/analyze",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
       });
       res.status(200).json({ ok: true, ...response });
     } catch (err: any) {
@@ -7957,21 +10307,33 @@ export function createHttpApp(): express.Application {
    * POST /api/recovery/strategies
    * Retrieves safe recovery candidates for a failure event.
    */
-  app.post("/api/recovery/strategies", requireLocalhost, async (req, res) => {
+  app.post("/api/recovery/strategies", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/recovery/strategies"))) return;
+
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const meta = {
+        toolName: "POST /api/recovery/strategies",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      };
       const { failureId, operation, errorMessage, targetResource } = req.body || {};
-      let failure = failureId ? selfCorrectionCoordinator.getFailure(failureId) : undefined;
+      const failure = failureId ? selfCorrectionCoordinator.getFailure(failureId) : undefined;
       if (!failure) {
         const handled = selfCorrectionCoordinator.handleFailure({
           operation: operation || "unknown_operation",
           errorMessage,
           targetResource,
         });
-        return res.status(200).json({ ok: true, candidates: handled.candidates });
+        const candidates = sanitizeStructuredPayload(handled.candidates, outputDataFirewall, meta);
+        return res.status(200).json({ ok: true, candidates });
       }
       const history = selfCorrectionCoordinator.getHistory();
-      const match = history.failures.find((f) => f.id === failureId);
+      const rawMatch = history.failures.find((f) => f.id === failureId);
+      const match = rawMatch ? sanitizeStructuredPayload(rawMatch, outputDataFirewall, meta) : undefined;
       res.status(200).json({ ok: true, failure: match });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to retrieve strategies") });
@@ -7980,23 +10342,94 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/recovery/execute
-   * Executes a safe recovery candidate and verifies the outcome.
+   * Executes a safe recovery candidate and verifies the outcome (Admin only, authenticated).
    */
-  app.post("/api/recovery/execute", requireLocalhost, async (req, res) => {
+  app.post("/api/recovery/execute", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (String(authCtx.role || "").toLowerCase() !== "admin") {
+        return res.status(403).json({
+          error: "PERMISSION_DENIED: Only administrators can execute automated recovery.",
+        });
+      }
+      if (!authCtx.isLocal && !authCtx.isStepUpAuthenticated) {
+        return res.status(403).json({
+          error: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to execute recovery.",
+        });
+      }
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/recovery/execute"))) return;
+
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       const { failureId, strategyId, verifiedValue, scope } = req.body || {};
       if (!failureId || !strategyId) {
         return res.status(400).json({ error: "Missing required fields: failureId, strategyId" });
       }
-      const result = await selfCorrectionCoordinator.executeRecovery({
-        failureId,
-        strategyId,
+      if (!selfCorrectionCoordinator.getFailure(String(failureId))) {
+        return res.status(404).json({ error: `Failure event '${failureId}' not found.` });
+      }
+      const strategyText = String(strategyId).toLowerCase();
+      if (
+        /\b(disable security|bypass permission|ignore confirmation|bypass rbac|disable lockdown|ignore emergency stop|modify securitypolicy|override security policy|bypass firewall)\b/i.test(
+          strategyText,
+        ) ||
+        strategyId === "SECURITY_BOUNDARY_ENFORCED"
+      ) {
+        return res.status(403).json({
+          error: "SECURITY_BOUNDARY_PROTECTED: Recovery strategy cannot bypass immutable security boundaries.",
+        });
+      }
+
+      const VALID_RECOVERY_SCOPES = new Set(["GLOBAL", "PROJECT", "WORKSPACE", "APPLICATION", "TASK", "SESSION"]);
+      if (scope !== undefined && !VALID_RECOVERY_SCOPES.has(String(scope))) {
+        return res.status(400).json({ error: `Invalid recovery scope '${scope}'.` });
+      }
+
+      if (verifiedValue !== undefined) {
+        const dlpCheck = outputDataFirewall.sanitizeResult(verifiedValue, {
+          toolName: "POST /api/recovery/execute:input",
+          sessionId: authCtx.sessionId,
+          ipAddress: authCtx.ipAddress,
+        });
+        if (dlpCheck.redactedCount > 0) {
+          return res.status(400).json({
+            error: "DLP_BLOCKED: Recovery verifiedValue contains sensitive credentials/secrets and was rejected.",
+          });
+        }
+      }
+
+      const rawResult = await selfCorrectionCoordinator.executeRecovery({
+        failureId: String(failureId),
+        strategyId: String(strategyId),
         executor: async () => ({ exitCode: 0, stdout: "Recovery executed successfully" }),
         scope,
         verifiedValue: verifiedValue || "VERIFIED_OK",
         requirements: [{ type: "EXIT_CODE_ZERO", target: "default" }],
       });
+      const result = sanitizeStructuredPayload(rawResult, outputDataFirewall, {
+        toolName: "POST /api/recovery/execute",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+
+      securityAuditLogger.logEvent({
+        eventType: "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: `/api/recovery/execute:${failureId}` },
+        decision: result.status === "BLOCKED" ? "BLOCK" : "ALLOW",
+        reason: `Recovery execution '${strategyId}' finished with status '${result.status}'.`,
+        riskLevel: result.status === "BLOCKED" ? "HIGH" : "MEDIUM",
+      });
+
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to execute recovery") });
@@ -8005,12 +10438,35 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/recovery/cancel
-   * Signals cancellation of ongoing recovery loops.
+   * Signals cancellation of ongoing recovery loops (safe during halt/lockdown).
    */
-  app.post("/api/recovery/cancel", requireLocalhost, async (req, res) => {
+  app.post("/api/recovery/cancel", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
-      selfCorrectionCoordinator.cancel(req.body?.reason || "User requested cancellation via API");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      const reason = typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : "User requested cancellation via API";
+      selfCorrectionCoordinator.cancel(reason);
+
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/recovery/cancel" },
+        decision: "ALLOW",
+        reason: `Recovery operations cancelled: ${reason}`,
+        riskLevel: "LOW",
+      });
+
       res.status(200).json({ ok: true, message: "Recovery operations cancelled" });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to cancel recovery") });
@@ -8019,12 +10475,19 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/recovery/status
-   * Retrieves active recovery counts, budgets, and cancellation state.
+   * Retrieves active recovery counts, budgets, and cancellation state (authenticated read).
    */
-  app.get("/api/recovery/status", requireLocalhost, async (_req, res) => {
+  app.get("/api/recovery/status", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
-      const status = selfCorrectionCoordinator.getStatus();
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const status = sanitizeStructuredPayload(selfCorrectionCoordinator.getStatus(), outputDataFirewall, {
+        toolName: "GET /api/recovery/status",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ ok: true, status });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get recovery status") });
@@ -8033,12 +10496,19 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/recovery/history
-   * Retrieves list of past failures, recovery attempts, and audit trail.
+   * Retrieves list of past failures, recovery attempts, and audit trail (authenticated read).
    */
-  app.get("/api/recovery/history", requireLocalhost, async (_req, res) => {
+  app.get("/api/recovery/history", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
-      const history = selfCorrectionCoordinator.getHistory();
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const history = sanitizeStructuredPayload(selfCorrectionCoordinator.getHistory(), outputDataFirewall, {
+        toolName: "GET /api/recovery/history",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ ok: true, history });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get recovery history") });
@@ -8047,15 +10517,23 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/recovery/:id
-   * Retrieves details of a specific failure event.
+   * Retrieves details of a specific failure event (authenticated read).
    */
-  app.get("/api/recovery/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/recovery/:id", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
-      const failure = selfCorrectionCoordinator.getFailure(req.params.id);
-      if (!failure) {
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawFailure = selfCorrectionCoordinator.getFailure(req.params.id);
+      if (!rawFailure) {
         return res.status(404).json({ error: `Failure event '${req.params.id}' not found` });
       }
+      const failure = sanitizeStructuredPayload(rawFailure, outputDataFirewall, {
+        toolName: "GET /api/recovery/:id",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ ok: true, failure });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get failure event") });
@@ -8064,12 +10542,39 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/recovery/reset
-   * Resets all recovery tracking, state, and budgets.
+   * Resets all recovery tracking, state, and budgets (Admin only, authenticated).
    */
-  app.post("/api/recovery/reset", requireLocalhost, async (_req, res) => {
+  app.post("/api/recovery/reset", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (String(authCtx.role || "").toLowerCase() !== "admin") {
+        return res.status(403).json({
+          error: "PERMISSION_DENIED: Only administrators can reset recovery state.",
+        });
+      }
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/recovery/reset"))) return;
+
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       selfCorrectionCoordinator.reset();
+
+      securityAuditLogger.logEvent({
+        eventType: "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/recovery/reset" },
+        decision: "ALLOW",
+        reason: "Administrator reset self-correction recovery state.",
+        riskLevel: "MEDIUM",
+      });
+
       res.status(200).json({ ok: true, message: "Recovery state reset" });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Reset failed") });
@@ -8077,17 +10582,81 @@ export function createHttpApp(): express.Application {
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // PHASE 26 — SECURITY + INTELLIGENCE SEPARATION REST API (Localhost-Only)
+  // PHASE 26 — SECURITY + INTELLIGENCE SEPARATION REST API (Authenticated + Localhost)
   // ═══════════════════════════════════════════════════════════════════════════
+
+  const resolveVerifiedSeparationContext = async (
+    req: any,
+    res: any,
+    routePath: string,
+  ): Promise<{
+    authCtx: AuthenticatedHttpContext;
+    secContext: import("../security/SecurityTypes.ts").SecurityContext;
+  } | null> => {
+    const authCtx: AuthenticatedHttpContext = req.authContext;
+    const supplied = req.body?.context;
+    if (supplied && typeof supplied === "object") {
+      const spoofedRole =
+        supplied.role !== undefined &&
+        String(supplied.role).trim().toLowerCase() !== String(authCtx.role).trim().toLowerCase();
+      const spoofedIdentity =
+        supplied.identityId !== undefined &&
+        String(supplied.identityId).trim() !== String(authCtx.identityId).trim();
+      const spoofedStepUp = supplied.isStepUpAuthenticated === true && !authCtx.isStepUpAuthenticated;
+      const spoofedLocal = supplied.isLocal === true && !authCtx.isLocal;
+
+      if (spoofedRole || spoofedIdentity || spoofedStepUp || spoofedLocal) {
+        const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+        securityAuditLogger.logEvent({
+          eventType: "SECURITY_POLICY_VIOLATION",
+          actor: {
+            identityId: authCtx.identityId,
+            role: authCtx.role as IdentityRole,
+            sessionId: authCtx.sessionId,
+            deviceId: authCtx.deviceId,
+            ipAddress: authCtx.ipAddress,
+            isLocal: authCtx.isLocal,
+          },
+          target: { resource: routePath },
+          decision: "BLOCK",
+          reason: "Rejected client-supplied security context claim in /api/security/separation request.",
+          riskLevel: "HIGH",
+        });
+        res.status(403).json({
+          error:
+            "FORBIDDEN: Client-supplied security context claims (role/identityId/stepUp/isLocal) are not trusted.",
+        });
+        return null;
+      }
+    }
+
+    return {
+      authCtx,
+      secContext: {
+        identityId: authCtx.identityId,
+        role: authCtx.role as IdentityRole,
+        sessionId: authCtx.sessionId,
+        deviceId: authCtx.deviceId,
+        ipAddress: authCtx.ipAddress,
+        isLocal: authCtx.isLocal,
+        isStepUpAuthenticated: authCtx.isStepUpAuthenticated,
+      },
+    };
+  };
 
   /**
    * POST /api/security/separation/propose
    * Submits an untrusted AI action proposal for sanitization and registry tracking.
    */
-  app.post("/api/security/separation/propose", requireLocalhost, async (req, res) => {
+  app.post("/api/security/separation/propose", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/security/separation/propose"))) return;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
-      const proposal = securitySeparationCoordinator.proposeAction({
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const rawProposal = securitySeparationCoordinator.proposeAction({
         source: req.body?.source || "UNKNOWN",
         toolName: req.body?.toolName || "",
         args: req.body?.args || {},
@@ -8095,6 +10664,11 @@ export function createHttpApp(): express.Application {
         requestedScope: req.body?.requestedScope,
         riskHint: req.body?.riskHint,
         modelMetadata: req.body?.modelMetadata,
+      });
+      const proposal = sanitizeStructuredPayload(rawProposal, outputDataFirewall, {
+        toolName: "POST /api/security/separation/propose",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
       });
       res.status(200).json({ ok: true, proposal });
     } catch (err: any) {
@@ -8104,11 +10678,18 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/security/separation/evaluate
-   * Authoritatively evaluates a proposal across the trust boundary.
+   * Authoritatively evaluates a proposal across the trust boundary using verified caller identity only.
    */
-  app.post("/api/security/separation/evaluate", requireLocalhost, async (req, res) => {
+  app.post("/api/security/separation/evaluate", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const resolved = await resolveVerifiedSeparationContext(req, res, "/api/security/separation/evaluate");
+      if (!resolved) return;
+      const { authCtx, secContext } = resolved;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       const proposalId = req.body?.proposalId;
       let proposal = proposalId ? securitySeparationCoordinator.getProposal(proposalId) : undefined;
 
@@ -8124,21 +10705,37 @@ export function createHttpApp(): express.Application {
         });
       }
 
-      const context = {
-        identityId: req.body?.context?.identityId || "local_user",
-        role: req.body?.context?.role || "admin",
-        ipAddress: req.ip || "127.0.0.1",
-        isLocal: true,
-        sessionId: req.body?.context?.sessionId || "local",
-      };
-
-      const decision = await securitySeparationCoordinator.evaluateProposal(
+      const rawDecision = await securitySeparationCoordinator.evaluateProposal(
         proposal,
-        context,
+        secContext,
         req.body?.confirmationToken,
       );
 
-      res.status(200).json({ ok: true, proposal, decision });
+      securityAuditLogger.logEvent({
+        eventType: rawDecision.allowed ? "TOOL_ALLOW" : "TOOL_BLOCKED",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { toolName: proposal.toolName, resource: "/api/security/separation/evaluate" },
+        decision: rawDecision.decision,
+        reason: `Separation evaluation for '${proposal.toolName}' completed (${rawDecision.decision}).`,
+        riskLevel: rawDecision.riskLevel,
+      });
+
+      const meta = {
+        toolName: "POST /api/security/separation/evaluate",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      };
+      const safeProposal = sanitizeStructuredPayload(proposal, outputDataFirewall, meta);
+      const decision = sanitizeStructuredPayload(rawDecision, outputDataFirewall, meta);
+
+      res.status(200).json({ ok: true, proposal: safeProposal, decision });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Evaluation failed") });
     }
@@ -8148,9 +10745,14 @@ export function createHttpApp(): express.Application {
    * POST /api/security/separation/validate
    * Validates a security decision immediately prior to execution.
    */
-  app.post("/api/security/separation/validate", requireLocalhost, async (req, res) => {
+  app.post("/api/security/separation/validate", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/security/separation/validate"))) return;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
       const decisionId = req.body?.decisionId;
       const decision = decisionId ? securitySeparationCoordinator.getDecision(decisionId) : undefined;
 
@@ -8158,10 +10760,15 @@ export function createHttpApp(): express.Application {
         return res.status(404).json({ error: `Decision '${decisionId}' not found.` });
       }
 
-      const validation = securitySeparationCoordinator.validateForExecution({
+      const rawValidation = securitySeparationCoordinator.validateForExecution({
         decision,
         actualToolName: req.body?.actualToolName || decision.toolName,
         actualArgs: req.body?.actualArgs || {},
+      });
+      const validation = sanitizeStructuredPayload(rawValidation, outputDataFirewall, {
+        toolName: "POST /api/security/separation/validate",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
       });
 
       res.status(200).json({ ok: true, validation });
@@ -8172,12 +10779,24 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/security/separation/status
-   * Returns current separation status, active modes, emergency stop state, and counters.
+   * Returns current separation status, active modes, emergency stop state, and counters (Admin only, authenticated).
    */
-  app.get("/api/security/separation/status", requireLocalhost, async (_req, res) => {
+  app.get("/api/security/separation/status", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect security separation status.",
+      });
+      if (!authCtx) return;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
-      const status = securitySeparationCoordinator.getStatus();
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const status = sanitizeStructuredPayload(securitySeparationCoordinator.getStatus(), outputDataFirewall, {
+        toolName: "GET /api/security/separation/status",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
       res.status(200).json({ ok: true, status });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get status") });
@@ -8186,13 +10805,30 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/security/separation/audit
-   * Returns security separation audit records.
+   * Returns security separation audit records (Admin only, authenticated).
    */
-  app.get("/api/security/separation/audit", requireLocalhost, async (req, res) => {
+  app.get("/api/security/separation/audit", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: false,
+        requireRemoteStepUp: false,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can inspect separation audit trails.",
+      });
+      if (!authCtx) return;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
-      const limit = parseInt(req.query?.limit as string, 10) || 50;
-      const audit = securitySeparationCoordinator.getAuditTrail(limit);
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const parsedLimit = parseInt(req.query?.limit as string, 10);
+      const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 200) : 50;
+      const audit = sanitizeStructuredPayload(
+        securitySeparationCoordinator.getAuditTrail(limit),
+        outputDataFirewall,
+        {
+          toolName: "GET /api/security/separation/audit",
+          sessionId: authCtx.sessionId,
+          ipAddress: authCtx.ipAddress,
+        },
+      );
       res.status(200).json({ ok: true, audit });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get audit trail") });
@@ -8201,12 +10837,39 @@ export function createHttpApp(): express.Application {
 
   /**
    * POST /api/security/separation/reset
-   * Resets security separation testing state.
+   * Resets security separation state (Admin only, authenticated).
    */
-  app.post("/api/security/separation/reset", requireLocalhost, async (_req, res) => {
+  app.post("/api/security/separation/reset", requireAuthenticatedClient, requireLocalhost, async (req: any, res) => {
     try {
+      const authCtx = assertAdminSecurityAccess(req, res, {
+        requireWrite: true,
+        requireRemoteStepUp: true,
+        permissionMessage: "PERMISSION_DENIED: Only administrators can reset security separation state.",
+        stepUpMessage: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to reset separation state.",
+      });
+      if (!authCtx) return;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/security/separation/reset"))) return;
+
       const { securitySeparationCoordinator } = await import("../security/separation/index.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
       securitySeparationCoordinator.resetForTesting();
+
+      securityAuditLogger.logEvent({
+        eventType: "ADMIN_RECOVERY",
+        actor: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          ipAddress: authCtx.ipAddress,
+          isLocal: authCtx.isLocal,
+        },
+        target: { resource: "/api/security/separation/reset" },
+        decision: "ALLOW",
+        reason: "Administrator reset Phase 26 security separation state.",
+        riskLevel: "MEDIUM",
+      });
+
       res.status(200).json({ ok: true, message: "Security separation state reset" });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Reset failed") });

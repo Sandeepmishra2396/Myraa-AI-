@@ -17,6 +17,8 @@
 import {
   cognitiveMemoryStore,
   CognitiveMemoryStore,
+  isSensitiveCognitiveRecord,
+  type CognitiveActorContext,
 } from "./CognitiveMemoryStore.ts";
 import {
   learningSignalDetector,
@@ -78,7 +80,8 @@ export class CognitiveLearningCoordinator {
    */
   public async processUserInput(
     utterance: string,
-    _contextId = "default"
+    _contextId = "default",
+    actorContext?: CognitiveActorContext,
   ): Promise<{
     signal: LearningSignal | null;
     memory: CognitiveMemory | null;
@@ -92,16 +95,21 @@ export class CognitiveLearningCoordinator {
 
     // 2. Extract candidate cognitive memory
     const candidate = this._extractor.extractMemory(signal);
+    if (actorContext?.userId) {
+      candidate.ownerId = actorContext.userId;
+    }
 
-    // 3. Load existing memories and evaluate duplicates/contradictions
-    const existing = await this._store.loadMemories();
+    // 3. Load existing memories (scoped when actorContext present) and evaluate duplicates/contradictions
+    const existing = await this._store.loadMemories(
+      actorContext?.userId ? { ownerId: actorContext.userId, includeShared: true } : undefined,
+    );
     const check = this._dedup.checkDuplicate(candidate, existing);
 
     // Case A: Duplicate / Reinforcement
     if (check.action === "reinforce" && check.existingMemory) {
       const reinforced = this._dedup.reinforceMemory(check.existingMemory, candidate);
-      await this._store.saveMemory(reinforced);
-      return { signal, memory: reinforced, action: "reinforced" };
+      const saved = await this._store.saveMemory(reinforced, actorContext);
+      return { signal, memory: saved, action: "reinforced" };
     }
 
     // Case B: Contradiction with existing active memory
@@ -112,9 +120,10 @@ export class CognitiveLearningCoordinator {
         await this._store.supersedeMemory(
           check.existingMemory.id,
           candidate.id,
-          resolution.reason
+          resolution.reason,
+          actorContext,
         );
-        const saved = await this._store.saveMemory(candidate);
+        const saved = await this._store.saveMemory(candidate, actorContext);
         return { signal, memory: saved, action: "superseded" };
       } else {
         // Existing memory held precedence (e.g. existing was explicit correction, candidate was weak)
@@ -123,7 +132,7 @@ export class CognitiveLearningCoordinator {
     }
 
     // Case C: Brand new memory candidate
-    const saved = await this._store.saveMemory(candidate);
+    const saved = await this._store.saveMemory(candidate, actorContext);
     return { signal, memory: saved, action: "created" };
   }
 
@@ -133,9 +142,10 @@ export class CognitiveLearningCoordinator {
   public async recordCommand(
     toolName: string,
     target: string,
-    contextHints?: Record<string, any>
+    contextHints?: Record<string, any>,
+    ownerId?: string,
   ): Promise<CommandPatternRecord> {
-    return this._store.recordCommandPattern(toolName, target, contextHints);
+    return this._store.recordCommandPattern(toolName, target, contextHints, ownerId);
   }
 
   /**
@@ -164,9 +174,29 @@ export class CognitiveLearningCoordinator {
 
   /**
    * Retrieves the adaptive system prompt directive block for Gemini Live and conversation sessions.
+   * Supports caller owner scoping & sensitive-category filtering.
    */
-  public async getAdaptivePrompt(maxChars = 800, minConfidence = 0.6): Promise<string> {
-    return this._synthesizer.synthesizePrompt(maxChars, minConfidence);
+  public async getAdaptivePrompt(
+    maxChars = 800,
+    minConfidence = 0.6,
+    scope?: { ownerId?: string; includeShared?: boolean; includeSensitive?: boolean },
+  ): Promise<string> {
+    if (!scope) {
+      return this._synthesizer.synthesizePrompt(maxChars, minConfidence);
+    }
+    const memories = await this._store.listMemories({
+      status: "active",
+      minConfidence,
+      ownerId: scope.ownerId,
+      includeShared: scope.includeShared,
+    });
+    const safeMemories = scope.includeSensitive
+      ? memories
+      : memories.filter((m) => !isSensitiveCognitiveRecord(m.category, m.key));
+    const scopedSynth = new AdaptivePromptSynthesizer({
+      getActiveMemories: async () => safeMemories,
+    } as unknown as CognitiveMemoryStore);
+    return scopedSynth.synthesizePrompt(maxChars, minConfidence);
   }
 
   /**
@@ -176,6 +206,8 @@ export class CognitiveLearningCoordinator {
     category?: CognitiveCategory;
     status?: CognitiveMemoryStatus;
     minConfidence?: number;
+    ownerId?: string;
+    includeShared?: boolean;
   }): Promise<CognitiveMemory[]> {
     return this._store.listMemories(filter);
   }
@@ -183,15 +215,21 @@ export class CognitiveLearningCoordinator {
   /**
    * Deletes a specific learned preference.
    */
-  public async deletePreference(id: string): Promise<boolean> {
-    return this._store.deleteMemory(id);
+  public async deletePreference(
+    id: string,
+    actorContext?: CognitiveActorContext,
+  ): Promise<boolean> {
+    return this._store.deleteMemory(id, actorContext);
   }
 
   /**
    * Retrieves frequently used command patterns.
    */
-  public async getFrequentCommands(minFrequency = 3): Promise<CommandPatternRecord[]> {
-    return this._store.getFrequentCommandPatterns(minFrequency);
+  public async getFrequentCommands(
+    minFrequency = 3,
+    ownerScope?: { ownerId?: string; includeShared?: boolean },
+  ): Promise<CommandPatternRecord[]> {
+    return this._store.getFrequentCommandPatterns(minFrequency, ownerScope);
   }
 
   /**

@@ -28,6 +28,11 @@ import {
   AlertTriangle
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import {
+  parseAndValidateNavigationMessage,
+  parseAndValidateYouTubeErrorMessage,
+  safePostMessage,
+} from "../lib/messageSecurity";
 
 interface LogItem {
   id: string;
@@ -505,20 +510,13 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
     setYtEmbedError(null);
 
     const handleWindowMessage = (event: MessageEvent) => {
-      try {
-        let payload = event.data;
-        if (typeof payload === "string") {
-          try { payload = JSON.parse(payload); } catch { return; }
-        }
-        if (payload && (payload.event === "onError" || typeof payload.info === "number")) {
-          const code = typeof payload.info === "number" ? payload.info : payload.info?.errorCode || payload.error;
-          if (code === 150 || code === 101 || code === 100 || code === 2 || code === 5) {
-            console.warn("[BrowserAgent] YouTube player reported embed error:", code);
-            const currentVid = activeTab?.url ? new URL(activeTab.url).searchParams.get("v") || "" : "";
-            setYtEmbedError({ code, videoId: currentVid });
-          }
-        }
-      } catch {}
+      // SEC-13: Validate message origin, source, and payload structure; reject untrusted postMessages
+      const valid = parseAndValidateYouTubeErrorMessage(event, iframeRef.current?.contentWindow);
+      if (!valid) return;
+
+      console.warn("[BrowserAgent] YouTube player reported embed error:", valid.code);
+      const currentVid = activeTab?.url ? new URL(activeTab.url).searchParams.get("v") || "" : "";
+      setYtEmbedError({ code: valid.code, videoId: currentVid });
     };
 
     window.addEventListener("message", handleWindowMessage);
@@ -611,10 +609,13 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
   // Handle click interceptions from children iframe inside proxy
   useEffect(() => {
     const handleNavigationMessage = (event: MessageEvent) => {
-      if (event.data && event.data.type === "NAVIGATE" && event.data.url) {
-        console.log("[Myraa Browser] Same-origin child iframe navigated to:", event.data.url);
-        navigateToUrl(event.data.url);
-      }
+      // SEC-13: Validate origin against window.location.origin, verify sender source, and validate URL
+      const currentOrigin = typeof window !== "undefined" ? window.location.origin : "";
+      const valid = parseAndValidateNavigationMessage(event, iframeRef.current?.contentWindow, currentOrigin);
+      if (!valid) return;
+
+      console.log("[Myraa Browser] Sandboxed child iframe navigated to:", valid.url);
+      navigateToUrl(valid.url);
     };
     window.addEventListener("message", handleNavigationMessage);
     return () => window.removeEventListener("message", handleNavigationMessage);
@@ -1036,14 +1037,24 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                     : action === "volume" && value !== undefined
                     ? "setVolume"
                     : "";
-                iframe.contentWindow.postMessage(
-                  JSON.stringify({
-                    event: "command",
-                    func: ytFunc,
-                    args: action === "volume" && value !== undefined ? [value] : [],
-                  }),
-                  "*",
-                );
+                const isYouTube = Boolean(activeTab?.url && (activeTab.url.includes("youtube.com") || activeTab.url.includes("youtu.be")));
+                const targetOrigin = isYouTube
+                  ? "https://www.youtube-nocookie.com"
+                  : typeof window !== "undefined" && window.location?.origin
+                  ? window.location.origin
+                  : "";
+
+                if (targetOrigin) {
+                  safePostMessage(
+                    iframe.contentWindow,
+                    JSON.stringify({
+                      event: "command",
+                      func: ytFunc,
+                      args: action === "volume" && value !== undefined ? [value] : [],
+                    }),
+                    targetOrigin,
+                  );
+                }
                 callback({
                   playing: action === "play" || action === "resume",
                   verified: true,
@@ -1858,6 +1869,7 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                   <iframe
                     ref={iframeRef}
                     src={getRenderUrl(activeTab?.url || "about:blank")}
+                    sandbox="allow-scripts allow-forms allow-popups"
                     onLoad={handleIframeLoadComplete}
                     className="w-full h-full border-0 absolute inset-0 bg-[#07070a]"
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"

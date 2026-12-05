@@ -16,6 +16,8 @@
  * Invariant: Knowledge Graph supplements context. It NEVER overrides a fresh explicit instruction.
  */
 
+import type { GraphAccessScope } from "./KnowledgeGraphTypes.ts";
+import { isNodeAccessibleInScope } from "./KnowledgeGraphTypes.ts";
 import type { UnifiedMyraaContext } from "../intelligence/IntelligenceTypes.ts";
 import { KnowledgeGraphContextSelector, knowledgeGraphContextSelector } from "./KnowledgeGraphContextSelector.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
@@ -47,7 +49,8 @@ export class KnowledgeGraphContextBridge {
    */
   public enrichUnifiedContext(
     context: UnifiedMyraaContext,
-    userQuery: string
+    userQuery: string,
+    scope?: GraphAccessScope,
   ): GraphEnrichedContext {
     const activeProject = context.currentProject || undefined;
     const activeFile = context.currentFile || undefined;
@@ -57,6 +60,7 @@ export class KnowledgeGraphContextBridge {
       activeProject,
       activeFile,
       maxChars: 1200,
+      scope,
     });
 
     if (selection.contextString && context.brainContext) {
@@ -72,13 +76,46 @@ export class KnowledgeGraphContextBridge {
   }
 
   /**
+   * Selects a scoped Knowledge Graph context summary directly for live /remote-live
+   * conversation turns without requiring a full UnifiedMyraaContext object.
+   * Distinguishes verified vs inferred relations with confidence and provenance.
+   */
+  public selectLiveContext(params: {
+    query: string;
+    activeProject?: string;
+    activeFile?: string;
+    maxChars?: number;
+    scope?: GraphAccessScope;
+  }): GraphEnrichedContext {
+    const query = (params.query || "").trim();
+    if (!query && !params.activeProject && !params.activeFile) {
+      return { graphContextSummary: "", relevantNodeCount: 0, relevantEdgeCount: 0 };
+    }
+    const selection = this._contextSelector.selectRelevantSubgraph({
+      queryText: query || params.activeProject || params.activeFile || "",
+      activeProject: params.activeProject,
+      activeFile: params.activeFile,
+      maxChars: params.maxChars ?? 900,
+      scope: params.scope,
+    });
+    return {
+      graphContextSummary: selection.contextString,
+      relevantNodeCount: selection.focusedNodes.length,
+      relevantEdgeCount: selection.subgraphEdges.length,
+    };
+  }
+
+  /**
    * Resolves conversational references ("isme", "isko") using knowledge graph relationships.
    */
   public resolveDeicticReference(
     activeEntityName: string,
-    targetConcept: string
+    targetConcept: string,
+    scope?: GraphAccessScope,
   ): { resolvedEntity: string | null; confidence: number; isAmbiguous: boolean; clarification?: string } {
-    const parentNodes = this._nodeStore.findByCanonicalName(activeEntityName);
+    const parentNodes = this._nodeStore
+      .findByCanonicalName(activeEntityName)
+      .filter((n) => isNodeAccessibleInScope(n, scope));
     if (parentNodes.length === 0) {
       return { resolvedEntity: null, confidence: 0.3, isAmbiguous: false };
     }
@@ -90,7 +127,12 @@ export class KnowledgeGraphContextBridge {
     const conceptLower = targetConcept.toLowerCase();
     const matchingNodes = outgoing
       .map((e) => this._nodeStore.getNode(e.targetNodeId))
-      .filter((n): n is NonNullable<typeof n> => Boolean(n) && n.canonicalName.toLowerCase().includes(conceptLower));
+      .filter(
+        (n): n is NonNullable<typeof n> =>
+          Boolean(n) &&
+          isNodeAccessibleInScope(n, scope) &&
+          n.canonicalName.toLowerCase().includes(conceptLower),
+      );
 
     if (matchingNodes.length === 1) {
       return {

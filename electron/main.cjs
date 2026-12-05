@@ -25,6 +25,8 @@ const https = require('https');
 const net = require('net');
 const { spawn } = require('child_process');
 const fs = require('fs');
+const crypto = require('crypto');
+const { createPrivilegedIpcWrapper } = require('./IpcSecurityGate.cjs');
 
 // Support custom isolated userData directory for fresh-install / upgrade testing
 if (process.env.MYRAA_USER_DATA_DIR) {
@@ -308,6 +310,39 @@ function resolveDesktopAgentPath() {
   return candidates[0];
 }
 
+function getDesktopAgentAuthToken() {
+  if (process.env.MYRAA_AGENT_AUTH_TOKEN && process.env.MYRAA_AGENT_AUTH_TOKEN.trim()) {
+    return process.env.MYRAA_AGENT_AUTH_TOKEN.trim();
+  }
+  if (process.env.SORA_AGENT_AUTH_TOKEN && process.env.SORA_AGENT_AUTH_TOKEN.trim()) {
+    return process.env.SORA_AGENT_AUTH_TOKEN.trim();
+  }
+  try {
+    const dataDir = app.getPath('userData');
+    const keyPath = path.join(dataDir, 'remote_secret.key');
+    if (fs.existsSync(keyPath)) {
+      const k = fs.readFileSync(keyPath, 'utf8').trim();
+      if (k) {
+        process.env.MYRAA_AGENT_AUTH_TOKEN = k;
+        return k;
+      }
+    }
+  } catch {}
+  try {
+    const localKeyPath = path.join(__dirname, '..', 'data', 'remote_secret.key');
+    if (fs.existsSync(localKeyPath)) {
+      const k = fs.readFileSync(localKeyPath, 'utf8').trim();
+      if (k) {
+        process.env.MYRAA_AGENT_AUTH_TOKEN = k;
+        return k;
+      }
+    }
+  } catch {}
+  const token = crypto.randomBytes(32).toString('hex');
+  process.env.MYRAA_AGENT_AUTH_TOKEN = token;
+  return token;
+}
+
 function startBundledDesktopAgent() {
   const agentExe = resolveDesktopAgentPath();
 
@@ -319,6 +354,7 @@ function startBundledDesktopAgent() {
 
   try {
     const dataDir = app.getPath('userData');
+    const agentToken = getDesktopAgentAuthToken();
     agentStatus = 'STARTING';
 
     agentProcess = spawn(agentExe, [], {
@@ -331,6 +367,7 @@ function startBundledDesktopAgent() {
         SORA_AGENT_HOST: '127.0.0.1',
         SORA_AGENT_PORT: '8765',
         SORA_DATA_DIR: dataDir,
+        MYRAA_AGENT_AUTH_TOKEN: agentToken,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -591,13 +628,61 @@ function createMainWindow() {
 
   Menu.setApplicationMenu(null);
 
-  // Open external links (non-local hosts) in default browser
+  // SEC-05: Window Open Handler - Open external links in OS default browser and block internal API popups
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http') && !url.startsWith(serverOrigin) && !url.startsWith(localBackendUrl)) {
-      shell.openExternal(url);
+    try {
+      const parsed = new URL(url);
+      const isLocal =
+        parsed.origin === serverOrigin ||
+        parsed.origin === localBackendUrl ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost';
+
+      if (isLocal) {
+        // Prevent child frames or popups from loading internal administrative endpoints in new windows
+        if (parsed.pathname.startsWith('/api/')) {
+          logElectron(`[Window Open Guard] Blocked popup targeting internal API: ${url}`);
+          return { action: 'deny' };
+        }
+        return { action: 'allow' };
+      }
+
+      if (url.startsWith('http:') || url.startsWith('https:')) {
+        shell.openExternal(url);
+        return { action: 'deny' };
+      }
+    } catch {
       return { action: 'deny' };
     }
-    return { action: 'allow' };
+    return { action: 'deny' };
+  });
+
+  // SEC-05: Navigation Guard - Prevent top-level window redirection by untrusted remote frames
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    try {
+      const parsed = new URL(navigationUrl);
+      const isLocal =
+        parsed.origin === serverOrigin ||
+        parsed.origin === localBackendUrl ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost';
+      if (!isLocal) {
+        event.preventDefault();
+        logElectron(`[Navigation Guard] Blocked top-level navigation to external URL: ${navigationUrl}. Opening in OS default browser.`);
+        shell.openExternal(navigationUrl);
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
+  // SEC-05: Frame Navigation Guard - Prevent child frames from navigating to file:// or privileged internal endpoints
+  mainWindow.webContents.on('will-frame-navigate', (event) => {
+    const frameUrl = event.url;
+    if (frameUrl.startsWith('file:') && !frameUrl.startsWith(APP_ROOT)) {
+      event.preventDefault();
+      logElectron(`[Frame Guard] Blocked unauthorized file:// scheme navigation in frame: ${frameUrl}`);
+    }
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -772,8 +857,8 @@ function setupIpcHandlers() {
     return getSystemStatusPayload();
   });
 
-  // Execute native desktop agent tool on loopback 127.0.0.1:8765
-  ipcMain.handle('desktop:execute-tool', async (_event, payload) => {
+  // Execute native desktop agent tool on loopback 127.0.0.1:8765 (guarded by DesktopSecurityGate)
+  const executeToolHandler = async (_event, payload) => {
     try {
       const tool = String(payload?.tool || '');
       let effectiveArgs = payload?.args && typeof payload.args === 'object' ? { ...payload.args } : {};
@@ -798,9 +883,13 @@ function setupIpcHandlers() {
         }
       }
 
+      const agentToken = getDesktopAgentAuthToken();
       const res = await fetch('http://127.0.0.1:8765/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${agentToken}`,
+        },
         body: JSON.stringify({ tool, args: effectiveArgs }),
       });
       const data = await res.json();
@@ -811,7 +900,22 @@ function setupIpcHandlers() {
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
-  });
+  };
+
+  ipcMain.handle(
+    'desktop:execute-tool',
+    createPrivilegedIpcWrapper('desktop:execute-tool', executeToolHandler, {
+      backendUrlProvider: () => localBackendUrl,
+      allowedWindows: () => [mainWindow, floatingWindow],
+      trustedOrigins: () => [
+        localBackendUrl,
+        PRODUCTION_BACKEND_URL,
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+      ],
+      customGateProvider: typeof global.__myraaCustomGateProvider === 'function' ? global.__myraaCustomGateProvider : undefined,
+    })
+  );
 
   // Floating companion window controls
   ipcMain.on('floating:open', () => createFloatingWindow());
@@ -1025,3 +1129,10 @@ app.on('will-quit', () => {
 });
 
 process.on('exit', stopAllProcesses);
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    setupIpcHandlers,
+    executeToolHandler,
+  };
+}

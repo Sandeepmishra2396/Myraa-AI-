@@ -11,9 +11,11 @@
 
 import type { AgentRole } from "../multiagent/MultiAgentTypes.ts";
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
 } from "./KnowledgeGraphTypes.ts";
+import { isNodeAccessibleInScope } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeEdgeStore, knowledgeEdgeStore } from "./KnowledgeEdgeStore.ts";
 import { KnowledgeGraphQueryEngine, knowledgeGraphQueryEngine } from "./KnowledgeGraphQueryEngine.ts";
@@ -51,7 +53,8 @@ export class KnowledgeGraphAgentBridge {
   public getScopedAgentContext(
     role: AgentRole,
     goal: string,
-    projectName?: string
+    projectName?: string,
+    scope?: GraphAccessScope,
   ): AgentGraphContextView {
     // Security check: Executor cannot use graph data as permission
     if (role === "executor") {
@@ -64,24 +67,31 @@ export class KnowledgeGraphAgentBridge {
       };
     }
 
+    const effectiveScope: GraphAccessScope | undefined =
+      scope || (projectName ? { projectId: projectName } : undefined);
+
     let relevantNodes: KnowledgeNode[] = [];
     let relevantEdges: KnowledgeEdge[] = [];
     let summary = "";
 
     switch (role) {
       case "planner": {
-        // Planner: inspect projects, features, and dependencies
+        // Planner: inspect projects, features, and dependencies within scope
         const proj = projectName
-          ? this._nodeStore.findByCanonicalName(projectName)[0]
-          : this._nodeStore.findByType("PROJECT")[0];
+          ? this._nodeStore
+              .findByCanonicalName(projectName)
+              .find((n) => isNodeAccessibleInScope(n, effectiveScope))
+          : this._nodeStore.findByTypeInScope("PROJECT", effectiveScope)[0];
 
         if (proj) {
           relevantNodes.push(proj);
           const outgoing = this._edgeStore.getOutgoingEdges(proj.id, "ACTIVE");
-          relevantEdges.push(...outgoing);
           for (const e of outgoing) {
             const tgt = this._nodeStore.getNode(e.targetNodeId);
-            if (tgt) relevantNodes.push(tgt);
+            if (tgt && isNodeAccessibleInScope(tgt, effectiveScope)) {
+              relevantEdges.push(e);
+              relevantNodes.push(tgt);
+            }
           }
         }
         summary = `Project topology for ${proj?.canonicalName || "system"}: ${relevantNodes.length} nodes connected.`;
@@ -90,8 +100,8 @@ export class KnowledgeGraphAgentBridge {
 
       case "researcher": {
         // Researcher: inspect official sources, claims, and documented technologies
-        const sources = this._nodeStore.findByType("SOURCE");
-        const claims = this._nodeStore.findByType("RESEARCH_CLAIM");
+        const sources = this._nodeStore.findByTypeInScope("SOURCE", effectiveScope);
+        const claims = this._nodeStore.findByTypeInScope("RESEARCH_CLAIM", effectiveScope);
         relevantNodes.push(...sources.slice(0, 5), ...claims.slice(0, 10));
         summary = `Knowledge base contains ${sources.length} sources and ${claims.length} claims.`;
         break;
@@ -99,8 +109,8 @@ export class KnowledgeGraphAgentBridge {
 
       case "coder": {
         // Coder: inspect code files, issues, and technologies
-        const files = this._nodeStore.findByType("CODE_FILE");
-        const issues = this._nodeStore.findByType("ISSUE");
+        const files = this._nodeStore.findByTypeInScope("CODE_FILE", effectiveScope);
+        const issues = this._nodeStore.findByTypeInScope("ISSUE", effectiveScope);
         relevantNodes.push(...files.slice(0, 10), ...issues.slice(0, 5));
         summary = `Identified ${files.length} related files and ${issues.length} active issues.`;
         break;
@@ -108,7 +118,7 @@ export class KnowledgeGraphAgentBridge {
 
       case "critic": {
         // Critic: inspect provenance of existing decisions and claims
-        const decisions = this._nodeStore.findByType("DECISION");
+        const decisions = this._nodeStore.findByTypeInScope("DECISION", effectiveScope);
         relevantNodes.push(...decisions.slice(0, 5));
         summary = `Critic reviewing ${decisions.length} recorded decisions and relationship provenances.`;
         break;
@@ -116,7 +126,9 @@ export class KnowledgeGraphAgentBridge {
 
       case "verifier": {
         // Verifier: inspect verified vs unverified relationships
-        const unverified = this._edgeStore.getAllEdges().filter((e) => e.confidence < 0.6);
+        const unverified = this._edgeStore
+          .getAllEdges(effectiveScope, (id) => this._nodeStore.getNode(id))
+          .filter((e) => e.confidence < 0.6);
         relevantEdges.push(...unverified.slice(0, 5));
         summary = `Verifier inspecting graph integrity. ${unverified.length} low-confidence edges flagged.`;
         break;

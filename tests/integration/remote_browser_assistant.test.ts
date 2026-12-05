@@ -657,7 +657,8 @@ describe("Phase 20 — Browser Assistant", () => {
     });
 
     it("9.4 ToolOrchestrator forwards browser tools to client in remote session", async () => {
-      desktopSecurityGate.verifyPasscode("Mummy Ka Beta");
+      desktopSecurityGate.setPasscode("test-remote-passcode");
+      desktopSecurityGate.verifyPasscode("test-remote-passcode");
       try {
         const clientMessages: any[] = [];
         const sendToClient = (msg: any) => clientMessages.push(msg);

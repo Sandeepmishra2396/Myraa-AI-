@@ -8,11 +8,18 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeNodeType,
+  KnowledgeProvenance,
   KnowledgeStatus,
 } from "./KnowledgeGraphTypes.ts";
+import {
+  DEFAULT_GRAPH_OWNER,
+  isNodeAccessibleInScope,
+} from "./KnowledgeGraphTypes.ts";
 import { multiAgentContextManager } from "../multiagent/MultiAgentContextManager.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
 
 export class KnowledgeNodeStore {
   private _nodes: Map<string, KnowledgeNode> = new Map();
@@ -46,24 +53,61 @@ export class KnowledgeNodeStore {
    */
   private _sanitizeAttributes(attrs: Record<string, unknown>): Record<string, unknown> {
     const serialized = JSON.stringify(attrs);
-    const redacted = multiAgentContextManager.redactSecrets(serialized);
+    const firstPass = multiAgentContextManager.redactSecrets(serialized);
     try {
-      return JSON.parse(redacted);
+      const parsed = JSON.parse(firstPass);
+      return outputDataFirewall.sanitizeResult(parsed, { toolName: "KnowledgeNodeStore.attributes" }).sanitized;
     } catch {
       return {};
     }
+  }
+
+  private _sanitizeProvenance(provenance: KnowledgeProvenance[]): KnowledgeProvenance[] {
+    return (provenance || []).map((p) => {
+      const safeSource =
+        typeof p.source === "string"
+          ? outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(p.source)).sanitized
+          : "";
+      const safeEvidence =
+        typeof p.supportingEvidence === "string"
+          ? outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(p.supportingEvidence)).sanitized
+          : undefined;
+      const safeMeta = p.metadata
+        ? outputDataFirewall.sanitizeResult(p.metadata, { toolName: "KnowledgeNodeStore.provenance" }).sanitized
+        : undefined;
+      return {
+        ...p,
+        source: safeSource,
+        ...(safeEvidence !== undefined ? { supportingEvidence: safeEvidence } : {}),
+        ...(safeMeta !== undefined ? { metadata: safeMeta } : {}),
+      };
+    });
   }
 
   /**
    * Adds a new node to the store and updates all indexes.
    */
   public addNode(node: KnowledgeNode): KnowledgeNode {
-    // Redact secrets in attributes
+    // Redact secrets across canonicalName, aliases, attributes, and provenance
     const cleanAttributes = this._sanitizeAttributes(node.attributes || {});
+    const cleanName = outputDataFirewall.sanitizeResult(
+      multiAgentContextManager.redactSecrets(node.canonicalName || ""),
+    ).sanitized;
+    const cleanAliases = (node.aliases || []).map(
+      (a) => outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(a.trim())).sanitized,
+    );
+    const cleanProvenance = this._sanitizeProvenance(node.provenance || []);
+    const ownerId = (node.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = node.projectId?.trim() || undefined;
+
     const cleanNode: KnowledgeNode = {
       ...node,
+      canonicalName: cleanName,
       attributes: cleanAttributes,
-      aliases: (node.aliases || []).map((a) => a.trim()),
+      aliases: cleanAliases,
+      provenance: cleanProvenance,
+      ownerId,
+      ...(projectId ? { projectId } : {}),
     };
 
     this._nodes.set(cleanNode.id, cleanNode);
@@ -76,6 +120,17 @@ export class KnowledgeNodeStore {
    */
   public getNode(id: string): KnowledgeNode | undefined {
     return this._nodes.get(id);
+  }
+
+  /**
+   * Retrieves a node by ID only if accessible within caller's isolation scope.
+   */
+  public getNodeInScope(id: string, scope?: GraphAccessScope): KnowledgeNode | undefined {
+    const node = this._nodes.get(id);
+    if (!node || !isNodeAccessibleInScope(node, scope)) {
+      return undefined;
+    }
+    return node;
   }
 
   /**
@@ -143,10 +198,25 @@ export class KnowledgeNodeStore {
     const cleanAttributes = updates.attributes
       ? this._sanitizeAttributes({ ...existing.attributes, ...updates.attributes })
       : existing.attributes;
+    const cleanName =
+      updates.canonicalName !== undefined
+        ? outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(updates.canonicalName)).sanitized
+        : existing.canonicalName;
+    const cleanAliases =
+      updates.aliases !== undefined
+        ? updates.aliases.map((a) => outputDataFirewall.sanitizeResult(multiAgentContextManager.redactSecrets(a.trim())).sanitized)
+        : existing.aliases;
+    const cleanProvenance =
+      updates.provenance !== undefined
+        ? this._sanitizeProvenance(updates.provenance)
+        : existing.provenance;
 
     const updatedNode: KnowledgeNode = {
       ...existing,
       ...updates,
+      canonicalName: cleanName,
+      aliases: cleanAliases,
+      provenance: cleanProvenance,
       attributes: cleanAttributes,
       id: existing.id, // ID is immutable
       updatedAt: Date.now(),
@@ -192,10 +262,33 @@ export class KnowledgeNodeStore {
   }
 
   /**
-   * Returns all stored nodes.
+   * Returns all stored nodes (optionally filtered by owner/project scope).
    */
-  public getAllNodes(): KnowledgeNode[] {
-    return Array.from(this._nodes.values());
+  public getAllNodes(scope?: GraphAccessScope): KnowledgeNode[] {
+    const all = Array.from(this._nodes.values());
+    return scope ? all.filter((n) => isNodeAccessibleInScope(n, scope)) : all;
+  }
+
+  /**
+   * Finds nodes by type within an optional access scope.
+   */
+  public findByTypeInScope(type: KnowledgeNodeType, scope?: GraphAccessScope): KnowledgeNode[] {
+    return this.findByType(type).filter((n) => isNodeAccessibleInScope(n, scope));
+  }
+
+  /**
+   * Removes only nodes belonging to a specific scope (used for multi-user scoped reset).
+   */
+  public removeNodesInScope(scope: GraphAccessScope): string[] {
+    const removedIds: string[] = [];
+    for (const [id, node] of this._nodes.entries()) {
+      if (isNodeAccessibleInScope(node, scope)) {
+        this._deindexNode(node);
+        this._nodes.delete(id);
+        removedIds.push(id);
+      }
+    }
+    return removedIds;
   }
 
   /**

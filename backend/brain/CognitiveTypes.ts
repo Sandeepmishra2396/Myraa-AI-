@@ -120,6 +120,9 @@ export interface CognitiveMemory {
 
   /** Raw utterance or trigger that originally created this memory */
   rawSignal?: string;
+
+  /** Authenticated owner identity ID when scoped per user/operator */
+  ownerId?: string;
 }
 
 /**
@@ -178,6 +181,7 @@ export interface CommandPatternRecord {
   firstSeenAt: string;
   lastExecutedAt: string;
   contextHints?: Record<string, any>;
+  ownerId?: string;
 }
 
 /**

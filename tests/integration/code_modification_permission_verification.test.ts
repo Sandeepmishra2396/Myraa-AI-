@@ -78,8 +78,9 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
       expect(decision.decision).toBe("ALLOW");
     });
 
-    it("pre-authorizes modifyFile and writeCodeFile when Desktop Security Gate is UNLOCKED ('Mummy Ka Beta')", async () => {
-      desktopSecurityGate.verifyPasscode("Mummy Ka Beta", "local_operator");
+    it("pre-authorizes modifyFile and writeCodeFile when Desktop Security Gate is UNLOCKED", async () => {
+      desktopSecurityGate.setPasscode("test-code-mod-passcode");
+      desktopSecurityGate.verifyPasscode("test-code-mod-passcode", "local_operator");
       expect(desktopSecurityGate.isUnlocked()).toBe(true);
 
       const modifyDecision = await securityPolicyEngine.evaluateRequest(
@@ -100,7 +101,8 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
     });
 
     it("pre-authorizes executeTaskPlan and planTask when Desktop Security Gate is UNLOCKED", async () => {
-      desktopSecurityGate.verifyPasscode("Mummy Ka Beta", "local_operator");
+      desktopSecurityGate.setPasscode("test-code-mod-passcode");
+      desktopSecurityGate.verifyPasscode("test-code-mod-passcode", "local_operator");
       expect(desktopSecurityGate.isUnlocked()).toBe(true);
 
       const execDecision = await securityPolicyEngine.evaluateRequest(
@@ -198,7 +200,8 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
 
   describe("6. Package Installation & Shell Command Permission Flow (pip install, etc.)", () => {
     it("allows pip install directly when Desktop Security Gate is unlocked", async () => {
-      desktopSecurityGate.verifyPasscode("Mummy Ka Beta");
+      desktopSecurityGate.setPasscode("test-code-mod-passcode");
+      desktopSecurityGate.verifyPasscode("test-code-mod-passcode");
       const decision = await securityPolicyEngine.evaluateRequest(
         "runShellCommand",
         { command: "pip install pygame" },

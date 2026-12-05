@@ -22,27 +22,52 @@ from typing import Any, Dict, List, Optional
 
 from .registry import ToolError, register
 
-HOME = Path(os.path.expanduser("~"))
+HOME = Path(os.path.expanduser("~")).resolve()
 
-# Roots under which file operations are freely permitted.
-SAFE_ROOTS: List[Path] = [
-    HOME,
-    HOME / "Desktop",
-    HOME / "Documents",
-    HOME / "Downloads",
-    HOME / "Pictures",
-    HOME / "Music",
-    HOME / "Videos",
-    Path(os.getcwd()),  # project root
-]
+# Dynamic registry for explicitly approved workspace directories
+_EXTRA_SAFE_ROOTS: List[Path] = []
 
-# On Windows, add all system drive roots (C:\, D:\, E:\, etc.) to SAFE_ROOTS
-if platform.system() == "Windows":
-    import string
-    for _letter in string.ascii_uppercase:
-        _d = Path(f"{_letter}:\\")
-        if _d.exists():
-            SAFE_ROOTS.append(_d)
+
+def register_safe_root(p: str | Path) -> None:
+    try:
+        rp = Path(p).resolve()
+        if rp not in _EXTRA_SAFE_ROOTS:
+            _EXTRA_SAFE_ROOTS.append(rp)
+    except Exception:
+        pass
+
+
+def unregister_safe_root(p: str | Path) -> None:
+    try:
+        rp = Path(p).resolve()
+        if rp in _EXTRA_SAFE_ROOTS:
+            _EXTRA_SAFE_ROOTS.remove(rp)
+    except Exception:
+        pass
+
+
+def clear_dynamic_safe_roots() -> None:
+    _EXTRA_SAFE_ROOTS.clear()
+
+
+def get_safe_roots() -> List[Path]:
+    """Returns the authoritative list of approved filesystem roots."""
+    roots = [
+        (HOME / "Desktop").resolve(),
+        (HOME / "Documents").resolve(),
+        (HOME / "Downloads").resolve(),
+        Path(os.getcwd()).resolve(),
+    ]
+    daily_coding = Path("D:/Daily New Coding Game").resolve()
+    if daily_coding.exists() and daily_coding not in roots:
+        roots.append(daily_coding)
+    for r in _EXTRA_SAFE_ROOTS:
+        if r not in roots:
+            roots.append(r)
+    return roots
+
+
+SAFE_ROOTS: List[Path] = get_safe_roots()
 
 # Friendly folder aliases -> resolved path.
 FOLDER_ALIASES: Dict[str, Path] = {
@@ -53,7 +78,6 @@ FOLDER_ALIASES: Dict[str, Path] = {
     "photos": HOME / "Pictures",
     "music": HOME / "Music",
     "videos": HOME / "Videos",
-    "home": HOME,
     "this pc": Path(os.environ.get("SystemDrive", "C:") + "\\"),
     "my computer": Path(os.environ.get("SystemDrive", "C:") + "\\"),
     "file manager": Path(os.environ.get("SystemDrive", "C:") + "\\"),
@@ -62,31 +86,16 @@ FOLDER_ALIASES: Dict[str, Path] = {
     "explorer": Path(os.environ.get("SystemDrive", "C:") + "\\"),
     "files": Path(os.environ.get("SystemDrive", "C:") + "\\"),
     "windows explorer": Path(os.environ.get("SystemDrive", "C:") + "\\"),
-    "c drive": Path("C:\\"),
-    "c:": Path("C:\\"),
-    "c": Path("C:\\"),
-    "d drive": Path("D:\\"),
-    "d:": Path("D:\\"),
-    "d": Path("D:\\"),
-    "e drive": Path("E:\\"),
-    "e:": Path("E:\\"),
-    "e": Path("E:\\"),
 }
-
-if platform.system() == "Windows":
-    import string
-    for _ch in string.ascii_lowercase:
-        _d_root = Path(f"{_ch.upper()}:\\")
-        if _d_root.exists():
-            FOLDER_ALIASES[f"{_ch} drive"] = _d_root
-            FOLDER_ALIASES[f"{_ch}:"] = _d_root
-            FOLDER_ALIASES[_ch] = _d_root
 
 
 def _resolve_folder(name_or_path: Optional[str]) -> Path:
     if not name_or_path:
         raise ToolError("Parameter 'path' or 'name' is required.")
     raw = str(name_or_path).strip()
+    if raw.startswith(("\\\\", "//")):
+        raise ToolError("Access denied: UNC and network paths are not permitted.")
+
     key = raw.lower().rstrip("/\\")
     if key in FOLDER_ALIASES:
         return FOLDER_ALIASES[key]
@@ -95,7 +104,7 @@ def _resolve_folder(name_or_path: Optional[str]) -> Path:
     p = Path(expanded)
 
     # 1. Absolute path or drive path (e.g. "D:\QYROX", "D:/QYROX", "D:", "D:\")
-    if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":") or raw.startswith(("\\\\", "//")):
+    if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":"):
         if len(raw) == 2 and raw[1] == ":":
             p = Path(f"{raw}\\")
         resolved = p.resolve()
@@ -121,27 +130,16 @@ def _resolve_folder(name_or_path: Optional[str]) -> Path:
     if cwd_candidate.exists():
         return cwd_candidate
 
-    # 3. Check common user folders
-    for base in [HOME / "Desktop", HOME / "Documents", HOME / "Downloads", HOME]:
+    # 3. Check approved safe roots
+    for base in get_safe_roots():
         candidate = (base / p).resolve()
         if candidate.exists():
             return candidate
 
-    # 4. Check all drive roots (e.g. D:\<name>, C:\<name>, E:\<name>)
-    if platform.system() == "Windows":
-        import string
-        for ch in string.ascii_uppercase:
-            drive_root = Path(f"{ch}:\\")
-            if drive_root.exists():
-                candidate = (drive_root / p).resolve()
-                if candidate.exists():
-                    return candidate
-
-    # 5. Case-insensitive and substring search across drive roots & user folders
+    # 4. Search across approved safe roots only
     target_name = p.name.lower()
     target_norm = target_name.replace(" ", "").replace("_", "").replace("-", "")
-    search_roots = [Path("D:\\"), HOME / "Desktop", HOME / "Documents", HOME / "Downloads", Path("C:\\")]
-    for s_root in search_roots:
+    for s_root in get_safe_roots():
         try:
             if s_root.exists():
                 for entry in s_root.iterdir():
@@ -160,16 +158,18 @@ def _resolve_file(path_or_name: Optional[str], *, must_exist: bool = False) -> P
     if not path_or_name:
         raise ToolError("Parameter 'path' or 'name' is required.")
     raw = str(path_or_name).strip()
+    if raw.startswith(("\\\\", "//")):
+        raise ToolError("Access denied: UNC and network paths are not permitted.")
+
     expanded = os.path.expandvars(os.path.expanduser(raw))
     p = Path(expanded)
 
     # 1. Absolute path or drive path
-    if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":") or raw.startswith(("\\\\", "//")):
+    if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":"):
         resolved = p.resolve()
         if resolved.exists():
             return resolved
         # If parent folder doesn't exist, try resolving parent folder via fuzzy matching
-        # e.g. parent "D:\coding game" -> resolves to "D:\Daily New Coding Game"
         if not resolved.parent.exists():
             resolved_parent = _resolve_folder(str(resolved.parent))
             candidate = (resolved_parent / resolved.name).resolve()
@@ -184,27 +184,16 @@ def _resolve_file(path_or_name: Optional[str], *, must_exist: bool = False) -> P
     if cwd_candidate.exists():
         return cwd_candidate
 
-    # 3. Check common user folders
-    for base in [HOME / "Desktop", HOME / "Documents", HOME / "Downloads", HOME]:
+    # 3. Check approved safe roots
+    for base in get_safe_roots():
         candidate = (base / p).resolve()
         if candidate.exists():
             return candidate
 
-    # 4. Check all drive roots (e.g. D:\<name>, C:\<name>, E:\<name>)
-    if platform.system() == "Windows":
-        import string
-        for ch in string.ascii_uppercase:
-            drive_root = Path(f"{ch}:\\")
-            if drive_root.exists():
-                candidate = (drive_root / p).resolve()
-                if candidate.exists():
-                    return candidate
-
-    # 5. Search for matching file
+    # 4. Search for matching file within approved safe roots only
     if must_exist:
         fname_lower = p.name.lower()
-        search_dirs = [HOME / "Desktop", HOME / "Documents", HOME / "Downloads", Path("D:\\"), Path(os.getcwd())]
-        for s_dir in search_dirs:
+        for s_dir in get_safe_roots():
             try:
                 if s_dir.exists():
                     for entry in s_dir.iterdir():
@@ -217,51 +206,94 @@ def _resolve_file(path_or_name: Optional[str], *, must_exist: bool = False) -> P
     return cwd_candidate
 
 
-def _ensure_safe(p: Path, allow_anywhere: bool = False) -> None:
-    if allow_anywhere:
-        return
-    try:
-        p_resolved = p.resolve()
-    except Exception:
-        p_resolved = p
+def _ensure_safe(p: Path) -> None:
+    raw_str = str(p).strip()
+    # 1. Block UNC and network paths
+    if raw_str.startswith(("\\\\", "//")):
+        raise ToolError("Access denied: UNC and network paths are not permitted.")
 
-    # System-critical directories to protect from accidental tampering
-    critical_blocked = [
-        os.environ.get("SystemRoot", "C:\\Windows").lower(),
-        os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32").lower(),
-        "c:\\windows",
-        "c:\\program files\\windows",
-    ]
+    # 2. Block directory traversal sequences in path components
+    for part in p.parts:
+        if part in ("..", "..."):
+            raise ToolError("Access denied: Directory traversal (..) detected in path.")
+
+    try:
+        p_resolved = p.resolve(strict=False)
+    except Exception:
+        p_resolved = p.absolute()
+
+    # 3. Block direct Windows drive root access (e.g. C:\ or D:\)
+    if platform.system() == "Windows":
+        drv = p_resolved.drive
+        if drv and str(p_resolved).rstrip("/\\").lower() == drv.lower():
+            raise ToolError(f"Access denied: Direct drive root access to '{drv}' is not permitted.")
+
     p_lower = str(p_resolved).lower()
+
+    # 4. Block protected system folders
+    critical_blocked = [
+        os.environ.get("SystemRoot", "c:\\windows").lower(),
+        os.path.join(os.environ.get("SystemRoot", "c:\\windows"), "system32").lower(),
+        os.path.join(os.environ.get("SystemRoot", "c:\\windows"), "syswow64").lower(),
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "system volume information",
+        "$recycle.bin",
+    ]
     for cb in critical_blocked:
-        if p_lower == cb or p_lower.startswith(cb + os.sep):
+        if p_lower == cb or p_lower.startswith(cb + os.sep) or (os.sep + cb + os.sep) in (os.sep + p_lower + os.sep):
             raise ToolError(f"Access denied: Path '{p}' is inside a protected Windows system folder.")
 
-    # All Windows system drives and safe folders are permitted
-    for root in SAFE_ROOTS:
+    # 5. Block protected credentials, secrets, and private keys
+    import re
+    blocked_patterns = [
+        r"[\\/]\.ssh($|[\\/])",
+        r"[\\/]id_rsa($|\.)",
+        r"[\\/]id_ed25519($|\.)",
+        r"[\\/]id_ecdsa($|\.)",
+        r"[\\/]id_dsa($|\.)",
+        r"[\\/]known_hosts($|\.)",
+        r"[\\/]authorized_keys($|\.)",
+        r"[\\/]\.aws($|[\\/])",
+        r"[\\/]\.azure($|[\\/])",
+        r"[\\/]\.config[\\/]gcloud($|[\\/])",
+        r"[\\/]\.gnupg($|[\\/])",
+        r"google[\\/]chrome[\\/]user data",
+        r"mozilla[\\/]firefox",
+        r"\.env(\..+)?$",
+        r"secrets?\.json$",
+        r"credentials?\.json$",
+        r"[\\/]sam$",
+        r"[\\/]ntds\.dit$",
+    ]
+    for pat in blocked_patterns:
+        if re.search(pat, p_lower):
+            raise ToolError(f"Access denied: Path '{p}' matches a protected secret or credential pattern.")
+
+    # 6. Check containment within approved safe roots
+    safe_roots = get_safe_roots()
+    is_safe = False
+    for root in safe_roots:
         try:
             r_resolved = root.resolve()
             if p_resolved == r_resolved:
-                return
+                is_safe = True
+                break
             if hasattr(p_resolved, "is_relative_to") and p_resolved.is_relative_to(r_resolved):
-                return
+                is_safe = True
+                break
             r_str = str(r_resolved).rstrip(os.sep)
-            p_str = str(p_resolved)
-            if p_str == r_str or p_str.startswith(r_str + os.sep):
-                return
+            if p_lower.startswith(r_str.lower() + os.sep):
+                is_safe = True
+                break
         except Exception:
             continue
 
-    # Fallback for any existing Windows drive (C:, D:, E:, etc.)
-    if platform.system() == "Windows":
-        drv = p_resolved.drive
-        if drv and Path(f"{drv}\\").exists():
-            return
-
-    raise ToolError(
-        f"Path '{p}' is outside MYRAA's safe folders. "
-        f"Pass allow_anywhere=true only if you really mean it."
-    )
+    if not is_safe:
+        raise ToolError(
+            f"Access denied: Path '{p}' is outside MYRAA's authorized workspace roots."
+        )
 
 
 @register("modifyFile")
@@ -360,6 +392,20 @@ def delete_file(args: Dict[str, Any]) -> Dict[str, Any]:
     p = _resolve_file(path, must_exist=True)
     _ensure_safe(p)
 
+    # SEC-03 safety guard: never allow deleting any registered safe root itself
+    p_resolved = p.resolve()
+    for root in get_safe_roots():
+        is_same = False
+        try:
+            r_res = root.resolve()
+            is_same = (str(p_resolved).rstrip("/\\").lower() == str(r_res).rstrip("/\\").lower()) or (
+                p_resolved.exists() and r_res.exists() and os.path.samefile(p_resolved, r_res)
+            )
+        except Exception:
+            continue
+        if is_same:
+            raise ToolError(f"Access denied: Deleting authorized safe root directory '{p}' is strictly prohibited.")
+
     if permanent:
         if p.is_dir():
             import shutil
@@ -424,41 +470,43 @@ def open_folder(args: Dict[str, Any]) -> Dict[str, Any]:
                 subprocess.Popen([explorer_exe], close_fds=True)
             else:
                 subprocess.Popen("explorer", shell=True, close_fds=True)
-            import time
-            time.sleep(0.3)
             try:
-                from .tools_windows import force_bring_to_foreground
-                force_bring_to_foreground("File Explorer")
+                from .tools_windows import wait_and_bring_to_foreground
+                wait_and_bring_to_foreground(target=["File Explorer", "This PC", "Explorer"], timeout_sec=2.5)
             except Exception:
                 pass
             return {"result": "Opened File Explorer.", "path": "explorer", "verified": True}
 
     folder = _resolve_folder(raw_target)
-    _ensure_safe(folder, allow_anywhere=True)
+    _ensure_safe(folder)
     if not folder.exists():
         raise ToolError(f"Folder does not exist: {folder}")
     # Explorer on Windows, open elsewhere.
     if platform.system() == "Windows":
         if folder.is_file():
             os.startfile(str(folder))
-            import time
-            time.sleep(0.3)
             try:
-                from .tools_windows import force_bring_to_foreground
-                force_bring_to_foreground(folder.stem)
+                from .tools_windows import wait_and_bring_to_foreground
+                wait_and_bring_to_foreground(target=[folder.name, folder.stem], timeout_sec=2.5)
             except Exception:
                 pass
             return {"result": f"Opened file: {folder}", "path": str(folder)}
         else:
             subprocess.Popen(f'explorer "{folder}"', shell=True, close_fds=True)
-            import time
-            time.sleep(0.35)
             try:
-                from .tools_windows import force_bring_to_foreground
-                # Target window title will match folder.name, folder path, or File Explorer
-                if not force_bring_to_foreground(folder.name):
-                    if not force_bring_to_foreground(str(folder)):
-                        force_bring_to_foreground("File Explorer")
+                from .tools_windows import wait_and_bring_to_foreground
+                drive, _ = os.path.splitdrive(str(folder))
+                search_targets = []
+                if folder.name:
+                    search_targets.append(folder.name)
+                if folder.stem:
+                    search_targets.append(folder.stem)
+                if drive:
+                    search_targets.append(f"({drive})")
+                    search_targets.append(drive)
+                search_targets.append(str(folder))
+                search_targets.append("File Explorer")
+                wait_and_bring_to_foreground(target=search_targets, folder_path=str(folder), timeout_sec=2.5)
             except Exception:
                 pass
             return {"result": f"Opened folder: {folder}", "path": str(folder)}
@@ -473,9 +521,14 @@ def open_folder(args: Dict[str, Any]) -> Dict[str, Any]:
 def open_file(args: Dict[str, Any]) -> Dict[str, Any]:
     raw_target = args.get("path") or args.get("name") or args.get("file")
     p = _resolve_file(raw_target, must_exist=True)
-    _ensure_safe(p, allow_anywhere=True)
+    _ensure_safe(p)
     if platform.system() == "Windows":
         os.startfile(str(p))
+        try:
+            from .tools_windows import wait_and_bring_to_foreground
+            wait_and_bring_to_foreground(target=[p.name, p.stem], timeout_sec=2.5)
+        except Exception:
+            pass
     elif platform.system() == "Darwin":
         subprocess.Popen(["open", str(p)], close_fds=True)
     else:
@@ -487,7 +540,7 @@ def open_file(args: Dict[str, Any]) -> Dict[str, Any]:
 def list_files(args: Dict[str, Any]) -> Dict[str, Any]:
     raw_target = args.get("path") or args.get("name")
     folder = _resolve_folder(raw_target)
-    _ensure_safe(folder, allow_anywhere=True)
+    _ensure_safe(folder)
     if not folder.exists():
         raise ToolError(f"Folder does not exist: {folder}")
     pattern = args.get("pattern") or "*"
@@ -513,9 +566,9 @@ def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
       extension="py"                          -> same as name="*.py"
       name="report*" under "Desktop"
     """
-    raw_folder = args.get("path") or args.get("folder") or args.get("under") or "home"
+    raw_folder = args.get("path") or args.get("folder") or args.get("under") or "."
     folder = _resolve_folder(raw_folder)
-    _ensure_safe(folder, allow_anywhere=True)
+    _ensure_safe(folder)
     name = args.get("name") or args.get("pattern")
     extension = args.get("extension")
     limit = int(args.get("limit", 100))

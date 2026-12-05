@@ -8,7 +8,22 @@
  *   4. ProductionControlHubModal (Unified live interactive modal backed by /api/ux/* for Desktop & Mobile)
  */
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, lazy, Suspense } from "react";
+// Phase 12.6: Lazy-load MemoryApprovalDashboard to avoid circular dep with heavy imports
+const MemoryApprovalDashboard = lazy(() =>
+  import("../memory/MemoryApprovalDashboard").then((m) => ({ default: m.MemoryApprovalDashboard }))
+);
+import {
+  getAccessToken,
+  getDeviceToken,
+  getRefreshToken,
+  loadSessionMetadata,
+} from "../../lib/secureTokenStore";
+import {
+  getAccessTokenExpiryInfo,
+  refreshRemoteSession,
+  type StoredRemoteSession,
+} from "../../lib/remoteAuth";
 import type {
   DesktopProductionUxView,
   MobilePermissionKey,
@@ -17,6 +32,134 @@ import type {
   UxActionableError,
   UxTargetSelectorOption,
 } from "../../../backend/device/ProductionUxController";
+
+const UX_SECURITY_ACTION_PREFIX = "/api/ux/security/";
+
+export function isProtectedUxSecurityAction(url: string): boolean {
+  try {
+    const pathname = url.startsWith("/") ? url : new URL(url, "http://localhost").pathname;
+    return pathname.startsWith(UX_SECURITY_ACTION_PREFIX);
+  } catch {
+    return url.startsWith(UX_SECURITY_ACTION_PREFIX);
+  }
+}
+
+/**
+ * Resolves verified in-memory operator or paired-device Bearer authentication headers
+ * for Production Control Hub actions without falling back to localStorage secrets.
+ */
+export function buildProductionUxAuthHeaders(
+  explicitAuthHeaders?: Record<string, string>,
+): Record<string, string> {
+  if (explicitAuthHeaders) {
+    const authVal = explicitAuthHeaders.Authorization || explicitAuthHeaders.authorization;
+    if (typeof authVal === "string" && /^Bearer\s+\S+/i.test(authVal.trim())) {
+      return { Authorization: authVal.trim() };
+    }
+  }
+
+  const memAccess = getAccessToken();
+  if (memAccess) {
+    if (!memAccess.startsWith("myraa_at_") || !getAccessTokenExpiryInfo(memAccess).isExpired) {
+      return { Authorization: `Bearer ${memAccess}` };
+    }
+  }
+
+  const memDevice = getDeviceToken();
+  if (memDevice) {
+    return { Authorization: `Bearer ${memDevice}` };
+  }
+
+  return {};
+}
+
+/**
+ * Ensures valid operator authentication headers, refreshing an expiring/expired
+ * session when refresh or device credentials exist in memory.
+ */
+export async function ensureProductionUxAuthHeaders(
+  explicitAuthHeaders?: Record<string, string>,
+): Promise<Record<string, string>> {
+  const immediate = buildProductionUxAuthHeaders(explicitAuthHeaders);
+  if (immediate.Authorization) {
+    return immediate;
+  }
+
+  const refresh = getRefreshToken();
+  const deviceTok = getDeviceToken();
+  if (!refresh && !deviceTok) {
+    return {};
+  }
+
+  const meta = loadSessionMetadata();
+  const session: StoredRemoteSession = {
+    deviceId: meta?.deviceId || "desktop_local",
+    deviceName: meta?.deviceName || "Operator Session",
+    role: (meta?.role as StoredRemoteSession["role"]) || "standard",
+    pairedAt: meta?.pairedAt || Date.now(),
+    token: deviceTok || "",
+    refreshToken: refresh || undefined,
+    accessToken: getAccessToken() || undefined,
+  };
+
+  const refreshed = await refreshRemoteSession(session);
+  if (refreshed.success && refreshed.session?.accessToken) {
+    return { Authorization: `Bearer ${refreshed.session.accessToken}` };
+  }
+
+  return deviceTok ? { Authorization: `Bearer ${deviceTok}` } : {};
+}
+
+export interface ProductionUxPostResult {
+  ok: boolean;
+  status: number;
+  data: any;
+  error?: string;
+}
+
+/**
+ * Executes a Production Control Hub POST request with verified in-memory operator credentials.
+ * Security control actions (/api/ux/security/*) fail closed on the client when no valid
+ * operator credential is present, preventing unauthenticated calls.
+ */
+export async function executeProductionUxPost(
+  url: string,
+  body: Record<string, any>,
+  options?: {
+    explicitHeaders?: Record<string, string>;
+    fetchFn?: typeof fetch;
+  },
+): Promise<ProductionUxPostResult> {
+  const authHeaders = await ensureProductionUxAuthHeaders(options?.explicitHeaders);
+
+  if (isProtectedUxSecurityAction(url) && !authHeaders.Authorization) {
+    const msg =
+      "AUTHENTICATION_REQUIRED: Valid operator authentication is required before invoking security controls.";
+    return {
+      ok: false,
+      status: 401,
+      data: { ok: false, error: msg },
+      error: msg,
+    };
+  }
+
+  const doFetch = options?.fetchFn || fetch;
+  const res = await doFetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...authHeaders },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  return {
+    ok: res.ok && data?.ok !== false && data?.success !== false,
+    status: res.status,
+    data,
+    error: !res.ok
+      ? data?.error || data?.errorCode || `Request failed (HTTP ${res.status})`
+      : undefined,
+  };
+}
 
 export interface RemoteBridgeStatusCardProps {
   remoteState: RemoteControlCenterView;
@@ -1018,15 +1161,17 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
 export interface ProductionControlHubModalProps {
   isOpen: boolean;
   onClose: () => void;
-  defaultSurface?: "desktop" | "mobile" | "handoff_security";
+  defaultSurface?: "desktop" | "mobile" | "handoff_security" | "memory_approval";
+  getAuthHeaders?: () => Record<string, string>;
 }
 
 export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps> = ({
   isOpen,
   onClose,
   defaultSurface = "desktop",
+  getAuthHeaders,
 }) => {
-  const [surface, setSurface] = useState<"desktop" | "mobile" | "handoff_security">(defaultSurface);
+  const [surface, setSurface] = useState<"desktop" | "mobile" | "handoff_security" | "memory_approval">(defaultSurface);
   const [uxState, setUxState] = useState<{
     mobile: MobileProductionUxView;
     desktop: DesktopProductionUxView;
@@ -1046,7 +1191,11 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   const fetchUxState = useCallback(async () => {
     try {
       setLoading(true);
-      const res = await fetch("/api/ux/state");
+      const authHeaders = await ensureProductionUxAuthHeaders(getAuthHeaders?.());
+      const res = await fetch("/api/ux/state", {
+        credentials: "same-origin",
+        headers: authHeaders,
+      });
       if (res.ok) {
         const data = await res.json();
         setUxState(data);
@@ -1056,7 +1205,7 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [getAuthHeaders]);
 
   useEffect(() => {
     if (isOpen) {
@@ -1069,17 +1218,16 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   const postUxAction = async (url: string, body: Record<string, any>) => {
     setErrorBanner(null);
     setStatusBanner(null);
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+    const result = await executeProductionUxPost(url, body, {
+      explicitHeaders: getAuthHeaders?.(),
     });
-    const data = await res.json();
+    const data = result.data || {};
     if (data.actionableError) {
       setErrorBanner(data.actionableError);
-    } else if (!res.ok || data.ok === false || data.handoffOutcome?.ok === false) {
+    } else if (!result.ok || data.ok === false || data.handoffOutcome?.ok === false) {
       setStatusBanner(
-        data.error ||
+        result.error ||
+          data.error ||
           data.errorCode ||
           data.handoffOutcome?.message ||
           data.handoffOutcome?.errorCode ||
@@ -1145,6 +1293,18 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
               }`}
             >
               Handoff & Security
+            </button>
+            <button
+              type="button"
+              data-testid="hub-tab-memory-approval"
+              onClick={() => setSurface("memory_approval")}
+              className={`rounded-xl px-3 py-1.5 text-xs font-mono uppercase cursor-pointer border {
+                surface === "memory_approval"
+                  ? "border-purple-500 bg-purple-50 text-purple-800 dark:border-purple-500/60 dark:bg-purple-950/50 dark:text-purple-200 font-semibold"
+                  : "border-slate-200 bg-slate-100 text-slate-600 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
+              }`}
+            >
+              Memory Approvals
             </button>
             <button
               type="button"
@@ -1464,6 +1624,16 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
                   </div>
                 </div>
               </div>
+            )}
+
+            {surface === "memory_approval" && (
+              <Suspense fallback={<div className="py-10 text-center text-xs font-mono text-slate-500 dark:text-slate-400">Loading Memory Approval Dashboard…</div>}>
+                <MemoryApprovalDashboard
+                  getAuthHeaders={getAuthHeaders}
+                  onProposalApproved={() => fetchUxState()}
+                  onClose={onClose}
+                />
+              </Suspense>
             )}
           </div>
         )}

@@ -280,6 +280,8 @@ export interface ConfirmationTokenPayload {
 // ---------------------------------------------------------------------------
 export const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes (short-lived)
 export const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1000; // 2 hours idle timeout (SEC-14)
+export const MAX_SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max lifetime (SEC-14)
 export const STEP_UP_TTL_MS = 3 * 60 * 1000; // 3 minutes challenge code window
 export const STEP_UP_GRACE_MS = 5 * 60 * 1000; // 5 minutes grace period after verification
 export const AUTH_MAX_FAILED_ATTEMPTS = 5;

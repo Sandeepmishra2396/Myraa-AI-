@@ -578,7 +578,7 @@ describe("Phase 17 — MYRAA Intelligence 2.0", () => {
     it("evaluates intent via POST /api/intelligence/evaluate", async () => {
       const res = await fetch(`http://127.0.0.1:${port}/api/intelligence/evaluate`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ input: "Bhai VS Code kholo", contextId: "ctx_http_eval" }),
       });
 
@@ -609,7 +609,9 @@ describe("Phase 17 — MYRAA Intelligence 2.0", () => {
     });
 
     it("lists recent sanitized traces via GET /api/intelligence/traces", async () => {
-      const res = await fetch(`http://127.0.0.1:${port}/api/intelligence/traces?limit=10`);
+      const res = await fetch(`http://127.0.0.1:${port}/api/intelligence/traces?limit=10`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
       expect(res.status).toBe(200);
       const data = await res.json();
       expect(data.ok).toBe(true);

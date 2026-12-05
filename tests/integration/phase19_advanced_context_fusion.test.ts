@@ -500,8 +500,18 @@ describe("Phase 19 — Advanced Context Fusion Engine", () => {
   describe("14. REST Endpoints Integration", () => {
     let server: http.Server | null = null;
     let port = 0;
+    let authToken = "";
 
     beforeEach(async () => {
+      const { identityAuthManager } = await import("../../backend/security/IdentityAuthManager.ts");
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "operator_pc",
+        identityId: "operator_p19",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+      authToken = tokens.accessToken;
+
       const app = createHttpApp();
       server = http.createServer(app);
       await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
@@ -518,7 +528,7 @@ describe("Phase 19 — Advanced Context Fusion Engine", () => {
     it("fuses unified context via POST /api/context/unified", async () => {
       const res = await fetch(`http://127.0.0.1:${port}/api/context/unified`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
           contextId: "ctx_http_unified",
           overrides: { currentFile: "server.ts" },
@@ -537,7 +547,7 @@ describe("Phase 19 — Advanced Context Fusion Engine", () => {
     it("resolves reference via POST /api/context/resolve-reference", async () => {
       const res = await fetch(`http://127.0.0.1:${port}/api/context/resolve-reference`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
           input: "main.py ko improve karo",
           contextId: "ctx_http_ref",
@@ -553,7 +563,9 @@ describe("Phase 19 — Advanced Context Fusion Engine", () => {
     });
 
     it("retrieves provenance trace via GET /api/context/provenance", async () => {
-      const res = await fetch(`http://127.0.0.1:${port}/api/context/provenance?limit=10`);
+      const res = await fetch(`http://127.0.0.1:${port}/api/context/provenance?limit=10`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
       expect(res.status).toBe(200);
       const data = await res.json();
       expect(data.ok).toBe(true);

@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import secrets
 import sys
 import traceback
 from contextlib import asynccontextmanager
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -59,8 +62,6 @@ app = FastAPI(
     description="JARVIS-style desktop automation backend for MYRAA.",
     lifespan=lifespan,
 )
-
-import re
 
 # Strict explicit origin allowlist — NEVER wildcard '*' and NEVER loose wildcard regexes
 ALLOWED_ORIGINS = {
@@ -125,6 +126,71 @@ class ExecuteResponse(BaseModel):
     tool: str
 
 
+def get_expected_auth_token() -> str:
+    """Resolve expected auth token from environment or persistent secret key."""
+    env_token = os.environ.get("MYRAA_AGENT_AUTH_TOKEN") or os.environ.get("SORA_AGENT_AUTH_TOKEN")
+    if env_token and env_token.strip():
+        return env_token.strip()
+
+    data_dir = os.environ.get("MYRAA_DATA_DIR") or os.environ.get("SORA_DATA_DIR") or "data"
+    key_path = Path(data_dir) / "remote_secret.key"
+    if key_path.exists():
+        try:
+            token = key_path.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+        except Exception:
+            pass
+
+    agent_key_path = Path(data_dir) / "agent_auth.key"
+    if agent_key_path.exists():
+        try:
+            token = agent_key_path.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+        except Exception:
+            pass
+
+    try:
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(32)
+        agent_key_path.write_text(token, encoding="utf-8")
+        return token
+    except Exception:
+        if not hasattr(get_expected_auth_token, "_mem_token"):
+            get_expected_auth_token._mem_token = secrets.token_hex(32)
+        return get_expected_auth_token._mem_token
+
+
+def verify_agent_token(authorization: Optional[str] = Header(None)) -> bool:
+    """Enforce Bearer authentication on protected desktop agent endpoints."""
+    if not authorization:
+        log.warning("Blocked unauthenticated desktop agent request: missing Authorization header")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="UNAUTHORIZED: Missing Authorization Bearer token.",
+        )
+
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        log.warning("Blocked desktop agent request: malformed Authorization header")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="UNAUTHORIZED: Authorization header must be in format 'Bearer <token>'.",
+        )
+
+    provided_token = parts[1].strip()
+    expected_token = get_expected_auth_token()
+
+    if not secrets.compare_digest(provided_token, expected_token):
+        log.warning("Blocked desktop agent request: invalid Authorization token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="UNAUTHORIZED: Invalid authorization token.",
+        )
+    return True
+
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {
@@ -136,12 +202,12 @@ def health() -> Dict[str, Any]:
     }
 
 
-@app.get("/tools")
+@app.get("/tools", dependencies=[Depends(verify_agent_token)])
 def list_tools() -> Dict[str, Any]:
     return {"tools": sorted(TOOLS.keys()), "count": len(TOOLS)}
 
 
-@app.post("/execute", response_model=ExecuteResponse)
+@app.post("/execute", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
 def execute(req: ExecuteRequest) -> ExecuteResponse:
     tool = req.tool
     args = req.args or {}
@@ -162,10 +228,11 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
         log.warning("ToolError in %s: %s", tool, e.message)
         return ExecuteResponse(ok=False, error=e.message, tool=tool)
     except Exception as e:  # noqa: BLE001
-        log.error("Unhandled error in %s: %s\n%s", tool, e, traceback.format_exc())
+        sanitized_err = sanitize_diagnostic(str(e))
+        log.error("Unhandled error in %s: %s", tool, sanitized_err)
         return ExecuteResponse(
             ok=False,
-            error=f"Internal error in {tool}: {e}",
+            error=f"Internal error in {tool}: {sanitized_err}",
             tool=tool,
         )
 
@@ -175,18 +242,49 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
         result_text = str(out.get("result", out))
     else:
         result_text = str(out)
-    log.info("DONE tool=%s -> %s", tool, result_text[:160])
+    sanitized_log = sanitize_diagnostic(result_text[:160])
+    log.info("DONE tool=%s -> %s", tool, sanitized_log)
 
     return ExecuteResponse(ok=True, result=out, tool=tool)
 
 
+def sanitize_diagnostic(text: Any) -> str:
+    """Sanitize sensitive paths, tokens, and credentials from diagnostics and logs."""
+    if text is None:
+        return ""
+    s = str(text)
+    # Strip stack trace lines
+    s = re.sub(r'File "[^"]+", line \d+, in [^\n]+', "[internal stack frame]", s)
+    # Strip Windows drive paths
+    s = re.sub(r'[a-zA-Z]:\\(?:[^\s,;"\'<>()]+[/\\])*[^\s,;"\'<>()]+', "[PATH]", s)
+    # Strip Unix paths
+    s = re.sub(r'/(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+', "[PATH]", s)
+    # Strip Myraa / Sora tokens
+    s = re.sub(r'\b(myraa|sora)_(?:at|rf|dt|admin|dev)_[a-zA-Z0-9_-]+', "[REDACTED_TOKEN]", s, flags=re.IGNORECASE)
+    # Strip Google/Gemini API keys
+    s = re.sub(r'AIza[0-9A-Za-z-_]{35}', "[REDACTED_KEY]", s)
+    # Strip Bearer tokens
+    s = re.sub(r'Bearer\s+[A-Za-z0-9._~+/-]+=*', "Bearer [REDACTED]", s, flags=re.IGNORECASE)
+    return s
+
+
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(pass(word|code)?|secret|token|key|cred(ential)?|auth|bearer|pin|cookie|jwt)",
+    re.IGNORECASE,
+)
+
+
 def _short_args(args: Dict[str, Any]) -> str:
-    """Compact, log-safe representation of args (truncate long values)."""
+    """Compact, log-safe representation of args (truncate long values and redact sensitive keys)."""
     parts = []
     for k, v in args.items():
-        s = repr(v)
-        if len(s) > 60:
-            s = s[:60] + "…"
+        if SENSITIVE_KEY_PATTERN.search(k):
+            s = "[REDACTED]"
+        else:
+            s = repr(v)
+            if len(s) > 60:
+                s = s[:60] + "…"
+            s = sanitize_diagnostic(s)
         parts.append(f"{k}={s}")
     return "{" + ", ".join(parts) + "}"
 

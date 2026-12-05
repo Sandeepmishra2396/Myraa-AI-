@@ -10,9 +10,11 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeNodeType,
 } from "./KnowledgeGraphTypes.ts";
+import { isNodeAccessibleInScope } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 
 export interface EntityResolutionResult {
@@ -30,6 +32,7 @@ export interface EntityResolutionContext {
   activeFile?: string;
   activeApp?: string;
   expectedType?: KnowledgeNodeType;
+  scope?: GraphAccessScope;
 }
 
 export class KnowledgeEntityResolver {
@@ -77,7 +80,9 @@ export class KnowledgeEntityResolver {
     const normalizedRaw = this._nodeStore.normalizeName(raw);
 
     // ── 1. Exact Canonical Match ────────────────────────────────────────────
-    const exactCanonical = this._nodeStore.findByCanonicalName(canonical);
+    const exactCanonical = this._nodeStore
+      .findByCanonicalName(canonical)
+      .filter((n) => isNodeAccessibleInScope(n, context?.scope));
     if (exactCanonical.length === 1) {
       return {
         matchedNode: exactCanonical[0],
@@ -116,7 +121,7 @@ export class KnowledgeEntityResolver {
     const aliasMatches = [
       ...this._nodeStore.findByAlias(raw),
       ...this._nodeStore.findByAlias(canonical),
-    ];
+    ].filter((n) => isNodeAccessibleInScope(n, context?.scope));
     const uniqueAliasMatches = Array.from(new Set(aliasMatches));
     if (uniqueAliasMatches.length === 1) {
       return {
@@ -141,7 +146,9 @@ export class KnowledgeEntityResolver {
 
     // ── 3. Pattern / Known Product Variations ───────────────────────────────
     // Check known variations, e.g. "QYROX" vs "Qyrox AI"
-    const allNodes = this._nodeStore.getAllNodes().filter((n) => n.status === "ACTIVE");
+    const allNodes = this._nodeStore
+      .getAllNodes(context?.scope)
+      .filter((n) => n.status === "ACTIVE");
     const patternCandidates = allNodes.filter((node) => {
       if (context?.expectedType && node.type !== context.expectedType) {
         return false;
@@ -183,7 +190,9 @@ export class KnowledgeEntityResolver {
       context?.activeProject &&
       /\b(the project|mera project|this project|project|current project)\b/i.test(raw)
     ) {
-      const projectNode = this._nodeStore.findByCanonicalName(context.activeProject)[0];
+      const projectNode = this._nodeStore
+        .findByCanonicalName(context.activeProject)
+        .find((n) => isNodeAccessibleInScope(n, context?.scope));
       if (projectNode) {
         return {
           matchedNode: projectNode,
@@ -199,7 +208,9 @@ export class KnowledgeEntityResolver {
       context?.activeFile &&
       /\b(the file|meri file|this file|current file)\b/i.test(raw)
     ) {
-      const fileNodes = this._nodeStore.findByCanonicalName(context.activeFile);
+      const fileNodes = this._nodeStore
+        .findByCanonicalName(context.activeFile)
+        .filter((n) => isNodeAccessibleInScope(n, context?.scope));
       if (fileNodes.length > 0) {
         return {
           matchedNode: fileNodes[0],
@@ -254,6 +265,20 @@ export class KnowledgeEntityResolver {
     const sourceNode = this._nodeStore.getNode(sourceNodeId);
     const targetNode = this._nodeStore.getNode(targetNodeId);
     if (!sourceNode || !targetNode) return null;
+
+    // Cross-owner or conflicting explicit project nodes must NEVER be merged
+    const srcOwner = (sourceNode.ownerId || "default").trim();
+    const tgtOwner = (targetNode.ownerId || "default").trim();
+    if (srcOwner !== tgtOwner) {
+      return null;
+    }
+    if (
+      sourceNode.projectId &&
+      targetNode.projectId &&
+      sourceNode.projectId.trim().toLowerCase() !== targetNode.projectId.trim().toLowerCase()
+    ) {
+      return null;
+    }
 
     // Must be of compatible types
     if (sourceNode.type !== targetNode.type) {

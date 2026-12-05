@@ -11,11 +11,18 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
   TraversalOptions,
   TraversalResult,
   TraversalStep,
+} from "./KnowledgeGraphTypes.ts";
+import {
+  DEFAULT_GRAPH_OWNER,
+  getInverseRelationType,
+  isEdgeAccessibleInScope,
+  isNodeAccessibleInScope,
 } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeEdgeStore, knowledgeEdgeStore } from "./KnowledgeEdgeStore.ts";
@@ -35,11 +42,12 @@ export class KnowledgeGraphTraversalEngine {
   }
 
   /**
-   * Traverses the graph from a start node up to a bounded depth.
+   * Traverses the graph from a start node up to a bounded depth, enforcing
+   * caller owner & project isolation boundaries so traversal cannot cross tenants/projects.
    */
   public traverse(options: TraversalOptions): TraversalResult {
     const startNode = this._nodeStore.getNode(options.startNodeId);
-    if (!startNode) {
+    if (!startNode || (options.scope && !isNodeAccessibleInScope(startNode, options.scope))) {
       return {
         startNode: null,
         visitedNodes: [],
@@ -49,6 +57,18 @@ export class KnowledgeGraphTraversalEngine {
         hasCycles: false,
       };
     }
+
+    // Derive implicit isolation boundary from startNode so unscoped traversals never bridge named tenants
+    const startOwner = (startNode.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const effectiveScope: GraphAccessScope = options.scope
+      ? {
+          ...options.scope,
+          projectId: options.scope.projectId || undefined,
+        }
+      : {
+          ownerId: startOwner,
+          includeUnscopedDefault: startOwner === DEFAULT_GRAPH_OWNER,
+        };
 
     const maxDepth = Math.min(
       KnowledgeGraphTraversalEngine.HARD_MAX_DEPTH,
@@ -80,7 +100,7 @@ export class KnowledgeGraphTraversalEngine {
       if (current.depth >= maxDepth) continue;
 
       const currentNode = this._nodeStore.getNode(current.nodeId);
-      if (!currentNode) continue;
+      if (!currentNode || !isNodeAccessibleInScope(currentNode, effectiveScope)) continue;
 
       // Collect candidate edges based on direction
       const candidateEdges: KnowledgeEdge[] = [];
@@ -95,13 +115,26 @@ export class KnowledgeGraphTraversalEngine {
       for (const edge of candidateEdges) {
         if (visitedEdgeIds.has(edge.id)) continue;
 
-        // Filter by relation type if specified
-        if (allowedRelations && !allowedRelations.has(edge.relationType)) continue;
+        // Enforce edge isolation scope
+        if (
+          !isEdgeAccessibleInScope(edge, effectiveScope, (id) => this._nodeStore.getNode(id))
+        ) {
+          continue;
+        }
+
+        // Determine whether edge matches requested direction/relation or its inverse
+        const isOutgoingFromCurr = edge.sourceNodeId === current.nodeId;
+        if (allowedRelations) {
+          const directMatch = allowedRelations.has(edge.relationType);
+          const invType = getInverseRelationType(edge.relationType);
+          const inverseMatch = !isOutgoingFromCurr && invType !== undefined && allowedRelations.has(invType);
+          if (!directMatch && !inverseMatch) continue;
+        }
 
         // Determine the neighbor node ID
-        const neighborId = edge.sourceNodeId === current.nodeId ? edge.targetNodeId : edge.sourceNodeId;
+        const neighborId = isOutgoingFromCurr ? edge.targetNodeId : edge.sourceNodeId;
         const neighborNode = this._nodeStore.getNode(neighborId);
-        if (!neighborNode) continue;
+        if (!neighborNode || !isNodeAccessibleInScope(neighborNode, effectiveScope)) continue;
 
         // Filter by neighbor node type if specified
         if (allowedNodeTypes && !allowedNodeTypes.has(neighborNode.type)) continue;

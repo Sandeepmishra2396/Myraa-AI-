@@ -38,6 +38,7 @@ export const DEFAULT_MONITORED_PATHS: string[] = [
   "backend/security/DataProtectionService.ts",
   "backend/security/ThreatContainmentManager.ts",
   "backend/security/IntegrityMonitor.ts",
+  "backend/security/LlmToolRateLimiter.ts",
   "backend/security/SecurityTypes.ts",
   "backend/security/ToolExecutionFirewall.ts",
   "backend/security/PermissionManager.ts",
@@ -50,6 +51,22 @@ export const DEFAULT_MONITORED_PATHS: string[] = [
   "backend/security/AndroidSecurityManager.ts",
   "backend/security/DesktopSecurityGate.ts",
   "backend/security/index.ts",
+  "backend/security/separation/index.ts",
+  "backend/security/separation/SecurityAuthority.ts",
+  "backend/security/separation/SecurityBoundary.ts",
+  "backend/security/separation/SecurityBoundaryValidator.ts",
+  "backend/security/separation/SecurityDecision.ts",
+  "backend/security/separation/SecurityExecutionAdapter.ts",
+  "backend/security/separation/SecurityIntentTypes.ts",
+  "backend/security/separation/SecurityProposal.ts",
+  "backend/security/separation/SecuritySeparationCoordinator.ts",
+  "backend/remote/EmergencyStopCoordinator.ts",
+  "backend/companion/GoverningMemoryGate.ts",
+  "backend/companion/GoverningMemorySecret.ts",
+  "backend/companion/ApprovalQueueStore.ts",
+  "backend/memory/ApprovedMemoryPersistenceAdapter.ts",
+  "backend/memory/MemoryPersistenceContext.ts",
+  "backend/recovery/RecoveryRiskGate.ts",
   "settings.json",
 ];
 
@@ -389,8 +406,8 @@ export class IntegrityMonitor {
       };
     }
 
-    // 2. Locality or Step-Up Authentication verification
-    if (!context.isLocal && !context.isStepUpAuthenticated && !confirmationToken) {
+    // 2. Locality or Step-Up Authentication verification (BM-AUD-05: require genuine verified step-up)
+    if (!context.isLocal && !context.isStepUpAuthenticated) {
       securityAuditLogger.logEvent({
         eventType: "BASELINE_REJECTED",
         actor: {

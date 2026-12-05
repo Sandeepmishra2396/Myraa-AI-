@@ -16,6 +16,7 @@ import path from "path";
 import { spawn, execSync } from "child_process";
 import * as fs from "fs";
 import { runtimeMetrics } from "../diagnostics/RuntimeObservability.ts";
+import { DATA_DIR, getPersistentServerSecret } from "../server_paths.ts";
 
 // Re-use the shared logger functions injected at startup.
 // We accept them as function references so this module stays side-effect-free
@@ -51,6 +52,19 @@ export function initTaskManagerLoggers(
 export const DESKTOP_AGENT_URL =
   process.env.DESKTOP_AGENT_URL || "http://127.0.0.1:8765";
 export const DESKTOP_AGENT_TIMEOUT = 25_000; // ms
+
+/**
+ * Resolves the authentication bearer token for the desktop agent daemon.
+ */
+export function getDesktopAgentAuthToken(): string {
+  if (process.env.MYRAA_AGENT_AUTH_TOKEN?.trim()) {
+    return process.env.MYRAA_AGENT_AUTH_TOKEN.trim();
+  }
+  if (process.env.SORA_AGENT_AUTH_TOKEN?.trim()) {
+    return process.env.SORA_AGENT_AUTH_TOKEN.trim();
+  }
+  return getPersistentServerSecret();
+}
 
 /**
  * The complete set of tool names routed to the Python desktop agent.
@@ -163,6 +177,11 @@ export function spawnDesktopAgent(): void {
     ...process.env,
     SORA_AGENT_HOST: "127.0.0.1",
     SORA_AGENT_PORT: "8765",
+    MYRAA_AGENT_HOST: "127.0.0.1",
+    MYRAA_AGENT_PORT: "8765",
+    MYRAA_DATA_DIR: DATA_DIR,
+    SORA_DATA_DIR: DATA_DIR,
+    MYRAA_AGENT_AUTH_TOKEN: getDesktopAgentAuthToken(),
     ...(resolvedTesseract ? { TESSERACT_PATH: resolvedTesseract } : {}),
   };
 
@@ -419,7 +438,10 @@ export async function callDesktopAgent(
 
     const res = await fetch(`${DESKTOP_AGENT_URL}/execute`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+      },
       body: JSON.stringify({ tool: effectiveTool, args: effectiveArgs }),
       signal: controller.signal,
     });

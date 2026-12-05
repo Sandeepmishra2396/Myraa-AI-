@@ -50,7 +50,7 @@ const DEFAULTS = {
  * Existing fields are preserved as-is.
  */
 export function migrateRecord(raw: Memory): EnhancedMemory {
-  const r = raw as Partial<EnhancedMemory> & { ownerId?: string };
+  const r = raw as Partial<EnhancedMemory>;
   const record: EnhancedMemory = {
     id: raw.id,
     category: raw.category,
@@ -71,7 +71,61 @@ export function migrateRecord(raw: Memory): EnhancedMemory {
     clientMutationId: r.clientMutationId,
   };
   if (r.ownerId) {
-    (record as any).ownerId = r.ownerId;
+    record.ownerId = r.ownerId;
+  }
+  if (r.projectId) {
+    record.projectId = r.projectId;
+  }
+  if (r.cognitiveMeta) {
+    record.cognitiveMeta = r.cognitiveMeta;
+  }
+  // Phase 13.1 — Structured Knowledge Metadata Preservation
+  if (r.knowledgeType) {
+    record.knowledgeType = r.knowledgeType;
+  }
+  if (typeof r.summary === "string") {
+    record.summary = r.summary;
+  }
+  if (Array.isArray(r.tags)) {
+    record.tags = [...r.tags];
+  }
+  if (
+    typeof r.confidenceScore === "number" &&
+    !Number.isNaN(r.confidenceScore) &&
+    r.confidenceScore >= 0 &&
+    r.confidenceScore <= 1
+  ) {
+    record.confidenceScore = r.confidenceScore;
+  }
+  if (typeof r.confidenceBasis === "string") {
+    record.confidenceBasis = r.confidenceBasis;
+  }
+  if (r.verificationStatus) {
+    record.verificationStatus = r.verificationStatus;
+  }
+  if (r.sourceProvenance) {
+    record.sourceProvenance = { ...r.sourceProvenance };
+  }
+  if (r.relationships) {
+    record.relationships = {
+      ...(r.relationships.relatedMemoryIds ? { relatedMemoryIds: [...r.relationships.relatedMemoryIds] } : {}),
+      ...(r.relationships.supersedes ? { supersedes: [...r.relationships.supersedes] } : {}),
+      ...(r.relationships.supersededBy ? { supersededBy: r.relationships.supersededBy } : {}),
+      ...(r.relationships.contradicts ? { contradicts: [...r.relationships.contradicts] } : {}),
+      ...(r.relationships.derivedFrom ? { derivedFrom: [...r.relationships.derivedFrom] } : {}),
+    };
+  }
+  if (r.memoryScope) {
+    record.memoryScope = r.memoryScope;
+  }
+  if (r.structuredAttributes && typeof r.structuredAttributes === "object") {
+    record.structuredAttributes = { ...r.structuredAttributes };
+  }
+  if (Array.isArray(r.entityRefs)) {
+    record.entityRefs = r.entityRefs.map((e) => ({ ...e }));
+  }
+  if (r.governanceReference) {
+    record.governanceReference = { ...r.governanceReference };
   }
   return record;
 }
@@ -201,10 +255,10 @@ export class MemoryStore {
   }
 
   /**
-   * Generate a new unique memory ID.
+   * Generate a new cryptographically unique memory ID (BM-AUD-12).
    */
   static newId(): string {
-    return Math.random().toString(36).substring(2, 11);
+    return crypto.randomUUID();
   }
 
   /**

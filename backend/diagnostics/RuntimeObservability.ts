@@ -209,7 +209,8 @@ export type TimingMetricName =
   | "task_step_duration_ms"
   | "desktop_agent_rpc_duration_ms"
   | "gemini_connect_duration_ms"
-  | "voice_turn_duration_ms";
+  | "voice_turn_duration_ms"
+  | "context_retrieval_duration_ms";
 
 export type CounterMetricName =
   | "gemini_live_connections_total"
@@ -225,7 +226,15 @@ export type CounterMetricName =
   | "task_recovery_attempted_total"
   | "task_recovery_success_total"
   | "desktop_agent_rpc_errors_total"
-  | "storage_errors_total";
+  | "storage_errors_total"
+  | "context_retrieval_total"
+  | "context_retrieval_semantic_mode_total"
+  | "context_retrieval_fallback_mode_total"
+  | "context_retrieval_fail_closed_total"
+  | "context_retrieval_scope_filtered_total"
+  | "context_retrieval_budget_truncated_total"
+  | "context_retrieval_failure_total"
+  | "context_retrieval_conflict_signals_total";
 
 interface TimingSummary {
   count: number;

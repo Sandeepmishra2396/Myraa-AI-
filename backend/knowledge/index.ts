@@ -80,6 +80,8 @@ export {
 export {
   knowledgeGraphMemoryBridge,
   KnowledgeGraphMemoryBridge,
+  type CanonicalGraphSyncOptions,
+  type CanonicalGraphSyncResult,
 } from "./KnowledgeGraphMemoryBridge.ts";
 
 export {
@@ -102,7 +104,20 @@ export {
   KnowledgeGraphAgentBridge,
 } from "./KnowledgeGraphAgentBridge.ts";
 
+export {
+  DEFAULT_GRAPH_OWNER,
+  ACYCLIC_RELATION_TYPES,
+  ALLOWED_RELATION_TYPES,
+  INVERSE_RELATION_MAP,
+  SENSITIVE_GRAPH_CATEGORIES,
+  getInverseRelationType,
+  isNodeAccessibleInScope,
+  isEdgeAccessibleInScope,
+  normalizeGraphScopeToken,
+} from "./KnowledgeGraphTypes.ts";
+
 export type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
   KnowledgeNodeType,

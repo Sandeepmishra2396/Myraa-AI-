@@ -84,9 +84,9 @@ export class AutonomousCodingEngineer {
       /\b(haan|ha|yes|kar do|chalo kar do|theek hai|proceed|confirm|go ahead)\b/i.test(lower) &&
       !/\b(nahi|not|cancel|mat|dont|no)\b/i.test(lower);
 
-    if (isAffirmative && !request.userApprovalGranted) {
+    if (isAffirmative && !request.approvalToken) {
       const latestChangeSet = changeSetManager.getLatestChangeSet();
-      if (!this._pendingPlan || !latestChangeSet || latestChangeSet.executionStatus !== "PENDING") {
+      if (!this._pendingPlan || !latestChangeSet || latestChangeSet.executionStatus !== "PENDING" || this._pendingPlan.changeSetId !== latestChangeSet.changeSetId) {
         // INVARIANT ENFORCEMENT: "haan" with no pending modification plan -> NOOP
         return {
           taskId,
@@ -95,12 +95,41 @@ export class AutonomousCodingEngineer {
           finalAnswer: "Koi pending modification plan nahi hai jise approve kiya ja sake. Kripya pehle issue batayein.",
         };
       }
-      // If there IS a pending plan, treat as user approval granted
+      // Securely bind conversational approval to the active pending plan's token
+      request.approvalToken = this._pendingPlan.approvalToken;
+      request.changeSetId = this._pendingPlan.changeSetId;
       request.userApprovalGranted = true;
     }
 
-    // ── If User Approval Granted for Pending ChangeSet: Execute (Phases H -> J) ─
-    if (request.userApprovalGranted) {
+    // ── SEC-09: Execution Authorization Check ─────────────────────────────────
+    // Determine if execution of a changeset is being requested:
+    const isExecutionIntent = Boolean(
+      request.approvalToken ||
+      request.changeSetId ||
+      request.userApprovalGranted
+    );
+
+    if (isExecutionIntent && (request.changeSetId || this._pendingPlan?.changeSetId)) {
+      const targetCsId = request.changeSetId || this._pendingPlan?.changeSetId;
+
+      // If request lacks approvalToken:
+      if (!request.approvalToken) {
+        // Only allow in-memory session bridge if this._pendingPlan matches targetCsId exactly
+        if (this._pendingPlan && this._pendingPlan.changeSetId === targetCsId && this._pendingPlan.approvalToken) {
+          request.approvalToken = this._pendingPlan.approvalToken;
+          request.changeSetId = targetCsId;
+        } else {
+          // SEC-09: Fail closed when approvalToken is absent or unverified
+          return {
+            taskId,
+            status: "BLOCKED",
+            blockReason: "APPROVAL_TOKEN_REQUIRED: State-changing code modifications require a valid cryptographic approval token.",
+            requiresUserApproval: true,
+            finalAnswer: "Execution blocked: State-changing code modifications require a valid cryptographic approval token. Unverified boolean flags alone cannot authorize execution.",
+          };
+        }
+      }
+
       return this._executeApprovedModification(request, taskId);
     }
 
@@ -213,6 +242,8 @@ export class AutonomousCodingEngineer {
       approvalPrompt: "Ye changes apply kar doon?",
       isApproved: false,
       changeSetId: changeSet.changeSetId,
+      approvalToken: changeSet.approvalToken,
+      tokenExpiresAt: changeSet.tokenExpiresAt,
     };
 
     this._pendingPlan = executionPlan;
@@ -281,16 +312,30 @@ export class AutonomousCodingEngineer {
       };
     }
 
-    // ── 2. Mark ChangeSet as Approved ───────────────────────────────────────
-    try {
-      changeSetManager.approveChangeSet(changeSetId, "USER_EXPLICIT");
-    } catch (err: any) {
+    // ── 2. Cryptographic Approval Token Verification & Single-Use Consumption (SEC-09) ──
+    if (!request.approvalToken) {
       return {
         taskId,
         status: "BLOCKED",
-        blockReason: err.message,
+        blockReason: "APPROVAL_TOKEN_REQUIRED: State-changing code modifications require a valid cryptographic approval token.",
+        requiresUserApproval: true,
+        finalAnswer: "Execution blocked: State-changing code modifications require a valid cryptographic approval token.",
+      };
+    }
+
+    const tokenVerification = changeSetManager.verifyAndConsumeApprovalToken(
+      changeSetId,
+      request.approvalToken,
+      changeSet.patch
+    );
+
+    if (!tokenVerification.valid) {
+      return {
+        taskId,
+        status: "BLOCKED",
+        blockReason: tokenVerification.reason || "INVALID_APPROVAL_TOKEN",
         requiresUserApproval: false,
-        finalAnswer: `Execution blocked: ${err.message}`,
+        finalAnswer: `Execution blocked: ${tokenVerification.reason}`,
       };
     }
 

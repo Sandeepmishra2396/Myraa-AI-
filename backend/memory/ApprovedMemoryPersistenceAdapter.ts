@@ -32,7 +32,8 @@
  */
 
 import { memoryStore, MemoryStore } from "./MemoryStore.ts";
-import { findSimilar, mergeText } from "./MemoryDeduplicator.ts";
+import { findSimilarSemantic, mergeText } from "./MemoryDeduplicator.ts";
+import { memoryVectorIndex } from "./MemoryVectorIndex.ts";
 import { makeEnhancedMemory } from "./MemoryExtractor.ts";
 import {
   runAuthorizedPersistence,
@@ -42,6 +43,8 @@ import {
   _clearPersistenceContextForTesting,
 } from "./MemoryPersistenceContext.ts";
 import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
+import { MemoryLifecycleHistory, memoryLifecycleHistory } from "./MemoryLifecycleHistory.ts";
+import type { LifecycleAction } from "./MemoryLifecycleEngine.ts";
 import type { GovernanceProof } from "../companion/GoverningMemoryTypes.ts";
 import type { EnhancedMemory, MemoryStatus, MemorySource, MemoryCategory, Importance, Confidence } from "./MemoryTypes.ts";
 import type { MemoryWriteRequest } from "../companion/GoverningMemoryTypes.ts";
@@ -74,6 +77,120 @@ function _enqueueCommit<T>(task: () => Promise<T>): Promise<T> {
 
 // Re-export verifyGovernanceProof from MemoryPersistenceContext for backwards compatibility
 export { verifyGovernanceProof };
+
+interface DerivedLifecycleTransition {
+  memoryId: string;
+  action: LifecycleAction;
+  fromStatus: string;
+  toStatus: string;
+  ownerId?: string;
+  expectedPostVersion?: number;
+  expectedSupersededBy?: string;
+  reason?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Derive lifecycle transition descriptor from an approved UPDATE mutation
+ * without leaking raw memory text.
+ */
+function deriveUpdateLifecycleTransition(
+  prev: EnhancedMemory,
+  next: EnhancedMemory,
+  proposed: Partial<EnhancedMemory>,
+): DerivedLifecycleTransition | null {
+  if (prev.status === "archived" && next.status === "active") {
+    return {
+      memoryId: next.id,
+      action: "RESTORE",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      metadata: { category: next.category, fromVersion: prev.version ?? 1, toVersion: next.version },
+    };
+  }
+  if (proposed.relationships?.supersededBy && next.status === "archived") {
+    return {
+      memoryId: next.id,
+      action: "SUPERSEDE",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      expectedSupersededBy: proposed.relationships.supersededBy,
+      metadata: {
+        category: next.category,
+        supersededByMemoryId: proposed.relationships.supersededBy,
+        fromVersion: prev.version ?? 1,
+        toVersion: next.version,
+      },
+    };
+  }
+  if (
+    proposed.verificationStatus === "contradicted" &&
+    prev.verificationStatus !== "contradicted"
+  ) {
+    return {
+      memoryId: next.id,
+      action: "MARK_CONTRADICTED",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      metadata: {
+        category: next.category,
+        verificationStatus: next.verificationStatus,
+        contradicts: next.relationships?.contradicts,
+        fromVersion: prev.version ?? 1,
+        toVersion: next.version,
+      },
+    };
+  }
+  if (prev.status !== "needs_revalidation" && next.status === "needs_revalidation") {
+    return {
+      memoryId: next.id,
+      action: "FLAG_FOR_REVIEW",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      metadata: { category: next.category, fromVersion: prev.version ?? 1, toVersion: next.version },
+    };
+  }
+  if (
+    proposed.verificationStatus &&
+    ["user_confirmed", "tool_verified", "test_verified"].includes(proposed.verificationStatus) &&
+    (prev.verificationStatus !== proposed.verificationStatus || prev.status === "needs_revalidation")
+  ) {
+    return {
+      memoryId: next.id,
+      action: "VERIFY",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      metadata: {
+        category: next.category,
+        verificationStatus: proposed.verificationStatus,
+        fromVersion: prev.version ?? 1,
+        toVersion: next.version,
+      },
+    };
+  }
+  if (prev.status !== "archived" && next.status === "archived") {
+    return {
+      memoryId: next.id,
+      action: "ARCHIVE",
+      fromStatus: prev.status,
+      toStatus: next.status,
+      ownerId: prev.ownerId,
+      expectedPostVersion: next.version ?? 1,
+      metadata: { category: next.category, fromVersion: prev.version ?? 1, toVersion: next.version },
+    };
+  }
+  return null;
+}
 
 /**
  * Helper to check ownership of an existing target memory record.
@@ -111,9 +228,11 @@ function assertTargetOwnership(
 
 export class ApprovedMemoryPersistenceAdapter {
   private store: MemoryStore;
+  private history: MemoryLifecycleHistory;
 
-  constructor(store: MemoryStore = memoryStore) {
+  constructor(store: MemoryStore = memoryStore, history: MemoryLifecycleHistory = memoryLifecycleHistory) {
     this.store = store;
+    this.history = history;
   }
 
   /**
@@ -134,6 +253,7 @@ export class ApprovedMemoryPersistenceAdapter {
   async commitApproved(
     request: MemoryWriteRequest,
     proof: GovernanceProof,
+    opts?: { approverActorId?: string },
   ): Promise<EnhancedMemory> {
     // Step 1: Verify proof + exact cryptographic binding to request
     verifyGovernanceProof(proof, request);
@@ -176,34 +296,168 @@ export class ApprovedMemoryPersistenceAdapter {
 
     try {
       // Step 4 & 5: Serialize the ENTIRE read-modify-write critical section
-      // (store.load -> _applyMemoryMutation -> store.save) across all adapters
+      // (store.load -> _applyMemoryMutation -> stage pending intent -> store.save) across all adapters
       // via _enqueueCommit so concurrent approved writes never lose updates
       // (FINDING-AUD-09), while keeping single-use fail-closed proof consumption
       // and ALS persistence authorization intact inside runAuthorizedPersistence.
-      const resultMemory = await _enqueueCommit(() =>
+      const approverActorId = opts?.approverActorId;
+      const effectiveActorId = approverActorId || request.userId;
+
+      if (this.history.hasPendingIntents()) {
+        await this.history.reconcileWithStore(this.store);
+      }
+
+      const {
+        committedMemory: resultMemory,
+        updatedList: finalMemoriesList,
+        lifecycleTransitions,
+        stagedIntentIds,
+      } = await _enqueueCommit(() =>
         runAuthorizedPersistence(proof, request, async () => {
           const all = await this.store.load();
-          const { updatedList, resultMemory: committed } = await this._applyMemoryMutation(
+          const {
+            updatedList,
+            resultMemory: committed,
+            lifecycleTransitions: transitions,
+          } = await this._applyMemoryMutation(
             request,
             all,
           );
-          await this.store.save(updatedList);
-          return committed;
+
+          let intentIds: string[] = [];
+          if (transitions.length > 0) {
+            intentIds = await this.history.stagePendingIntents(
+              transitions.map((tr) => ({
+                requestId: request.id,
+                proofId,
+                memoryId: tr.memoryId,
+                action: tr.action,
+                fromStatus: tr.fromStatus,
+                toStatus: tr.toStatus,
+                expectedPostVersion: tr.expectedPostVersion,
+                expectedSupersededBy: tr.expectedSupersededBy,
+                ownerId: tr.ownerId,
+                actorId: request.userId,
+                approverActorId,
+                reason: tr.reason ?? request.reason,
+                idempotencyKey: `${request.id}:${tr.memoryId}:${tr.action}`,
+                metadata: {
+                  ...tr.metadata,
+                  requestId: request.id,
+                  proofId,
+                  source: request.source,
+                },
+              })),
+            );
+          }
+
+          try {
+            await this.store.save(updatedList);
+          } catch (saveErr) {
+            if (intentIds.length > 0) {
+              await this.history.clearStagedIntents(intentIds).catch(() => {});
+            }
+            throw saveErr;
+          }
+
+          return {
+            committedMemory: committed,
+            updatedList,
+            lifecycleTransitions: transitions,
+            stagedIntentIds: intentIds,
+          };
         }),
       );
 
+      // Phase 13.3 + 13.4 — Record approved lifecycle transitions strictly AFTER canonical persistence succeeds,
+      // preserving distinct ownerId, requester actorId, and approverActorId, then clearing staged intents.
+      const recordedIntentIds: string[] = [];
+      for (let i = 0; i < lifecycleTransitions.length; i++) {
+        const tr = lifecycleTransitions[i];
+        try {
+          await this.history.record({
+            memoryId: tr.memoryId,
+            action: tr.action,
+            fromStatus: tr.fromStatus,
+            toStatus: tr.toStatus,
+            ownerId: tr.ownerId,
+            actorId: request.userId,
+            approverActorId,
+            reason: tr.reason ?? request.reason,
+            idempotencyKey: `${request.id}:${tr.memoryId}:${tr.action}`,
+            metadata: {
+              ...tr.metadata,
+              requestId: request.id,
+              proofId,
+              source: request.source,
+            },
+          });
+          if (stagedIntentIds[i]) {
+            recordedIntentIds.push(stagedIntentIds[i]);
+          }
+        } catch (histErr: any) {
+          console.warn("[ApprovedMemoryPersistenceAdapter] Lifecycle history append warning:", histErr?.message || histErr);
+        }
+      }
+      if (recordedIntentIds.length > 0) {
+        await this.history.clearStagedIntents(recordedIntentIds).catch(() => {});
+      }
+
+      // Update rebuildable memory_vectors.json sidecar with committed canonical memories (best-effort)
+      try {
+        await memoryVectorIndex.syncWithMemories(finalMemoriesList, { persist: true });
+      } catch {
+        // Sidecar index sync failure must never fail an approved canonical commit
+      }
+
+      // Phase 13.9: Synchronize committed canonical memories into KnowledgeGraphStore (best-effort, post-commit only)
+      try {
+        const { knowledgeGraphCoordinator } = await import("../knowledge/index.ts");
+        const deletedIds: string[] = [];
+        if (request.action === "DELETE" && request.proposedMemory?.id) {
+          deletedIds.push(request.proposedMemory.id);
+        }
+        if (request.action === "MERGE" && (request.proposedMemory as any)?.mergeSourceId) {
+          deletedIds.push(String((request.proposedMemory as any).mergeSourceId));
+        }
+        await knowledgeGraphCoordinator.syncFromCanonicalMemories(finalMemoriesList, {
+          fullReconcile: true,
+          ...(deletedIds.length > 0 ? { deletedMemoryIds: deletedIds } : {}),
+        });
+      } catch {
+        // Best-effort KG synchronization never invalidates committed canonical persistence
+      }
+
+      // Invalidate live Gemini system instruction cache after canonical persistence commit
+      try {
+        const { invalidateInstructionsCache } = await import("../ai/GeminiSessionFactory.ts");
+        invalidateInstructionsCache();
+      } catch {
+        // Ignore in isolated module test contexts if factory cannot initialize
+      }
+
       securityAuditLogger.logEvent({
         eventType: "TOOL_CONFIRMED",
-        actor: { identityId: request.userId, role: "standard", ipAddress: "127.0.0.1" },
+        actor: { identityId: effectiveActorId, role: "standard", ipAddress: "127.0.0.1" },
         target: { resource: "memories.json" },
         decision: "ALLOW",
         reason: `GOVERNANCE_COMMITTED: Memory '${resultMemory.id}' committed via GovernanceProof '${proofId}'.`,
-        riskLevel: "LOW",
+        riskLevel: request.action === "DELETE" ? "MEDIUM" : "LOW",
         metadata: {
           proofId,
           requestId: request.id,
           memoryId: resultMemory.id,
           action: request.action,
+          ...(lifecycleTransitions.length > 0
+            ? {
+                lifecycleTransitions: lifecycleTransitions.map((t) => ({
+                  memoryId: t.memoryId,
+                  action: t.action,
+                  fromStatus: t.fromStatus,
+                  toStatus: t.toStatus,
+                })),
+              }
+            : {}),
         },
       });
 
@@ -215,12 +469,16 @@ export class ApprovedMemoryPersistenceAdapter {
 
   /**
    * Apply the memory mutation (dedup, merge, conflict resolution, or create)
-   * and return the updated full list plus the resulting record.
+   * and return the updated full list, resulting record, and derived lifecycle transitions.
    */
   private async _applyMemoryMutation(
     request: MemoryWriteRequest,
     all: EnhancedMemory[],
-  ): Promise<{ updatedList: EnhancedMemory[]; resultMemory: EnhancedMemory }> {
+  ): Promise<{
+    updatedList: EnhancedMemory[];
+    resultMemory: EnhancedMemory;
+    lifecycleTransitions: DerivedLifecycleTransition[];
+  }> {
     const proposed = request.proposedMemory;
     const action = request.action;
     const expectedVersion = (request as any).expectedVersion as number | undefined;
@@ -233,6 +491,20 @@ export class ApprovedMemoryPersistenceAdapter {
       }
 
       assertTargetOwnership(all[idx], request);
+
+      const SENSITIVE_CATEGORIES_SET = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+      const existingCategoryLower = String(all[idx].category || "").toLowerCase();
+      const existingCogLower = String(all[idx].cognitiveMeta?.category || "").toLowerCase();
+      const proposedCategoryLower = proposed.category ? String(proposed.category).toLowerCase() : undefined;
+      if (
+        proposedCategoryLower &&
+        (SENSITIVE_CATEGORIES_SET.has(existingCategoryLower) || SENSITIVE_CATEGORIES_SET.has(existingCogLower)) &&
+        !SENSITIVE_CATEGORIES_SET.has(proposedCategoryLower)
+      ) {
+        throw new Error(
+          `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot downgrade sensitive category '${existingCategoryLower || existingCogLower}' to '${proposed.category}'.`,
+        );
+      }
 
       // Optimistic concurrency: enforce expectedVersion if set
       const currentVersion = all[idx].version ?? 1;
@@ -250,11 +522,37 @@ export class ApprovedMemoryPersistenceAdapter {
         ...(proposed.confidence !== undefined ? { confidence: proposed.confidence } : {}),
         ...(proposed.status !== undefined ? { status: proposed.status } : {}),
         ...(proposed.expiresAt !== undefined ? { expiresAt: proposed.expiresAt } : {}),
+        ...(proposed.projectId !== undefined ? { projectId: proposed.projectId } : {}),
+        ...(proposed.knowledgeType !== undefined ? { knowledgeType: proposed.knowledgeType } : {}),
+        ...(proposed.summary !== undefined ? { summary: proposed.summary } : {}),
+        ...(proposed.tags !== undefined ? { tags: proposed.tags } : {}),
+        ...(proposed.confidenceScore !== undefined ? { confidenceScore: proposed.confidenceScore } : {}),
+        ...(proposed.confidenceBasis !== undefined ? { confidenceBasis: proposed.confidenceBasis } : {}),
+        ...(proposed.verificationStatus !== undefined ? { verificationStatus: proposed.verificationStatus } : {}),
+        ...(proposed.sourceProvenance !== undefined ? { sourceProvenance: proposed.sourceProvenance } : {}),
+        ...(proposed.relationships !== undefined ? { relationships: proposed.relationships } : {}),
+        ...(proposed.memoryScope !== undefined ? { memoryScope: proposed.memoryScope } : {}),
+        ...(proposed.structuredAttributes !== undefined ? { structuredAttributes: proposed.structuredAttributes } : {}),
+        ...(proposed.entityRefs !== undefined ? { entityRefs: proposed.entityRefs } : {}),
+        ...(proposed.governanceReference !== undefined ? { governanceReference: proposed.governanceReference } : {}),
+        ...(proposed.cognitiveMeta !== undefined
+          ? {
+              cognitiveMeta: {
+                ...(all[idx].cognitiveMeta || ({} as any)),
+                ...proposed.cognitiveMeta,
+              },
+            }
+          : {}),
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
       const updatedList = all.map((m) => (m.id === updated.id ? updated : m));
-      return { updatedList, resultMemory: updated };
+      const tr = deriveUpdateLifecycleTransition(all[idx], updated, proposed);
+      return {
+        updatedList,
+        resultMemory: updated,
+        lifecycleTransitions: tr ? [tr] : [],
+      };
     }
 
     // DELETE path
@@ -271,7 +569,24 @@ export class ApprovedMemoryPersistenceAdapter {
         );
       }
       const updatedList = all.filter((m) => m.id !== proposed.id);
-      return { updatedList, resultMemory: { ...target, status: "archived" as MemoryStatus } };
+      return {
+        updatedList,
+        resultMemory: { ...target, status: "archived" as MemoryStatus },
+        lifecycleTransitions: [
+          {
+            memoryId: target.id,
+            action: "DELETE",
+            fromStatus: target.status,
+            toStatus: "deleted",
+            ownerId: target.ownerId,
+            metadata: {
+              reversible: false,
+              category: target.category,
+              deletedVersion: currentVersion,
+            },
+          },
+        ],
+      };
     }
 
     // ARCHIVE path
@@ -290,11 +605,39 @@ export class ApprovedMemoryPersistenceAdapter {
       const archived: EnhancedMemory = {
         ...all[idx],
         status: "archived" as MemoryStatus,
+        ...(all[idx].cognitiveMeta || proposed.cognitiveMeta
+          ? {
+              cognitiveMeta: {
+                ...(all[idx].cognitiveMeta || ({} as any)),
+                ...(proposed.cognitiveMeta || {}),
+                status: proposed.cognitiveMeta?.status ?? "archived",
+              },
+            }
+          : {}),
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
       const updatedList = all.map((m) => (m.id === archived.id ? archived : m));
-      return { updatedList, resultMemory: archived };
+      return {
+        updatedList,
+        resultMemory: archived,
+        lifecycleTransitions: [
+          {
+            memoryId: archived.id,
+            action: "ARCHIVE",
+            fromStatus: all[idx].status,
+            toStatus: "archived",
+            ownerId: all[idx].ownerId,
+            expectedPostVersion: archived.version ?? currentVersion + 1,
+            metadata: {
+              reversible: true,
+              category: all[idx].category,
+              fromVersion: currentVersion,
+              toVersion: archived.version,
+            },
+          },
+        ],
+      };
     }
 
     // MERGE path
@@ -308,66 +651,297 @@ export class ApprovedMemoryPersistenceAdapter {
       }
       assertTargetOwnership(target, request);
       assertTargetOwnership(source, request);
+
+      const SENSITIVE_CATEGORIES_SET = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+      const targetCatLower = String(target.category || "").toLowerCase();
+      const sourceCatLower = String(source.category || "").toLowerCase();
+      const targetCogLower = String(target.cognitiveMeta?.category || "").toLowerCase();
+      const sourceCogLower = String(source.cognitiveMeta?.category || "").toLowerCase();
+      const proposedCatLower = proposed.category ? String(proposed.category).toLowerCase() : undefined;
+      const sensitiveMergedCategory =
+        (SENSITIVE_CATEGORIES_SET.has(targetCatLower) ? target.category : undefined) ??
+        (SENSITIVE_CATEGORIES_SET.has(sourceCatLower) ? source.category : undefined) ??
+        (SENSITIVE_CATEGORIES_SET.has(targetCogLower) ? (target.cognitiveMeta!.category as any) : undefined) ??
+        (SENSITIVE_CATEGORIES_SET.has(sourceCogLower) ? (source.cognitiveMeta!.category as any) : undefined);
+
+      if (
+        sensitiveMergedCategory &&
+        proposedCatLower &&
+        !SENSITIVE_CATEGORIES_SET.has(proposedCatLower)
+      ) {
+        throw new Error(
+          `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot downgrade sensitive merged category '${String(sensitiveMergedCategory)}' to '${proposed.category}'.`,
+        );
+      }
+
+      // Phase 13.7: Enforce project & scope isolation on merges
+      if (target.projectId && source.projectId && target.projectId !== source.projectId) {
+        throw new Error(
+          `PROJECT_SCOPE_CONFLICT: Cannot merge memories across different projects ('${target.projectId}' vs '${source.projectId}').`,
+        );
+      }
+      const targetSessionId = target.structuredAttributes?.sessionId as string | undefined;
+      const sourceSessionId = source.structuredAttributes?.sessionId as string | undefined;
+      if (
+        (target.memoryScope === "session" || source.memoryScope === "session") &&
+        targetSessionId &&
+        sourceSessionId &&
+        targetSessionId !== sourceSessionId
+      ) {
+        throw new Error("PROJECT_SCOPE_CONFLICT: Cannot merge memories across isolated sessions.");
+      }
+
       const currentVersion = target.version ?? 1;
       if (expectedVersion !== undefined && currentVersion !== expectedVersion) {
         throw new Error(
           `STALE_RECORD_CONFLICT: Memory '${targetId}' version mismatch. Expected ${expectedVersion}, found ${currentVersion}.`,
         );
       }
-      const mergedText = mergeText(target.text, source.text, 0.5);
+      const expectedSourceVersion = (proposed as any).expectedSourceVersion as number | undefined;
+      const currentSourceVersion = source.version ?? 1;
+      if (expectedSourceVersion !== undefined && currentSourceVersion !== expectedSourceVersion) {
+        throw new Error(
+          `STALE_RECORD_CONFLICT: Merge source memory '${sourceId}' version mismatch. Expected ${expectedSourceVersion}, found ${currentSourceVersion}.`,
+        );
+      }
+
+      const mergedText =
+        typeof proposed.text === "string" && proposed.text.trim().length > 0
+          ? proposed.text
+          : mergeText(target.text, source.text, 0.5);
+      const mergedSummary = proposed.summary ?? target.summary ?? source.summary;
+      const mergedTags = Array.from(
+        new Set([...(target.tags || []), ...(source.tags || []), ...(proposed.tags || [])].filter(Boolean)),
+      );
+      const targetRels = target.relationships || {};
+      const sourceRels = source.relationships || {};
+      const proposedRels = proposed.relationships || {};
+      const uniqIds = (lists: Array<string[] | undefined>): string[] | undefined => {
+        const s = Array.from(new Set(lists.flatMap((l) => (Array.isArray(l) ? l : [])).filter(Boolean)));
+        return s.length > 0 ? s : undefined;
+      };
+      const mergedRels = {
+        ...targetRels,
+        ...proposedRels,
+        supersedes: Array.from(
+          new Set([...(targetRels.supersedes || []), ...(sourceRels.supersedes || []), ...(proposedRels.supersedes || []), sourceId]),
+        ),
+        ...(uniqIds([targetRels.derivedFrom, sourceRels.derivedFrom, proposedRels.derivedFrom, [targetId, sourceId]])
+          ? { derivedFrom: uniqIds([targetRels.derivedFrom, sourceRels.derivedFrom, proposedRels.derivedFrom, [targetId, sourceId]]) }
+          : {}),
+        ...(uniqIds([targetRels.relatedMemoryIds, sourceRels.relatedMemoryIds, proposedRels.relatedMemoryIds, [sourceId]])
+          ? { relatedMemoryIds: uniqIds([targetRels.relatedMemoryIds, sourceRels.relatedMemoryIds, proposedRels.relatedMemoryIds, [sourceId]]) }
+          : {}),
+        ...(uniqIds([targetRels.contradicts, sourceRels.contradicts, proposedRels.contradicts])
+          ? { contradicts: uniqIds([targetRels.contradicts, sourceRels.contradicts, proposedRels.contradicts]) }
+          : {}),
+      };
+
+      const existingHistory = Array.isArray(target.structuredAttributes?.decisionHistory)
+        ? (target.structuredAttributes!.decisionHistory as unknown[])
+        : [];
+      const fallbackMergedHistory = [
+        ...existingHistory,
+        {
+          memoryId: source.id,
+          recordedAt: MemoryStore.now(),
+          text: source.text,
+          ...(source.summary ? { summary: source.summary } : {}),
+          category: source.category,
+          ...(source.projectId ? { projectId: source.projectId } : {}),
+          source: source.source,
+          ...(source.sourceProvenance ? { sourceProvenance: { ...source.sourceProvenance } } : {}),
+          confidence: source.confidence,
+          ...(typeof source.confidenceScore === "number" ? { confidenceScore: source.confidenceScore } : {}),
+          ...(source.verificationStatus ? { verificationStatus: source.verificationStatus } : {}),
+          version: currentSourceVersion,
+          role: "merged_duplicate",
+        },
+      ];
+      const mergedAttrs = {
+        ...(target.structuredAttributes || {}),
+        ...(source.structuredAttributes || {}),
+        ...(proposed.structuredAttributes || {}),
+        decisionHistory:
+          proposed.structuredAttributes?.decisionHistory ?? fallbackMergedHistory,
+      };
+      const mergedProvenance =
+        proposed.sourceProvenance ??
+        target.sourceProvenance ??
+        source.sourceProvenance ?? {
+          sourceType: "consolidation",
+          reference: `${targetId}+${sourceId}`,
+          extractedAt: MemoryStore.now(),
+        };
+      const mergedConfScore =
+        typeof proposed.confidenceScore === "number"
+          ? proposed.confidenceScore
+          : typeof target.confidenceScore === "number" && typeof source.confidenceScore === "number"
+            ? Number(Math.min(target.confidenceScore, source.confidenceScore).toFixed(4))
+            : target.confidenceScore ?? source.confidenceScore;
+
+      const effectiveMergedCategory =
+        sensitiveMergedCategory ??
+        (proposed.category && SENSITIVE_CATEGORIES_SET.has(String(proposed.category).toLowerCase())
+          ? proposed.category
+          : target.category);
+
       const merged: EnhancedMemory = {
         ...target,
+        category: effectiveMergedCategory,
         text: mergedText,
+        ...(mergedSummary !== undefined ? { summary: mergedSummary } : {}),
+        ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+        ...(proposed.projectId ?? target.projectId ?? source.projectId
+          ? { projectId: proposed.projectId ?? target.projectId ?? source.projectId }
+          : {}),
+        ...(proposed.knowledgeType ?? target.knowledgeType ?? source.knowledgeType
+          ? { knowledgeType: proposed.knowledgeType ?? target.knowledgeType ?? source.knowledgeType }
+          : {}),
+        ...(proposed.confidence ? { confidence: proposed.confidence } : {}),
+        ...(typeof mergedConfScore === "number" ? { confidenceScore: mergedConfScore } : {}),
+        ...(proposed.confidenceBasis ?? target.confidenceBasis ?? source.confidenceBasis
+          ? { confidenceBasis: proposed.confidenceBasis ?? target.confidenceBasis ?? source.confidenceBasis }
+          : {}),
+        ...(proposed.verificationStatus ?? target.verificationStatus ?? source.verificationStatus
+          ? { verificationStatus: proposed.verificationStatus ?? target.verificationStatus ?? source.verificationStatus }
+          : {}),
+        sourceProvenance: mergedProvenance,
+        relationships: mergedRels,
+        structuredAttributes: mergedAttrs,
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
       const updatedList = all
         .filter((m) => m.id !== sourceId)
         .map((m) => (m.id === targetId ? merged : m));
-      return { updatedList, resultMemory: merged };
+      return {
+        updatedList,
+        resultMemory: merged,
+        lifecycleTransitions: [
+          {
+            memoryId: source.id,
+            action: "SUPERSEDE",
+            fromStatus: source.status,
+            toStatus: "archived",
+            ownerId: source.ownerId,
+            expectedSupersededBy: target.id,
+            metadata: {
+              category: source.category,
+              supersededByMemoryId: target.id,
+              viaMerge: true,
+            },
+          },
+        ],
+      };
     }
 
-    // CREATE path (default) — full deduplication
-    const dedup = findSimilar(all, {
-      category: (proposed.category as MemoryCategory) || "fact",
-      text: proposed.text || "",
-      key: proposed.key,
-    });
+    // CREATE path (default) — full multilingual & semantic deduplication
+    // Non-destructive consolidated summaries deduplicate only against other consolidated summaries
+    // so they never fold back into individual source records referenced via derivedFrom.
+    const dedupCandidatePool =
+      proposed.structuredAttributes?.consolidatedSummary === true
+        ? all.filter((m) => m.structuredAttributes?.consolidatedSummary === true)
+        : all;
+    const dedup = await findSimilarSemantic(
+      dedupCandidatePool,
+      {
+        id: proposed.id,
+        category: (proposed.category as MemoryCategory) || "fact",
+        text: proposed.text || "",
+        key: proposed.key,
+        ownerId: proposed.ownerId || request.userId,
+        projectId: proposed.projectId,
+        summary: proposed.summary,
+        knowledgeType: proposed.knowledgeType,
+        verificationStatus: proposed.verificationStatus,
+        source: (proposed.source as MemorySource) ?? request.source,
+        confidence: proposed.confidence,
+        confidenceScore: proposed.confidenceScore,
+        memoryScope: proposed.memoryScope,
+        deviceId: proposed.deviceId,
+      },
+      { vectorIndex: memoryVectorIndex },
+    );
 
     if (dedup.match === "exact" && dedup.existing) {
       assertTargetOwnership(dedup.existing, request);
+      const updatedCognitiveMeta =
+        proposed.cognitiveMeta || dedup.existing.cognitiveMeta
+          ? {
+              ...(dedup.existing.cognitiveMeta || ({} as any)),
+              ...(proposed.cognitiveMeta || {}),
+              reinforcementCount:
+                (dedup.existing.cognitiveMeta?.reinforcementCount || 1) + 1,
+            }
+          : undefined;
+      const mergedTags = Array.from(
+        new Set([...(dedup.existing.tags || []), ...(proposed.tags || [])].filter(Boolean)),
+      );
       const updated: EnhancedMemory = {
         ...dedup.existing,
         text: proposed.text || dedup.existing.text,
+        ...(proposed.summary ? { summary: proposed.summary } : {}),
+        ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
         updatedAt: MemoryStore.now(),
         importance: (proposed.importance as Importance) ?? dedup.existing.importance,
         confidence: (proposed.confidence as Confidence) ?? dedup.existing.confidence,
+        ...(updatedCognitiveMeta ? { cognitiveMeta: updatedCognitiveMeta } : {}),
         version: (dedup.existing.version || 1) + 1,
       };
       const updatedList = all.map((m) => (m.id === updated.id ? updated : m));
-      return { updatedList, resultMemory: updated };
+      return { updatedList, resultMemory: updated, lifecycleTransitions: [] };
     }
 
     if (dedup.match === "similar" && dedup.existing) {
       assertTargetOwnership(dedup.existing, request);
       const mergedText = mergeText(dedup.existing.text, proposed.text || "", dedup.score);
+      const mergedCognitiveMeta =
+        proposed.cognitiveMeta || dedup.existing.cognitiveMeta
+          ? {
+              ...(dedup.existing.cognitiveMeta || ({} as any)),
+              ...(proposed.cognitiveMeta || {}),
+            }
+          : undefined;
+      const mergedTags = Array.from(
+        new Set([...(dedup.existing.tags || []), ...(proposed.tags || [])].filter(Boolean)),
+      );
+      const existingHistory = Array.isArray(dedup.existing.structuredAttributes?.decisionHistory)
+        ? (dedup.existing.structuredAttributes!.decisionHistory as unknown[])
+        : [];
       const merged: EnhancedMemory = {
         ...dedup.existing,
         text: mergedText,
+        ...(proposed.summary ?? dedup.existing.summary
+          ? { summary: proposed.summary ?? dedup.existing.summary }
+          : {}),
+        ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+        structuredAttributes: {
+          ...(dedup.existing.structuredAttributes || {}),
+          ...(proposed.structuredAttributes || {}),
+          decisionHistory: [
+            ...existingHistory,
+            {
+              memoryId: dedup.existing.id,
+              recordedAt: MemoryStore.now(),
+              text: proposed.text || "",
+              source: (proposed.source as MemorySource) ?? request.source,
+              ...(proposed.sourceProvenance ? { sourceProvenance: { ...proposed.sourceProvenance } } : {}),
+              role: "merged_duplicate",
+            },
+          ],
+        },
         updatedAt: MemoryStore.now(),
+        ...(mergedCognitiveMeta ? { cognitiveMeta: mergedCognitiveMeta } : {}),
         version: (dedup.existing.version || 1) + 1,
       };
       const updatedList = all.map((m) => (m.id === merged.id ? merged : m));
-      return { updatedList, resultMemory: merged };
+      return { updatedList, resultMemory: merged, lifecycleTransitions: [] };
     }
 
     if (dedup.match === "conflict" && dedup.existing) {
       assertTargetOwnership(dedup.existing, request);
-      const updatedList = all.map((m) =>
-        m.id === dedup.existing!.id
-          ? { ...m, status: "needs_revalidation" as MemoryStatus, updatedAt: MemoryStore.now() }
-          : m,
-      );
+      const prevStatus = dedup.existing.status;
       const newRecord = makeEnhancedMemory({
         category: (proposed.category as MemoryCategory) || "fact",
         text: proposed.text || "",
@@ -377,15 +951,105 @@ export class ApprovedMemoryPersistenceAdapter {
         source: (proposed.source as MemorySource) ?? request.source,
         expiresAt: proposed.expiresAt,
       });
+      if (typeof proposed.id === "string" && proposed.id.trim().length > 0 && !all.some((m) => m.id === proposed.id)) {
+        newRecord.id = proposed.id.trim();
+      }
       newRecord.version = 1;
       if (proposed.deviceId) newRecord.deviceId = proposed.deviceId;
       if (proposed.deviceType) newRecord.deviceType = proposed.deviceType;
       if (proposed.clientMutationId) newRecord.clientMutationId = proposed.clientMutationId;
-      if (request.userId) {
-        (newRecord as any).ownerId = request.userId;
+      if (proposed.cognitiveMeta) newRecord.cognitiveMeta = { ...proposed.cognitiveMeta };
+      if (proposed.projectId) newRecord.projectId = proposed.projectId;
+      if (proposed.knowledgeType) newRecord.knowledgeType = proposed.knowledgeType;
+      if (typeof proposed.summary === "string") newRecord.summary = proposed.summary;
+      if (Array.isArray(proposed.tags)) newRecord.tags = [...proposed.tags];
+      if (
+        typeof proposed.confidenceScore === "number" &&
+        !Number.isNaN(proposed.confidenceScore) &&
+        proposed.confidenceScore >= 0 &&
+        proposed.confidenceScore <= 1
+      ) {
+        newRecord.confidenceScore = proposed.confidenceScore;
       }
+      if (typeof proposed.confidenceBasis === "string") newRecord.confidenceBasis = proposed.confidenceBasis;
+      newRecord.verificationStatus = proposed.verificationStatus ?? "unverified";
+      if (proposed.sourceProvenance) newRecord.sourceProvenance = { ...proposed.sourceProvenance };
+      newRecord.relationships = {
+        ...(proposed.relationships || {}),
+        contradicts: Array.from(
+          new Set([...(proposed.relationships?.contradicts || []), dedup.existing.id]),
+        ),
+        relatedMemoryIds: Array.from(
+          new Set([...(proposed.relationships?.relatedMemoryIds || []), dedup.existing.id]),
+        ),
+      };
+      if (proposed.memoryScope) newRecord.memoryScope = proposed.memoryScope;
+      newRecord.structuredAttributes = {
+        ...(proposed.structuredAttributes && typeof proposed.structuredAttributes === "object"
+          ? proposed.structuredAttributes
+          : {}),
+        conflictReview: {
+          classification: dedup.classification ?? "actual_contradiction",
+          conflictingMemoryId: dedup.existing.id,
+          detectedAt: MemoryStore.now(),
+        },
+      };
+      if (Array.isArray(proposed.entityRefs)) newRecord.entityRefs = proposed.entityRefs.map((e) => ({ ...e }));
+      if (proposed.governanceReference) newRecord.governanceReference = { ...proposed.governanceReference };
+      if (request.userId) {
+        newRecord.ownerId = request.userId;
+      }
+
+      const updatedList = all.map((m) =>
+        m.id === dedup.existing!.id
+          ? {
+              ...m,
+              status: "needs_revalidation" as MemoryStatus,
+              relationships: {
+                ...(m.relationships || {}),
+                contradicts: Array.from(
+                  new Set([...(m.relationships?.contradicts || []), newRecord.id]),
+                ),
+                relatedMemoryIds: Array.from(
+                  new Set([...(m.relationships?.relatedMemoryIds || []), newRecord.id]),
+                ),
+              },
+              structuredAttributes: {
+                ...(m.structuredAttributes || {}),
+                conflictReview: {
+                  classification: dedup.classification ?? "actual_contradiction",
+                  conflictingMemoryId: newRecord.id,
+                  detectedAt: MemoryStore.now(),
+                },
+              },
+              updatedAt: MemoryStore.now(),
+              version: (m.version ?? 1) + 1,
+            }
+          : m,
+      );
       updatedList.push(newRecord);
-      return { updatedList, resultMemory: newRecord };
+      return {
+        updatedList,
+        resultMemory: newRecord,
+        lifecycleTransitions:
+          prevStatus === "active"
+            ? [
+                {
+                  memoryId: dedup.existing.id,
+                  action: "FLAG_FOR_REVIEW",
+                  fromStatus: prevStatus,
+                  toStatus: "needs_revalidation",
+                  ownerId: dedup.existing.ownerId,
+                  expectedPostVersion: (dedup.existing.version ?? 1) + 1,
+                  metadata: {
+                    category: dedup.existing.category,
+                    conflictWithMemoryId: newRecord.id,
+                    classification: dedup.classification ?? "actual_contradiction",
+                  },
+                },
+              ]
+            : [],
+      };
     }
 
     // No match — add fresh record
@@ -398,15 +1062,41 @@ export class ApprovedMemoryPersistenceAdapter {
       source: (proposed.source as MemorySource) ?? request.source,
       expiresAt: proposed.expiresAt,
     });
+    if (typeof proposed.id === "string" && proposed.id.trim().length > 0 && !all.some((m) => m.id === proposed.id)) {
+      newRecord.id = proposed.id.trim();
+    }
     newRecord.version = 1;
     if (proposed.deviceId) newRecord.deviceId = proposed.deviceId;
     if (proposed.deviceType) newRecord.deviceType = proposed.deviceType;
     if (proposed.clientMutationId) newRecord.clientMutationId = proposed.clientMutationId;
+    if (proposed.cognitiveMeta) newRecord.cognitiveMeta = { ...proposed.cognitiveMeta };
+    if (proposed.projectId) newRecord.projectId = proposed.projectId;
+    if (proposed.knowledgeType) newRecord.knowledgeType = proposed.knowledgeType;
+    if (typeof proposed.summary === "string") newRecord.summary = proposed.summary;
+    if (Array.isArray(proposed.tags)) newRecord.tags = [...proposed.tags];
+    if (
+      typeof proposed.confidenceScore === "number" &&
+      !Number.isNaN(proposed.confidenceScore) &&
+      proposed.confidenceScore >= 0 &&
+      proposed.confidenceScore <= 1
+    ) {
+      newRecord.confidenceScore = proposed.confidenceScore;
+    }
+    if (typeof proposed.confidenceBasis === "string") newRecord.confidenceBasis = proposed.confidenceBasis;
+    if (proposed.verificationStatus) newRecord.verificationStatus = proposed.verificationStatus;
+    if (proposed.sourceProvenance) newRecord.sourceProvenance = { ...proposed.sourceProvenance };
+    if (proposed.relationships) newRecord.relationships = { ...proposed.relationships };
+    if (proposed.memoryScope) newRecord.memoryScope = proposed.memoryScope;
+    if (proposed.structuredAttributes && typeof proposed.structuredAttributes === "object") {
+      newRecord.structuredAttributes = { ...proposed.structuredAttributes };
+    }
+    if (Array.isArray(proposed.entityRefs)) newRecord.entityRefs = proposed.entityRefs.map((e) => ({ ...e }));
+    if (proposed.governanceReference) newRecord.governanceReference = { ...proposed.governanceReference };
     if (request.userId) {
-      (newRecord as any).ownerId = request.userId;
+      newRecord.ownerId = request.userId;
     }
     const updatedList = [...all, newRecord];
-    return { updatedList, resultMemory: newRecord };
+    return { updatedList, resultMemory: newRecord, lifecycleTransitions: [] };
   }
 
   /**

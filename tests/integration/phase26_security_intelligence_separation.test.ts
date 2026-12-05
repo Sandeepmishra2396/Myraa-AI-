@@ -62,6 +62,7 @@ import {
 } from "../../backend/security/SecurityPolicyEngine.ts";
 import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoordinator.ts";
 import type { SecurityContext } from "../../backend/security/SecurityTypes.ts";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
 import { LIVE_TOOLS } from "../../backend/ai/GeminiSessionFactory.ts";
 
@@ -1110,6 +1111,15 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
   });
 
   it("54. exercises localhost REST API endpoints (/api/security/separation/*)", async () => {
+    identityAuthManager.resetForTesting();
+    const { tokens } = identityAuthManager.createSession({
+      deviceId: "dev_phase26_local",
+      identityId: "admin_phase26",
+      role: "admin",
+      ipAddress: "127.0.0.1",
+    });
+    const authHeaders = { Authorization: `Bearer ${tokens.accessToken}` };
+
     const app = createHttpApp();
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1120,7 +1130,7 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
       // 1. POST /api/security/separation/propose
       const propRes = await fetch(`${baseUrl}/api/security/separation/propose`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({
           source: "PLANNER",
           toolName: "getProjectStatus",
@@ -1136,7 +1146,7 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
       // 2. POST /api/security/separation/evaluate
       const evalRes = await fetch(`${baseUrl}/api/security/separation/evaluate`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({
           proposalId: propId,
         }),
@@ -1150,7 +1160,7 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
       // 3. POST /api/security/separation/validate
       const valRes = await fetch(`${baseUrl}/api/security/separation/validate`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({
           decisionId: decId,
           actualToolName: "getProjectStatus",
@@ -1163,14 +1173,14 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
       expect(valBody.validation.valid).toBe(true);
 
       // 4. GET /api/security/separation/status
-      const statRes = await fetch(`${baseUrl}/api/security/separation/status`);
+      const statRes = await fetch(`${baseUrl}/api/security/separation/status`, { headers: authHeaders });
       expect(statRes.status).toBe(200);
       const statBody = (await statRes.json()) as any;
       expect(statBody.ok).toBe(true);
       expect(statBody.status.initialized).toBe(true);
 
       // 5. GET /api/security/separation/audit
-      const audRes = await fetch(`${baseUrl}/api/security/separation/audit`);
+      const audRes = await fetch(`${baseUrl}/api/security/separation/audit`, { headers: authHeaders });
       expect(audRes.status).toBe(200);
       const audBody = (await audRes.json()) as any;
       expect(audBody.ok).toBe(true);
@@ -1179,12 +1189,14 @@ describe("Phase 26 — Security + Intelligence Separation", () => {
       // 6. POST /api/security/separation/reset
       const resetRes = await fetch(`${baseUrl}/api/security/separation/reset`, {
         method: "POST",
+        headers: authHeaders,
       });
       expect(resetRes.status).toBe(200);
       const resetBody = (await resetRes.json()) as any;
       expect(resetBody.ok).toBe(true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      identityAuthManager.resetForTesting();
     }
   });
 

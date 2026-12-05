@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import http from "http";
+import crypto from "crypto";
 import fs from "fs/promises";
 import path from "path";
 import os from "os";
@@ -189,7 +190,24 @@ describe("Stage 10 Phase 1: Companion Core Unit Tests", () => {
   // Group 2: GoverningMemoryGate (CP02.1 – CP02.10)
   // ---------------------------------------------------------------------------
   describe("Group 2: GoverningMemoryGate", () => {
-    it("CP02.1: requestWrite() creates a pending MemoryWriteRequest with approved=undefined", async () => {
+    it("CP02.1: requestWrite() creates a pending MemoryWriteRequest with approved=undefined and canonical normalized payloadHash", async () => {
+      // Independent SHA-256 canonical JSON serializer (never calls gate.computePayloadHash on req)
+      const independentCanonicalize = (val: unknown): unknown => {
+        if (val === null || typeof val !== "object") return val;
+        if (Array.isArray(val)) return val.map(independentCanonicalize);
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+          const v = (val as Record<string, unknown>)[k];
+          if (v !== undefined) out[k] = independentCanonicalize(v);
+        }
+        return out;
+      };
+      const independentSha256 = (val: unknown): string =>
+        crypto
+          .createHash("sha256")
+          .update(JSON.stringify(independentCanonicalize(val)), "utf8")
+          .digest("hex");
+
       const gate = new GoverningMemoryGate();
       gate.setPolicy("always_ask", DEFAULT_ACTOR_CTX);
 
@@ -204,9 +222,54 @@ describe("Stage 10 Phase 1: Companion Core Unit Tests", () => {
       expect(req.id).toBeDefined();
       expect(req.approved).toBeUndefined();
       expect(req.payloadHash).toBeDefined();
-      expect(req.payloadHash).toBe(
-        gate.computePayloadHash({ category: "preference", text: "Prefers tabs over spaces" }),
-      );
+
+      // Independently construct expected normalized canonical payload (Phase 13.10 governance defaults)
+      const expectedNormalizedPayload: Partial<EnhancedMemory> = {
+        category: "preference",
+        text: "Prefers tabs over spaces",
+        memoryScope: "owner",
+        confidenceBasis: "Proposed via source 'conversation_extracted' (conversation_turn)",
+        verificationStatus: "unverified",
+      };
+      const expectedDigest = independentSha256(expectedNormalizedPayload);
+      expect(req.payloadHash).toBe(expectedDigest);
+
+      // 1. Stability for identical normalized payloads (key order & undefined properties ignored)
+      const reorderedEquivalentPayload = {
+        verificationStatus: "unverified",
+        text: "Prefers tabs over spaces",
+        projectId: undefined,
+        confidenceBasis: "Proposed via source 'conversation_extracted' (conversation_turn)",
+        memoryScope: "owner",
+        category: "preference",
+      } as any;
+      expect(independentSha256(reorderedEquivalentPayload)).toBe(req.payloadHash);
+      expect(gate.computePayloadHash(reorderedEquivalentPayload)).toBe(req.payloadHash);
+
+      // 2. Meaningful governance metadata changes alter the canonical hash
+      expect(
+        independentSha256({ ...expectedNormalizedPayload, memoryScope: "project" }),
+      ).not.toBe(req.payloadHash);
+      expect(
+        gate.computePayloadHash({ ...expectedNormalizedPayload, verificationStatus: "user_confirmed" }),
+      ).not.toBe(req.payloadHash);
+      expect(
+        gate.computePayloadHash({ ...expectedNormalizedPayload, confidenceBasis: "Explicit confirmation" }),
+      ).not.toBe(req.payloadHash);
+
+      // 3. Request and persistence proof verification enforce the exact same hash
+      const { verifyGovernanceProof } = await import("../../backend/memory/MemoryPersistenceContext.ts");
+      const mintedProof = (gate as any)._mintGovernanceProof(req);
+      expect(mintedProof.payload.payloadHash).toBe(expectedDigest);
+      expect(() => verifyGovernanceProof(mintedProof, req)).not.toThrow();
+
+      // Mutating a governance metadata field without re-signing/re-hashing fails persistence verification
+      const tamperedReq = {
+        ...req,
+        proposedMemory: { ...req.proposedMemory, memoryScope: "project" as const },
+      };
+      expect(() => verifyGovernanceProof(mintedProof, tamperedReq)).toThrow("GOVERNANCE_PROOF_MISMATCH");
+
       expect(req.oneTimeToken).toBeDefined();
       expect(gate.listPendingRequests()).toHaveLength(1);
     });

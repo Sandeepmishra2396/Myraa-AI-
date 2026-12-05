@@ -375,7 +375,9 @@ export class ProjectManager {
     }
 
     const safeId = sanitizeCardField(project.id, "projectCard_id", 100);
-    const safeName = sanitizeCardField(project.name, "projectCard_name", 120);
+    const rawProjectName = project.name || path.basename(project.rootPath || "");
+    const projectName = /^sora(\s*ai)?$/i.test(rawProjectName.trim()) ? "Myraa AI" : rawProjectName;
+    const safeName = sanitizeCardField(projectName, "projectCard_name", 120);
     const safeBranch = project.git?.branch
       ? sanitizeCardField(project.git.branch, "projectCard_gitBranch", 80)
       : "";

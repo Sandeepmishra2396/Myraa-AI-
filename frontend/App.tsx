@@ -42,6 +42,10 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 import { Memory, MemoryCategory } from "./lib/memoryTypes";
 import { MemoryDashboard } from "./components/MemoryDashboard";
+import {
+  evaluateMemoryMutationResponse,
+  type MemoryMutationOutcome,
+} from "./components/memory/MemoryApprovalDashboard";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ChatInterface, ChatMessage, ChatAttachment } from "./components/ChatInterface";
 import { ProjectsDashboard } from "./components/ProjectsDashboard";
@@ -61,17 +65,23 @@ import {
   evaluateConfirmationActionSend,
   sanitizeConfirmationUiError,
 } from "./components/DecisionConfirmationModal";
+import {
+  setAuthTokens,
+  getAccessToken,
+  getRefreshToken,
+  getDeviceToken,
+  clearAuthTokens,
+  saveSessionMetadata,
+  loadSessionMetadata,
+  clearSessionMetadata,
+  purgeUnsafeStorage,
+} from "./lib/secureTokenStore";
+
 function getStoredRemoteAuthHeaders(): Record<string, string> {
-  if (typeof localStorage === "undefined") return {};
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const sess = JSON.parse(raw);
-      const expiry = getAccessTokenExpiryInfo(sess);
-      const token = (sess.accessToken && !expiry.isExpired) ? sess.accessToken : sess.token;
-      if (token) return { Authorization: `Bearer ${token}` };
-    }
-  } catch {}
+  const memToken = getAccessToken() || getDeviceToken();
+  if (memToken) {
+    return { Authorization: `Bearer ${memToken}` };
+  }
   return {};
 }
 
@@ -85,67 +95,68 @@ export default function App() {
     window.location.hostname !== "127.0.0.1" &&
     window.location.hostname !== "::1";
 
+  // SEC-11: Load session metadata only; credentials remain strictly in memory
   const [remoteSession, setRemoteSession] = useState<StoredRemoteSession | null>(() => {
     if (typeof window === "undefined") return null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : null;
+      const meta = loadSessionMetadata();
+      if (!meta || !meta.deviceId) return null;
+      return {
+        deviceId: meta.deviceId,
+        deviceName: meta.deviceName || "Remote Device",
+        role: (meta.role as any) || "standard",
+        pairedAt: meta.pairedAt || Date.now(),
+        token: getDeviceToken() || "",
+        accessToken: getAccessToken() || undefined,
+        refreshToken: getRefreshToken() || undefined,
+      };
     } catch {
       return null;
     }
   });
 
   const [operatorToken, setOperatorToken] = useState<string>(() => {
-    if (typeof window === "undefined") return "";
-    try {
-      const stored = localStorage.getItem("myraa_operator_session");
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        return parsed?.tokens?.accessToken || "";
-      }
-    } catch {}
-    return "";
+    return getAccessToken() || "";
   });
 
   // Ensure valid desktop operator session or remote session
   useEffect(() => {
+    // SEC-11: Proactively purge legacy tokens from persistent browser storage
+    purgeUnsafeStorage();
+
     const initSession = async () => {
       if (remoteSession?.accessToken) {
         const expiry = getAccessTokenExpiryInfo(remoteSession);
         if (!expiry.isExpired) return;
       }
-      if (operatorToken) {
-        const expiry = getAccessTokenExpiryInfo(operatorToken);
-        if (!expiry.isExpired) return;
-      }
-      try {
-        const stored = localStorage.getItem("myraa_operator_session");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (parsed?.tokens?.accessToken) {
-            const exp = getAccessTokenExpiryInfo(parsed.tokens.accessToken);
-            if (!exp.isExpired) {
-              setOperatorToken(parsed.tokens.accessToken);
-              return;
-            }
-          }
+      const memToken = operatorToken || getAccessToken();
+      if (memToken) {
+        const expiry = getAccessTokenExpiryInfo(memToken);
+        if (!expiry.isExpired) {
+          if (!operatorToken) setOperatorToken(memToken);
+          return;
         }
-      } catch {}
+      }
 
       try {
         const res = await fetch("/api/security/session", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             deviceId: "desktop_local",
             identityId: "local_operator",
-            role: "admin",
+            role: "standard",
           }),
         });
         if (res.ok) {
           const data = await res.json();
           if (data?.tokens?.accessToken) {
-            localStorage.setItem("myraa_operator_session", JSON.stringify(data));
+            // SEC-11: Hold tokens in memory only
+            setAuthTokens({
+              accessToken: data.tokens.accessToken,
+              refreshToken: data.tokens.refreshToken,
+            });
             setOperatorToken(data.tokens.accessToken);
           }
         }
@@ -158,28 +169,24 @@ export default function App() {
   }, []);
 
   const getAuthHeaders = (): Record<string, string> => {
+    const isLocalHost = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+    const activeToken = operatorToken || getAccessToken();
+    if (isLocalHost && activeToken) {
+      return { Authorization: `Bearer ${activeToken}` };
+    }
     if (remoteSession) {
       const expiry = getAccessTokenExpiryInfo(remoteSession);
       const token = (remoteSession.accessToken && !expiry.isExpired)
         ? remoteSession.accessToken
-        : remoteSession.token;
+        : remoteSession.token || getDeviceToken();
       if (token) return { Authorization: `Bearer ${token}` };
     }
-    if (operatorToken) {
-      const expiry = getAccessTokenExpiryInfo(operatorToken);
+    if (activeToken) {
+      const expiry = getAccessTokenExpiryInfo(activeToken);
       if (!expiry.isExpired) {
-        return { Authorization: `Bearer ${operatorToken}` };
+        return { Authorization: `Bearer ${activeToken}` };
       }
     }
-    try {
-      const stored = localStorage.getItem("myraa_operator_session");
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed?.tokens?.accessToken) {
-          return { Authorization: `Bearer ${parsed.tokens.accessToken}` };
-        }
-      }
-    } catch {}
     return getStoredRemoteAuthHeaders();
   };
 
@@ -584,6 +591,7 @@ export default function App() {
   // V2: Settings + wake word state
   const [settings, setSettings] = useState<MyraaSettings>(() => loadSettings());
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [settingsRequestedTab, setSettingsRequestedTab] = useState<"general" | "voice" | "system" | "security" | "memory" | "about">("general");
   const showSettingsRef = useRef<boolean>(false);
   useEffect(() => { showSettingsRef.current = showSettings; }, [showSettings]);
 
@@ -632,19 +640,17 @@ export default function App() {
       try {
         await fetch(`/api/remote/devices/${remoteSession.deviceId}`, {
           method: "DELETE",
+          credentials: "same-origin",
           headers: {
-            Authorization: `Bearer ${remoteSession.token || remoteSession.accessToken}`,
+            Authorization: `Bearer ${remoteSession.token || remoteSession.accessToken || getDeviceToken() || ""}`,
           },
         });
       } catch {
         /* best effort */
       }
     }
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* ignore */
-    }
+    clearAuthTokens();
+    clearSessionMetadata();
     setRemoteSession(null);
     if (sessionRef.current) {
       sessionRef.current.disconnect();
@@ -706,7 +712,7 @@ export default function App() {
             const updated: StoredRemoteSession = { ...remoteSession, role: fetchedRole };
             setRemoteSession(updated);
             try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+              saveSessionMetadata(updated);
             } catch {}
           }
         }
@@ -720,82 +726,162 @@ export default function App() {
 
   // Fetch initial recollections from backend database
   useEffect(() => {
-    const token = operatorToken || remoteSession?.accessToken;
-    if (!token) return; // Wait until operator or device token is available to prevent 401 Unauthorized
+    let cancelled = false;
     const loadMemories = async () => {
+      const hasToken = Boolean(
+        remoteSession?.accessToken || remoteSession?.token || operatorToken || getAccessToken(),
+      );
+      if (!hasToken) return;
       try {
-        const res = await fetch("/api/memories", { headers: getAuthHeaders() });
-        if (res.ok) {
+        const res = await fetch("/api/memories", {
+          credentials: "same-origin",
+          headers: getAuthHeaders(),
+        });
+        if (res.ok && !cancelled) {
           const data = await res.json();
           if (Array.isArray(data)) {
             setMemories(data);
           }
+        } else if (res.status === 401 && !cancelled) {
+          // If 401 occurs, auto-refresh operator session from backend
+          try {
+            clearAuthTokens();
+            const sessRes = await fetch("/api/security/session", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                deviceId: "desktop_local",
+                identityId: "local_operator",
+                role: "standard",
+              }),
+            });
+            if (sessRes.ok && !cancelled) {
+              const sessData = await sessRes.json();
+              if (sessData?.tokens?.accessToken) {
+                // SEC-11: Hold refreshed tokens in memory only
+                setAuthTokens({
+                  accessToken: sessData.tokens.accessToken,
+                  refreshToken: sessData.tokens.refreshToken,
+                });
+                setOperatorToken(sessData.tokens.accessToken);
+                const retryRes = await fetch("/api/memories", {
+                  credentials: "same-origin",
+                  headers: { Authorization: `Bearer ${sessData.tokens.accessToken}` },
+                });
+                if (retryRes.ok && !cancelled) {
+                  const retryData = await retryRes.json();
+                  if (Array.isArray(retryData)) setMemories(retryData);
+                }
+              }
+            }
+          } catch {}
         }
       } catch (err) {
         console.error("Initial persistent recollections load failure:", err);
       }
     };
     loadMemories();
+    return () => {
+      cancelled = true;
+    };
   }, [operatorToken, remoteSession?.accessToken]);
 
-  const handleAddManualMemory = async (category: MemoryCategory, text: string) => {
+  const refreshMemories = async (): Promise<void> => {
+    try {
+      const refreshed = await fetch("/api/memories", {
+        credentials: "same-origin",
+        headers: getAuthHeaders(),
+      });
+      if (refreshed.ok) {
+        const data = await refreshed.json();
+        if (Array.isArray(data)) {
+          setMemories(data);
+        }
+      }
+    } catch (err) {
+      console.error("Failed to refresh memories:", err);
+    }
+  };
+
+  const handleAddManualMemory = async (category: MemoryCategory, text: string): Promise<MemoryMutationOutcome> => {
     try {
       const resp = await fetch("/api/memories", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ category, text })
+        body: JSON.stringify({ category, text }),
       });
-      if (resp.ok || resp.status === 202) {
-        const refreshed = await fetch("/api/memories", { headers: getAuthHeaders() });
-        if (refreshed.ok) {
-          const data = await refreshed.json();
-          if (Array.isArray(data)) {
-            setMemories(data);
-          }
-        }
+      const data = await resp.json().catch(() => ({}));
+      const outcome = evaluateMemoryMutationResponse(resp.status, data);
+      if (outcome.isCommitted) {
+        await refreshMemories();
       }
-    } catch (err) {
+      return outcome;
+    } catch (err: any) {
       console.error("Manual database recollect upload error:", err);
+      return {
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: err?.message || "Failed to propose memory.",
+      };
     }
   };
 
-  const handleDeleteMemory = async (id: string) => {
+  const handleDeleteMemory = async (id: string): Promise<MemoryMutationOutcome> => {
     try {
       const resp = await fetch(`/api/memories/${id}`, {
         method: "DELETE",
+        credentials: "same-origin",
         headers: getAuthHeaders(),
       });
-      if (resp.ok || resp.status === 202) {
-        setMemories((prev) => prev.filter(m => m.id !== id));
-        const refreshed = await fetch("/api/memories", { headers: getAuthHeaders() });
-        if (refreshed.ok) {
-          const data = await refreshed.json();
-          if (Array.isArray(data)) {
-            setMemories(data);
-          }
-        }
+      const data = await resp.json().catch(() => ({}));
+      const outcome = evaluateMemoryMutationResponse(resp.status, data);
+      // BM-AUD-06 fix: ONLY remove from state if actually committed (HTTP 200), NEVER on 202 pending_approval
+      if (outcome.isCommitted) {
+        setMemories((prev) => prev.filter((m) => m.id !== id));
+        await refreshMemories();
       }
-    } catch (err) {
+      return outcome;
+    } catch (err: any) {
       console.error("Manual memory delete execution failed:", err);
+      return {
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: err?.message || "Failed to propose memory deletion.",
+      };
     }
   };
 
-  const handleUpdateMemory = async (id: string, text: string, category?: MemoryCategory) => {
+  const handleUpdateMemory = async (
+    id: string,
+    text: string,
+    category?: MemoryCategory,
+  ): Promise<MemoryMutationOutcome> => {
     try {
       const resp = await fetch(`/api/memories/${id}`, {
         method: "PATCH",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ text, category }),
       });
-      if (resp.ok || resp.status === 202) {
-        setMemories((prev) =>
-          prev.map((m) =>
-            m.id === id ? { ...m, text, category: category || m.category, updatedAt: new Date().toISOString() } : m
-          )
-        );
+      const data = await resp.json().catch(() => ({}));
+      const outcome = evaluateMemoryMutationResponse(resp.status, data);
+      // BM-AUD-06 fix: NEVER optimistically mutate memory text/category on HTTP 202 pending_approval
+      if (outcome.isCommitted) {
+        await refreshMemories();
       }
-    } catch (err) {
+      return outcome;
+    } catch (err: any) {
       console.error("Manual memory update execution failed:", err);
+      return {
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: err?.message || "Failed to propose memory update.",
+      };
     }
   };
 
@@ -1253,7 +1339,7 @@ export default function App() {
     confidence: string;
   }>({
     app: "Chrome",
-    project: "MYRAA AI",
+    project: "Myraa AI",
     file: "frontend/App.tsx",
     task: "UI redesign",
     confidence: "94% • HIGH",
@@ -1261,6 +1347,7 @@ export default function App() {
 
   // 8. Security Indicator & Security Center Popover State
   const [showSecurityCenter, setShowSecurityCenter] = useState<boolean>(false);
+  const [desktopGateInfo, setDesktopGateInfo] = useState<{ unlocked: boolean; isConfigured: boolean } | null>(null);
   const securityCenterRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1271,6 +1358,12 @@ export default function App() {
     };
     if (showSecurityCenter) {
       document.addEventListener("mousedown", handleClickOutside);
+      fetch("/api/security/desktop-gate/status", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setDesktopGateInfo({ unlocked: Boolean(d.unlocked), isConfigured: Boolean(d.isConfigured) });
+        })
+        .catch(() => {});
     }
     return () => {
       document.removeEventListener("mousedown", handleClickOutside);
@@ -1298,10 +1391,16 @@ export default function App() {
           const data = await res.json();
           if (data.ok && data.unifiedContext) {
             const ctx = data.unifiedContext;
+            const formatProject = (p: string | null | undefined): string => {
+              if (!p) return "Myraa AI";
+              const name = p.split(/[\/\\]/).pop() || p;
+              if (/^sora(\s*ai)?$/i.test(name.trim())) return "Myraa AI";
+              return name.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa");
+            };
             setLiveContext((prev) => ({
               ...prev,
               app: ctx.currentApplication || prev.app,
-              project: ctx.currentProject ? ctx.currentProject.split(/[\/\\]/).pop() || prev.project : prev.project,
+              project: formatProject(ctx.currentProject) || prev.project,
               file: ctx.currentFile || prev.file,
               task: ctx.currentTask || prev.task,
             }));
@@ -1741,6 +1840,28 @@ export default function App() {
                         Active
                       </span>
                     </div>
+
+                    <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-[#202938]/60">
+                      <span className="text-slate-600 dark:text-[#8994A6]">Desktop Code</span>
+                      <button
+                        onClick={() => {
+                          setShowSecurityCenter(false);
+                          setSettingsRequestedTab("security");
+                          setShowSettings(true);
+                        }}
+                        className={`text-[11px] font-semibold hover:underline cursor-pointer ${
+                          desktopGateInfo?.isConfigured
+                            ? "text-[#0284C7] dark:text-[#00F0FF]"
+                            : "text-amber-600 dark:text-amber-400"
+                        }`}
+                      >
+                        {desktopGateInfo
+                          ? desktopGateInfo.isConfigured
+                            ? `${desktopGateInfo.unlocked ? "Unlocked" : "Locked"} · Change →`
+                            : "Not Set · Set Code →"
+                          : "Set / Change →"}
+                      </button>
+                    </div>
                   </div>
 
                   {/* SYSTEM STATUS Banner */}
@@ -2175,7 +2296,7 @@ export default function App() {
                       CURRENT PROJECT
                     </div>
                     <div className="text-sm font-semibold text-slate-900 dark:text-[#F4F7FB] mt-0.5">
-                      {liveContext.project}
+                      {liveContext.project?.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa") || "Myraa AI"}
                     </div>
                   </div>
 
@@ -2796,6 +2917,8 @@ export default function App() {
           onAddMemory={handleAddManualMemory}
           onDeleteMemory={handleDeleteMemory}
           onUpdateMemory={handleUpdateMemory}
+          getAuthHeaders={getAuthHeaders}
+          onRefreshMemories={refreshMemories}
           themeColor={themeColor}
         />
       </ErrorBoundary>
@@ -2814,6 +2937,7 @@ export default function App() {
         <SettingsPanel
           isOpen={showSettings}
           onClose={() => setShowSettings(false)}
+          requestedTab={settingsRequestedTab}
           settings={settings}
           onChange={handleSettingsChange}
           themeColor={themeColor}
@@ -2893,6 +3017,7 @@ export default function App() {
           isOpen={showControlHub}
           onClose={() => setShowControlHub(false)}
           defaultSurface="desktop"
+          getAuthHeaders={getAuthHeaders}
         />
       </ErrorBoundary>
 

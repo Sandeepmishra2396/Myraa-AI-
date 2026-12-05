@@ -11,6 +11,7 @@
  */
 
 import crypto from "crypto";
+import fs from "fs";
 import type {
   IdentityRole,
   SessionRecord,
@@ -20,13 +21,23 @@ import type {
 import {
   ACCESS_TOKEN_TTL_MS,
   REFRESH_TOKEN_TTL_MS,
+  SESSION_IDLE_TIMEOUT_MS,
+  MAX_SESSION_LIFETIME_MS,
   STEP_UP_TTL_MS,
   STEP_UP_GRACE_MS,
   AUTH_MAX_FAILED_ATTEMPTS,
   AUTH_LOCKOUT_MS,
 } from "./SecurityTypes.ts";
 import { securityAuditLogger } from "./SecurityAuditLogger.ts";
-import { getPersistentServerSecret } from "../server_paths.ts";
+import { getPersistentServerSecret, dataFile } from "../server_paths.ts";
+
+export interface RevocationTombstone {
+  id: string; // sessionId or deviceId
+  type: "session" | "device";
+  revokedAt: number;
+  expiresAt: number;
+  reason: string;
+}
 
 interface StepUpChallenge {
   sessionId: string;
@@ -48,19 +59,134 @@ export class IdentityAuthManager {
   private _tokenFamilies = new Map<string, TokenFamily>(); // familyId -> TokenFamily
   private _stepUpChallenges = new Map<string, StepUpChallenge>(); // challengeId -> StepUpChallenge
   private _ipAttempts = new Map<string, IpAuthAttempt>(); // ip -> IpAuthAttempt
+  private _revokedSessions = new Set<string>();
+  private _revokedDevices = new Set<string>();
+  private _revocationDetails = new Map<string, RevocationTombstone>();
+  private _writeQueue: Promise<void> = Promise.resolve();
 
   constructor() {
     this.resetForTesting();
   }
 
+  private _revocationsFilePath(): string {
+    return dataFile("auth_revocations.json");
+  }
+
+  private _loadRevocations(): void {
+    try {
+      const filePath = this._revocationsFilePath();
+      if (fs.existsSync(filePath)) {
+        const raw = fs.readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "").trim();
+        if (raw) {
+          const list: RevocationTombstone[] = JSON.parse(raw);
+          if (Array.isArray(list)) {
+            const now = Date.now();
+            for (const item of list) {
+              if (item && item.id && item.expiresAt > now) {
+                if (item.type === "device") {
+                  this._revokedDevices.add(item.id);
+                } else {
+                  this._revokedSessions.add(item.id);
+                }
+                this._revocationDetails.set(item.id, item);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      /* non-fatal fallback */
+    }
+  }
+
+  private _persistRevocationsAsync(): Promise<void> {
+    const filePath = this._revocationsFilePath();
+    const list = Array.from(this._revocationDetails.values());
+    const nextWrite = this._writeQueue.then(async () => {
+      try {
+        const json = JSON.stringify(list, null, 2);
+        const tmpFile = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+        await fs.promises.writeFile(tmpFile, json, "utf-8");
+        let renamed = false;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          try {
+            await fs.promises.rename(tmpFile, filePath);
+            renamed = true;
+            break;
+          } catch (err: any) {
+            if ((err.code === "EPERM" || err.code === "EBUSY") && attempt < 9) {
+              await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+              continue;
+            }
+            try {
+              await fs.promises.copyFile(tmpFile, filePath);
+              await fs.promises.unlink(tmpFile);
+              renamed = true;
+              break;
+            } catch {
+              throw err;
+            }
+          }
+        }
+        if (!renamed) {
+          await fs.promises.copyFile(tmpFile, filePath);
+          try { await fs.promises.unlink(tmpFile); } catch {}
+        }
+      } catch (err) {
+        console.error("[IdentityAuthManager] Failed to persist revocations:", err);
+      }
+    });
+
+    this._writeQueue = nextWrite.catch(() => {});
+    return nextWrite;
+  }
+
   /**
    * Reset state for testing.
    */
-  resetForTesting(): void {
+  resetForTesting(keepPersistentRevocations = false): void {
     this._sessions.clear();
     this._tokenFamilies.clear();
     this._stepUpChallenges.clear();
     this._ipAttempts.clear();
+    if (!keepPersistentRevocations) {
+      this._revokedSessions.clear();
+      this._revokedDevices.clear();
+      this._revocationDetails.clear();
+      try {
+        const filePath = this._revocationsFilePath();
+        if (fs.existsSync(filePath)) {
+          fs.writeFileSync(filePath, "[]", "utf-8");
+        }
+      } catch {}
+    } else {
+      this._loadRevocations();
+    }
+  }
+
+  /**
+   * Simulates a process or server restart by wiping ephemeral in-memory sessions
+   * while reloading persistent state and revocation tombstones from disk.
+   */
+  simulateServerRestart(): void {
+    this._sessions.clear();
+    this._tokenFamilies.clear();
+    this._stepUpChallenges.clear();
+    this._ipAttempts.clear();
+    this._revokedSessions.clear();
+    this._revokedDevices.clear();
+    this._revocationDetails.clear();
+    this._loadRevocations();
+  }
+
+  isSessionRevoked(sessionId: string): boolean {
+    if (this._revokedSessions.has(sessionId)) return true;
+    const session = this._sessions.get(sessionId);
+    return Boolean(session?.revoked);
+  }
+
+  isDeviceRevoked(deviceId: string): boolean {
+    return this._revokedDevices.has(deviceId);
   }
 
   // ---------------------------------------------------------------------------
@@ -274,9 +400,46 @@ export class IdentityAuthManager {
         return { valid: false, error: "TOKEN_EXPIRED: Access token has expired. Please refresh." };
       }
 
-      const session = this._sessions.get(payload.sid);
+      // SEC-14: Check persistent and in-memory revocation lists
+      if (this._revokedSessions.has(payload.sid)) {
+        const detail = this._revocationDetails.get(payload.sid);
+        return {
+          valid: false,
+          error: `SESSION_REVOKED: ${detail?.reason || "Session has been revoked."}`,
+        };
+      }
+      if (payload.did && this._revokedDevices.has(payload.did)) {
+        const detail = this._revocationDetails.get(payload.did);
+        return {
+          valid: false,
+          error: `SESSION_REVOKED: ${detail?.reason || "Device has been revoked."}`,
+        };
+      }
+
+      let session = this._sessions.get(payload.sid);
+      const now = Date.now();
+
       if (!session) {
-        return { valid: false, error: "SESSION_NOT_FOUND: Session no longer exists." };
+        // Enforce maximum total session lifetime
+        if (payload.iat && now - payload.iat * 1000 > MAX_SESSION_LIFETIME_MS) {
+          return { valid: false, error: "SESSION_EXPIRED: Maximum session lifetime exceeded." };
+        }
+
+        // Re-hydrate session if HMAC signature is valid, token is unexpired, and neither session nor device is revoked
+        const rehydratedSession: SessionRecord = {
+          sessionId: payload.sid,
+          deviceId: payload.did || "local_desktop",
+          identityId: payload.sub || "local_operator",
+          role: payload.role || "standard",
+          createdAt: payload.iat ? payload.iat * 1000 : now,
+          expiresAt: payload.exp ? payload.exp * 1000 : now + ACCESS_TOKEN_TTL_MS,
+          lastActivityAt: now,
+          ipAddress: ipAddress || "127.0.0.1",
+          userAgent: "rehydrated",
+          revoked: false,
+        };
+        this._sessions.set(payload.sid, rehydratedSession);
+        session = rehydratedSession;
       }
 
       if (session.revoked) {
@@ -286,13 +449,45 @@ export class IdentityAuthManager {
         };
       }
 
-      const family = this._tokenFamilies.get(payload.fam);
-      if (!family || family.revoked) {
+      // Check absolute expiration
+      if (session.expiresAt && now > session.expiresAt) {
+        return { valid: false, error: "SESSION_EXPIRED: Session has expired. Please refresh." };
+      }
+
+      // Check idle timeout
+      if (session.lastActivityAt && now - session.lastActivityAt > SESSION_IDLE_TIMEOUT_MS) {
+        session.revoked = true;
+        session.revokedReason = "SESSION_EXPIRED: Idle timeout exceeded.";
+        this._revokedSessions.add(session.sessionId);
+        this._revocationDetails.set(session.sessionId, {
+          id: session.sessionId,
+          type: "session",
+          revokedAt: now,
+          expiresAt: now + MAX_SESSION_LIFETIME_MS,
+          reason: "SESSION_EXPIRED: Idle timeout exceeded.",
+        });
+        this._persistRevocationsAsync();
+        return { valid: false, error: "SESSION_EXPIRED: Session has expired due to inactivity." };
+      }
+
+      let family = this._tokenFamilies.get(payload.fam);
+      if (!family) {
+        family = {
+          familyId: payload.fam,
+          sessionId: payload.sid,
+          currentRefreshTokenHash: "",
+          usedRefreshTokenHashes: [],
+          revoked: false,
+          createdAt: now,
+        };
+        this._tokenFamilies.set(payload.fam, family);
+      }
+      if (family.revoked) {
         return { valid: false, error: "TOKEN_FAMILY_REVOKED: Token family has been revoked." };
       }
 
       // Refresh activity timestamp
-      session.lastActivityAt = Date.now();
+      session.lastActivityAt = now;
 
       return { valid: true, session: { ...session } };
     } catch {
@@ -368,6 +563,14 @@ export class IdentityAuthManager {
     ipAddress = "unknown",
     userAgent = "unknown",
   ): SessionRecord {
+    // SEC-14: Fail closed if session or device was revoked
+    if (this._revokedSessions.has(claims.sid)) {
+      throw new Error("SESSION_REVOKED: Session has been revoked.");
+    }
+    if (claims.did && this._revokedDevices.has(claims.did)) {
+      throw new Error("SESSION_REVOKED: Device has been revoked.");
+    }
+
     const existing = this._sessions.get(claims.sid);
     if (existing) {
       if (existing.revoked) {
@@ -454,6 +657,15 @@ export class IdentityAuthManager {
       family.revoked = true;
       session.revoked = true;
       session.revokedReason = "TOKEN_REPLAY_DETECTED: Stolen or replayed refresh token presented.";
+      this._revokedSessions.add(session.sessionId);
+      this._revocationDetails.set(session.sessionId, {
+        id: session.sessionId,
+        type: "session",
+        revokedAt: Date.now(),
+        expiresAt: Date.now() + MAX_SESSION_LIFETIME_MS,
+        reason: session.revokedReason,
+      });
+      this._persistRevocationsAsync();
 
       securityAuditLogger.logEvent({
         eventType: "TOKEN_REPLAY_DETECTED",
@@ -474,9 +686,34 @@ export class IdentityAuthManager {
     }
 
     // Check if token family or session is already revoked
-    if (family.revoked || session.revoked) {
+    if (
+      family.revoked ||
+      session.revoked ||
+      this._revokedSessions.has(session.sessionId) ||
+      (session.deviceId && this._revokedDevices.has(session.deviceId))
+    ) {
       this.recordFailedAttempt(ipAddress, "Revoked session refresh attempt");
       throw new Error("SESSION_REVOKED: Session or token family has been revoked.");
+    }
+
+    // SEC-14: Check idle timeout & absolute expiration
+    const now = Date.now();
+    if (session.expiresAt && now > session.expiresAt) {
+      throw new Error("SESSION_EXPIRED: Session has expired.");
+    }
+    if (session.lastActivityAt && now - session.lastActivityAt > SESSION_IDLE_TIMEOUT_MS) {
+      session.revoked = true;
+      session.revokedReason = "SESSION_EXPIRED: Idle timeout exceeded.";
+      this._revokedSessions.add(session.sessionId);
+      this._revocationDetails.set(session.sessionId, {
+        id: session.sessionId,
+        type: "session",
+        revokedAt: now,
+        expiresAt: now + MAX_SESSION_LIFETIME_MS,
+        reason: "SESSION_EXPIRED: Idle timeout exceeded.",
+      });
+      this._persistRevocationsAsync();
+      throw new Error("SESSION_EXPIRED: Session has expired due to inactivity.");
     }
 
     // Verify current refresh token hash
@@ -499,7 +736,6 @@ export class IdentityAuthManager {
     family.currentRefreshTokenHash = this._hash(newRawRefreshToken);
 
     // 3. Update session
-    const now = Date.now();
     session.lastActivityAt = now;
 
     // 4. Generate new short-lived access token
@@ -540,11 +776,23 @@ export class IdentityAuthManager {
    * Revoke a single active session by ID.
    */
   revokeSession(sessionId: string, reason = "Revoked by operator"): boolean {
-    const session = this._sessions.get(sessionId);
-    if (!session) return false;
+    const now = Date.now();
+    const tombstone: RevocationTombstone = {
+      id: sessionId,
+      type: "session",
+      revokedAt: now,
+      expiresAt: now + MAX_SESSION_LIFETIME_MS,
+      reason,
+    };
+    this._revokedSessions.add(sessionId);
+    this._revocationDetails.set(sessionId, tombstone);
+    this._persistRevocationsAsync();
 
-    session.revoked = true;
-    session.revokedReason = reason;
+    const session = this._sessions.get(sessionId);
+    if (session) {
+      session.revoked = true;
+      session.revokedReason = reason;
+    }
 
     // Invalidate token families tied to this session
     for (const family of this._tokenFamilies.values()) {
@@ -556,11 +804,11 @@ export class IdentityAuthManager {
     securityAuditLogger.logEvent({
       eventType: "SESSION_REVOKED",
       actor: {
-        identityId: session.identityId,
-        role: session.role,
-        ipAddress: session.ipAddress,
-        sessionId: session.sessionId,
-        deviceId: session.deviceId,
+        identityId: session?.identityId || "unknown",
+        role: session?.role || "guest",
+        ipAddress: session?.ipAddress || "127.0.0.1",
+        sessionId,
+        deviceId: session?.deviceId,
       },
       decision: "REVOKE",
       reason,
@@ -574,11 +822,24 @@ export class IdentityAuthManager {
    * Revoke all sessions associated with a specific device.
    */
   revokeDevice(deviceId: string, reason = "Device revoked"): number {
+    const now = Date.now();
+    const tombstone: RevocationTombstone = {
+      id: deviceId,
+      type: "device",
+      revokedAt: now,
+      expiresAt: now + MAX_SESSION_LIFETIME_MS,
+      reason,
+    };
+    this._revokedDevices.add(deviceId);
+    this._revocationDetails.set(deviceId, tombstone);
+    this._persistRevocationsAsync();
+
     let count = 0;
     for (const session of this._sessions.values()) {
       if (session.deviceId === deviceId && !session.revoked) {
         session.revoked = true;
         session.revokedReason = reason;
+        this._revokedSessions.add(session.sessionId);
         count++;
 
         for (const family of this._tokenFamilies.values()) {
@@ -603,6 +864,40 @@ export class IdentityAuthManager {
       }
     }
     return count;
+  }
+
+  /**
+   * Periodic sweep to prune expired sessions and stale revocation tombstones.
+   */
+  sweepExpiredSessions(): { expiredSessions: number; prunedRevocations: number } {
+    const now = Date.now();
+    let expiredSessions = 0;
+    let prunedRevocations = 0;
+
+    for (const [sid, session] of this._sessions.entries()) {
+      if (
+        (session.expiresAt && now > session.expiresAt) ||
+        (session.lastActivityAt && now - session.lastActivityAt > SESSION_IDLE_TIMEOUT_MS)
+      ) {
+        this._sessions.delete(sid);
+        expiredSessions++;
+      }
+    }
+
+    for (const [id, tombstone] of this._revocationDetails.entries()) {
+      if (tombstone.expiresAt && now > tombstone.expiresAt) {
+        this._revocationDetails.delete(id);
+        this._revokedSessions.delete(id);
+        this._revokedDevices.delete(id);
+        prunedRevocations++;
+      }
+    }
+
+    if (prunedRevocations > 0) {
+      this._persistRevocationsAsync();
+    }
+
+    return { expiredSessions, prunedRevocations };
   }
 
   /**
@@ -653,6 +948,13 @@ export class IdentityAuthManager {
   getSession(sessionId: string): SessionRecord | undefined {
     const session = this._sessions.get(sessionId);
     return session ? { ...session } : undefined;
+  }
+
+  updateSessionForTesting(sessionId: string, updates: Partial<SessionRecord>): void {
+    const session = this._sessions.get(sessionId);
+    if (session) {
+      Object.assign(session, updates);
+    }
   }
 
   // ---------------------------------------------------------------------------

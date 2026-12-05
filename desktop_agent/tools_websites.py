@@ -58,6 +58,14 @@ def open_url(url: str) -> str:
     ok = webbrowser.open(url, new=2)  # new tab in a new window group if possible
     if not ok:
         raise ToolError(f"Failed to open default browser for {url}.")
+    try:
+        from .tools_windows import wait_and_bring_to_foreground
+        wait_and_bring_to_foreground(
+            target=["Chrome", "Edge", "Firefox", "Brave", "Browser", "Opera"],
+            timeout_sec=2.5,
+        )
+    except Exception:
+        pass
     return url
 
 

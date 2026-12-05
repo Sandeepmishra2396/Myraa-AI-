@@ -90,15 +90,16 @@ export const RuntimeStatusIndicator: React.FC = () => {
       }
 
       // Probe cloud internet connectivity
-      let cloudConnected = false;
-      try {
-        const cloudRes = await fetch("https://myraa-ai-q0h3.onrender.com/health", {
-          cache: "no-store",
-          mode: "cors",
-        });
-        cloudConnected = cloudRes.ok;
-      } catch {
-        cloudConnected = false;
+      let cloudConnected = navigator.onLine;
+      if (isDesk || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+        cloudConnected = backendOk || navigator.onLine;
+      } else {
+        try {
+          const cloudRes = await fetch("/health", { cache: "no-store" });
+          cloudConnected = cloudRes.ok;
+        } catch {
+          cloudConnected = navigator.onLine;
+        }
       }
 
       setStatus((prev) => ({

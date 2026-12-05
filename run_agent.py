@@ -67,7 +67,11 @@ def main() -> None:
         raise
 
     try:
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn_kwargs: dict = {"host": host, "port": port, "log_level": "info"}
+        if sys.stderr is None or sys.stdout is None:
+            # PyInstaller console=False leaves stdio as None; disable uvicorn's isatty console formatter
+            uvicorn_kwargs["log_config"] = None
+        uvicorn.run(app, **uvicorn_kwargs)
     except Exception:
         log.exception("Fatal: uvicorn exited with an error.")
         raise

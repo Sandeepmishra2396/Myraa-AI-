@@ -591,8 +591,17 @@ describe("Phase 10D — MYRAA Automatic Threat Containment & Tamper Detection", 
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as any).port;
 
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/security/containments`);
+        const res = await fetch(`http://127.0.0.1:${port}/api/security/containments`, {
+          headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        });
         expect(res.status).toBe(200);
         const data = (await res.json()) as any;
         expect(data.success).toBe(true);
@@ -623,10 +632,17 @@ describe("Phase 10D — MYRAA Automatic Threat Containment & Tamper Detection", 
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as any).port;
 
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/security/containments/lift`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens.accessToken}` },
           body: JSON.stringify({ containmentId: record.containmentId }),
         });
         expect(res.status).toBe(200);
@@ -644,9 +660,18 @@ describe("Phase 10D — MYRAA Automatic Threat Containment & Tamper Detection", 
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as any).port;
 
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       try {
         // GET status
-        const getRes = await fetch(`http://127.0.0.1:${port}/api/security/integrity`);
+        const getRes = await fetch(`http://127.0.0.1:${port}/api/security/integrity`, {
+          headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        });
         expect(getRes.status).toBe(200);
         const getData = (await getRes.json()) as any;
         expect(getData.success).toBe(true);
@@ -656,7 +681,7 @@ describe("Phase 10D — MYRAA Automatic Threat Containment & Tamper Detection", 
         // POST verify
         const verifyRes = await fetch(`http://127.0.0.1:${port}/api/security/integrity/verify`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens.accessToken}` },
           body: JSON.stringify({ quarantineOnTamper: false }),
         });
         expect(verifyRes.status).toBe(200);

@@ -18,9 +18,16 @@
  *      - Dispatches sync events to connected desktop UI and paired Android companions.
  */
 
+import fs from "fs";
+import fsPromises from "fs/promises";
+import crypto from "crypto";
+import path from "path";
+import { dataFile } from "../server_paths.ts";
 import { MemoryStore, memoryStore } from "./MemoryStore.ts";
+import { memoryFreshnessEngine } from "./MemoryFreshnessEngine.ts";
 import { findSimilar, mergeText } from "./MemoryDeduplicator.ts";
-import { searchMemories as _searchMemories } from "./MemorySearch.ts";
+import { searchMemories as _searchMemories, searchMemoriesHybrid } from "./MemorySearch.ts";
+import { memoryVectorIndex } from "./MemoryVectorIndex.ts";
 import { makeEnhancedMemory } from "./MemoryExtractor.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
@@ -39,6 +46,13 @@ import type {
   Importance,
   Confidence,
   MemoryStatus,
+  KnowledgeCategory,
+  MemoryVerificationStatus,
+  MemorySourceProvenance,
+  MemoryRelationships,
+  MemoryScope,
+  MemoryEntityReference,
+  MemoryGovernanceReference,
 } from "./MemoryTypes.ts";
 
 // ---------------------------------------------------------------------------
@@ -50,6 +64,9 @@ const SENSITIVE_CREDENTIAL_PATTERNS: readonly RegExp[] = Object.freeze([
   /\bAIza[0-9A-Za-z_\-]{20,}\b/i,
   // OpenAI / Anthropic API keys
   /\bsk-[0-9a-zA-Z_\-]{20,}\b/i,
+  // GitHub personal access tokens
+  /\bgh[pousr]_[A-Za-z0-9_]{30,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{30,}\b/,
   // MYRAA / Sora device, access, and refresh tokens
   /\b(?:sora_(?:conf|tok|dev)_[A-Za-z0-9_\-.]+|myraa_(?:at|rf)_[A-Za-z0-9_\-.]+)\b/i,
   // Bearer authentication tokens
@@ -71,18 +88,69 @@ export interface WsBroadcastRecipientContext {
   role?: string;
   isLocal?: boolean;
   isStepUpAuthenticated?: boolean;
+  sessionId?: string;
+}
+
+/**
+ * Derive an authenticated WebSocket recipient context from server-bound socket state.
+ * Fail-closed: returns undefined when no valid server-verified session/device exists.
+ */
+export function resolveWsBroadcastRecipient(
+  clientWs: any,
+): WsBroadcastRecipientContext | undefined {
+  if (!clientWs || typeof clientWs !== "object") return undefined;
+
+  const wsSession = clientWs.remoteSession;
+  if (wsSession && typeof wsSession === "object") {
+    if (wsSession.authenticated === false) {
+      return undefined;
+    }
+    const resolvedIdentity =
+      wsSession.identityId ||
+      (wsSession.isLocal && wsSession.deviceId === "local_desktop"
+        ? "local_operator"
+        : wsSession.deviceId);
+    if (!resolvedIdentity || typeof resolvedIdentity !== "string") {
+      return undefined;
+    }
+    const stepUpUnexpired =
+      !wsSession.stepUpExpiresAt || Date.now() < Number(wsSession.stepUpExpiresAt);
+    return {
+      identityId: resolvedIdentity,
+      role: String(wsSession.role || "standard"),
+      isLocal: Boolean(wsSession.isLocal),
+      isStepUpAuthenticated: Boolean(wsSession.isStepUpAuthenticated && stepUpUnexpired),
+      sessionId: typeof wsSession.sessionId === "string" ? wsSession.sessionId : undefined,
+    };
+  }
+
+  const remoteDevice = clientWs.remoteDevice;
+  if (remoteDevice && typeof remoteDevice === "object") {
+    const resolvedIdentity = remoteDevice.identityId || remoteDevice.deviceId;
+    if (resolvedIdentity && typeof resolvedIdentity === "string") {
+      return {
+        identityId: resolvedIdentity,
+        role: String(remoteDevice.role || "standard"),
+        isLocal: Boolean(remoteDevice.isLocal),
+        isStepUpAuthenticated: false,
+      };
+    }
+  }
+
+  return undefined;
 }
 
 /**
  * Filter and DLP-sanitize memory records before sending over WebSocket `memory_sync`
- * (FINDING-AUD-09). Enforces:
+ * (FINDING-AUD-09 / BM-AUD-03). Enforces:
+ *   0. Fail-closed during Emergency Stop or Security Lockdown; drops archived/expired records.
  *   1. Authenticated recipient required (returns [] if recipient has no identityId).
  *   2. Ownership filtering: drops records explicitly owned by another actor unless
  *      recipient is a local admin.
  *   3. Sensitive-category gating: drops `identity`, `credentials`, and `behavior`
  *      records unless the recipient session is step-up authenticated.
- *   4. DLP filtering: drops records failing isDlpClean and redacts residual secrets,
- *      stripping any token/proof fields.
+ *   4. DLP + OutputDataFirewall filtering: drops records failing isDlpClean or triggering
+ *      OutputDataFirewall redaction, and strips any token/proof fields.
  */
 export function filterMemoriesForWsBroadcast<T extends Partial<EnhancedMemory>>(
   memories: T[],
@@ -90,6 +158,9 @@ export function filterMemoriesForWsBroadcast<T extends Partial<EnhancedMemory>>(
 ): T[] {
   if (!Array.isArray(memories) || memories.length === 0) return [];
   if (!recipient || !recipient.identityId) return [];
+  if (emergencyStopCoordinator.isActive() || securityPolicyEngine.getMode() === "LOCKDOWN") {
+    return [];
+  }
 
   const allowSensitive = Boolean(recipient.isStepUpAuthenticated);
   const isLocalAdmin = Boolean(recipient.isLocal && recipient.role === "admin");
@@ -97,6 +168,14 @@ export function filterMemoriesForWsBroadcast<T extends Partial<EnhancedMemory>>(
   const filtered: T[] = [];
   for (const mem of memories) {
     if (!mem || typeof mem !== "object") continue;
+
+    // 0. Lifecycle check: never broadcast archived or expired memories
+    if (String((mem as any).status || "").toLowerCase() === "archived") {
+      continue;
+    }
+    if ((mem as any).expiresAt && MemoryStore.isExpired(mem as any)) {
+      continue;
+    }
 
     // 1. Category policy: never broadcast sensitive categories without step-up auth
     const cat = String(mem.category || "").toLowerCase();
@@ -117,19 +196,59 @@ export function filterMemoriesForWsBroadcast<T extends Partial<EnhancedMemory>>(
     }
 
     // 3. DLP filtering — drop dirty secret records completely
-    if (!isDlpClean(mem.text) || (mem.key && !isDlpClean(mem.key))) {
+    const provenanceText = (mem as any).provenance ? String((mem as any).provenance) : "";
+    if (
+      !isDlpClean(mem.text) ||
+      (mem.key && !isDlpClean(mem.key)) ||
+      (provenanceText && !isDlpClean(provenanceText))
+    ) {
       continue;
     }
 
-    // 4. Redact any residual secret patterns via OutputDataFirewall and strip sensitive/token properties
-    const { sanitized } = outputDataFirewall.sanitizeResult(mem.text || "");
+    // 4. OutputDataFirewall filtering per string field & strip sensitive/token properties
+    const textResult = outputDataFirewall.sanitizeResult(String(mem.text || ""), {
+      toolName: "ws_memory_sync",
+      sessionId: recipient.sessionId,
+    });
+    if (textResult.redactedCount > 0) {
+      continue;
+    }
+
+    let safeKey = mem.key;
+    if (typeof mem.key === "string" && mem.key.length > 0) {
+      const keyResult = outputDataFirewall.sanitizeResult(mem.key, {
+        toolName: "ws_memory_sync",
+        sessionId: recipient.sessionId,
+      });
+      if (keyResult.redactedCount > 0) {
+        continue;
+      }
+      safeKey = keyResult.sanitized;
+    }
+
     const {
       oneTimeToken: _tok,
       proof: _proof,
       signature: _sig,
       ...safeCopy
     } = mem as any;
-    safeCopy.text = sanitized;
+    safeCopy.text = textResult.sanitized;
+    if (safeKey !== undefined) {
+      safeCopy.key = safeKey;
+    }
+    if (provenanceText) {
+      const provResult = outputDataFirewall.sanitizeResult(provenanceText, {
+        toolName: "ws_memory_sync",
+        sessionId: recipient.sessionId,
+      });
+      if (provResult.redactedCount > 0) {
+        continue;
+      }
+      safeCopy.provenance = provResult.sanitized;
+    }
+    if (mem.createdAt || mem.updatedAt) {
+      safeCopy.freshness = memoryFreshnessEngine.toFreshnessMetadata(mem as EnhancedMemory);
+    }
     filtered.push(safeCopy as T);
   }
   return filtered;
@@ -153,15 +272,27 @@ export function isDlpClean(text?: string): boolean {
 // SharedMemoryManager Class
 // ---------------------------------------------------------------------------
 
+const MAX_PROCESSED_MUTATIONS = 2000;
+const DEFAULT_SYNC_IDEMPOTENCY_FILE = dataFile("shared_sync_idempotency.json");
+
 export class SharedMemoryManager {
   private _store?: MemoryStore;
-  private _processedMutations = new Set<string>(); // clientMutationId idempotency cache
+  private _idempotencyFilePath: string;
+  private _idempotencyLoaded = false;
+  private _processedMutations = new Map<string, string>(); // `${deviceId}::${clientMutationId}` -> ISO timestamp
+  private _inFlightMutations = new Map<string, Promise<void>>();
+  private _idempotencyWriteQueue: Promise<void> = Promise.resolve();
   private _syncListeners: Array<(event: SharedMemorySyncEvent) => void> = [];
 
-  constructor(store?: MemoryStore) {
+  constructor(store?: MemoryStore, options?: { idempotencyFilePath?: string }) {
     if (store) {
       this._store = store;
     }
+    this._idempotencyFilePath =
+      options?.idempotencyFilePath ||
+      (store && store !== memoryStore
+        ? dataFile(`shared_sync_idempotency_${crypto.randomBytes(6).toString("hex")}.json`)
+        : DEFAULT_SYNC_IDEMPOTENCY_FILE);
   }
 
   private get store(): MemoryStore {
@@ -169,6 +300,85 @@ export class SharedMemoryManager {
       this._store = memoryStore;
     }
     return this._store;
+  }
+
+  private _scopedMutationKey(deviceId: string, clientMutationId: string): string {
+    return `${(deviceId || "unknown").trim()}::${clientMutationId.trim()}`;
+  }
+
+  private async _ensureIdempotencyLoaded(): Promise<void> {
+    if (this._idempotencyLoaded) return;
+    try {
+      const raw = await fsPromises.readFile(this._idempotencyFilePath, "utf-8");
+      const parsed = JSON.parse(raw) as { entries?: Array<[string, string]> };
+      if (parsed && Array.isArray(parsed.entries)) {
+        this._processedMutations.clear();
+        for (const pair of parsed.entries) {
+          if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+            this._processedMutations.set(pair[0], pair[1]);
+          }
+        }
+      }
+    } catch {
+      /* missing or corrupt sidecar starts clean without duplicating live writes */
+      this._processedMutations.clear();
+    } finally {
+      this._idempotencyLoaded = true;
+    }
+  }
+
+  private async _persistIdempotency(): Promise<void> {
+    const entries = Array.from(this._processedMutations.entries()).slice(-MAX_PROCESSED_MUTATIONS);
+    const json = JSON.stringify(
+      { version: 1, updatedAt: new Date().toISOString(), entries },
+      null,
+      2,
+    );
+    const runWrite = async () => {
+      const tmp = `${this._idempotencyFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      try {
+        await fsPromises.mkdir(path.dirname(this._idempotencyFilePath), { recursive: true });
+        await fsPromises.writeFile(tmp, json, "utf-8");
+        try {
+          await fsPromises.rename(tmp, this._idempotencyFilePath);
+        } catch (renameErr: any) {
+          if (renameErr?.code === "EPERM" || renameErr?.code === "EBUSY" || renameErr?.code === "EACCES") {
+            await fsPromises.copyFile(tmp, this._idempotencyFilePath);
+            await fsPromises.unlink(tmp).catch(() => {});
+          } else {
+            throw renameErr;
+          }
+        }
+      } catch (err) {
+        await fsPromises.unlink(tmp).catch(() => {});
+        throw err;
+      }
+    };
+    const next = this._idempotencyWriteQueue.then(runWrite, runWrite);
+    this._idempotencyWriteQueue = next.catch(() => {});
+    return next;
+  }
+
+  private async _hasProcessedMutation(deviceId: string, clientMutationId?: string): Promise<boolean> {
+    if (!clientMutationId || !clientMutationId.trim()) return false;
+    await this._ensureIdempotencyLoaded();
+    return this._processedMutations.has(this._scopedMutationKey(deviceId, clientMutationId));
+  }
+
+  private async _recordProcessedMutation(deviceId: string, clientMutationId?: string): Promise<void> {
+    if (!clientMutationId || !clientMutationId.trim()) return;
+    await this._ensureIdempotencyLoaded();
+    const key = this._scopedMutationKey(deviceId, clientMutationId);
+    if (this._processedMutations.has(key)) {
+      this._processedMutations.delete(key);
+    }
+    this._processedMutations.set(key, new Date().toISOString());
+    while (this._processedMutations.size > MAX_PROCESSED_MUTATIONS) {
+      const oldest = this._processedMutations.keys().next().value;
+      if (oldest) this._processedMutations.delete(oldest);
+      else break;
+    }
+    await this._persistIdempotency();
   }
 
   // ── Sync Listener Registration ───────────────────────────────────────────
@@ -301,6 +511,19 @@ export class SharedMemoryManager {
       deviceId?: string;
       deviceType?: DeviceType;
       clientMutationId?: string;
+      projectId?: string;
+      knowledgeType?: KnowledgeCategory;
+      summary?: string;
+      tags?: string[];
+      confidenceScore?: number;
+      confidenceBasis?: string;
+      verificationStatus?: MemoryVerificationStatus;
+      sourceProvenance?: MemorySourceProvenance;
+      relationships?: MemoryRelationships;
+      memoryScope?: MemoryScope;
+      structuredAttributes?: Record<string, unknown>;
+      entityRefs?: MemoryEntityReference[];
+      governanceReference?: MemoryGovernanceReference;
     },
     secContext?: SecurityContext,
   ): Promise<EnhancedMemory> {
@@ -328,6 +551,19 @@ export class SharedMemoryManager {
         deviceId,
         deviceType,
         clientMutationId: data.clientMutationId,
+        projectId: data.projectId,
+        knowledgeType: data.knowledgeType,
+        summary: data.summary,
+        tags: data.tags,
+        confidenceScore: data.confidenceScore,
+        confidenceBasis: data.confidenceBasis,
+        verificationStatus: data.verificationStatus,
+        sourceProvenance: data.sourceProvenance,
+        relationships: data.relationships,
+        memoryScope: data.memoryScope,
+        structuredAttributes: data.structuredAttributes,
+        entityRefs: data.entityRefs,
+        governanceReference: data.governanceReference,
       },
       reason: "SharedMemoryManager createMemory proposal",
       confidence: data.confidence === "high" ? 0.9 : data.confidence === "low" ? 0.4 : 0.8,
@@ -337,7 +573,7 @@ export class SharedMemoryManager {
     });
 
     if (data.clientMutationId) {
-      this._processedMutations.add(data.clientMutationId);
+      await this._recordProcessedMutation(deviceId, data.clientMutationId);
     }
 
     if (req.approved) {
@@ -420,7 +656,7 @@ export class SharedMemoryManager {
     });
 
     if (patch.clientMutationId) {
-      this._processedMutations.add(patch.clientMutationId);
+      await this._recordProcessedMutation(deviceId, patch.clientMutationId);
     }
 
     return {
@@ -502,12 +738,23 @@ export class SharedMemoryManager {
   }
 
   /**
-   * Search memories by query string, category, and ranking.
+   * Search memories by query string, semantic meaning, category, and ranking.
+   * Enforces caller ownership/external/step-up isolation when secContext is provided.
    */
-  async searchMemories(opts: MemorySearchOptions, _secContext?: SecurityContext): Promise<EnhancedMemory[]> {
+  async searchMemories(opts: MemorySearchOptions, secContext?: SecurityContext): Promise<EnhancedMemory[]> {
     this._assertSecurityClearance();
     const all = await this.store.load();
-    return _searchMemories(all, opts);
+    const scopedOpts: MemorySearchOptions & { syncSidecar?: boolean } = {
+      ...opts,
+      ownerId: opts.ownerId,
+      isExternal: opts.isExternal,
+      includeShared: opts.includeShared ?? (opts.isExternal ? false : true),
+      isStepUpAuthenticated:
+        opts.isStepUpAuthenticated ??
+        (secContext && secContext.isLocal && secContext.role === "admin" ? true : undefined),
+      syncSidecar: this.store === memoryStore,
+    };
+    return searchMemoriesHybrid(all, scopedOpts, memoryVectorIndex);
   }
 
   // ── Offline Batch Synchronization ────────────────────────────────────────
@@ -537,8 +784,17 @@ export class SharedMemoryManager {
     });
 
     for (const mut of sortedMutations) {
-      // 1. Idempotency check: Skip duplicate mutations that were already processed
-      if (this._processedMutations.has(mut.clientMutationId)) {
+      const scopedKey = mut.clientMutationId
+        ? this._scopedMutationKey(deviceId, mut.clientMutationId)
+        : undefined;
+
+      // Coalesce concurrent replays of identical clientMutationId before execution
+      if (scopedKey && this._inFlightMutations.has(scopedKey)) {
+        await this._inFlightMutations.get(scopedKey)!.catch(() => {});
+      }
+
+      // 1. Restart-safe scoped idempotency check: Skip duplicate mutations already processed for this device
+      if (await this._hasProcessedMutation(deviceId, mut.clientMutationId)) {
         appliedCount++;
         continue;
       }
@@ -553,6 +809,14 @@ export class SharedMemoryManager {
         continue;
       }
 
+      let resolveInFlight: (() => void) | undefined;
+      if (scopedKey) {
+        const p = new Promise<void>((res) => {
+          resolveInFlight = res;
+        });
+        this._inFlightMutations.set(scopedKey, p);
+      }
+
       try {
         switch (mut.mutationType) {
           case "CREATE": {
@@ -565,13 +829,9 @@ export class SharedMemoryManager {
             }
             await this.createMemory(
               {
+                ...mut.data,
                 category: mut.data.category,
                 text: mut.data.text,
-                key: mut.data.key,
-                importance: mut.data.importance,
-                confidence: mut.data.confidence,
-                source: mut.data.source,
-                expiresAt: mut.data.expiresAt,
                 deviceId,
                 deviceType,
                 clientMutationId: mut.clientMutationId,
@@ -629,7 +889,7 @@ export class SharedMemoryManager {
             if (deleted) {
               appliedCount++;
             }
-            this._processedMutations.add(mut.clientMutationId);
+            await this._recordProcessedMutation(deviceId, mut.clientMutationId);
             break;
           }
 
@@ -646,6 +906,11 @@ export class SharedMemoryManager {
           reason: err.message || "MUTATION_ERROR",
           memoryId: mut.memoryId,
         });
+      } finally {
+        if (scopedKey) {
+          this._inFlightMutations.delete(scopedKey);
+        }
+        resolveInFlight?.();
       }
     }
 
@@ -662,10 +927,18 @@ export class SharedMemoryManager {
   }
 
   /**
-   * Forcibly clear in-memory caches (useful in tests).
+   * Forcibly clear in-memory and persisted idempotency caches (useful in tests).
    */
   clearCaches(): void {
     this._processedMutations.clear();
+    this._idempotencyLoaded = false;
+    try {
+      if (fs.existsSync(this._idempotencyFilePath)) {
+        fs.unlinkSync(this._idempotencyFilePath);
+      }
+    } catch {
+      /* ignore cleanup error */
+    }
     this.store.clearCache();
   }
 }

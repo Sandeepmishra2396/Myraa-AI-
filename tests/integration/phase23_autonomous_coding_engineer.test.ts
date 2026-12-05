@@ -51,6 +51,7 @@ import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoor
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
 import { executorAgent } from "../../backend/multiagent/index.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 
 describe("Phase 23 — Autonomous Coding Engineer", () => {
   beforeEach(async () => {
@@ -529,6 +530,7 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
   describe("12. REST Endpoints Integration", () => {
     let server: http.Server;
     let baseUrl: string;
+    let authHeaders: Record<string, string>;
 
     beforeEach(async () => {
       const app = createHttpApp();
@@ -539,6 +541,18 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
           resolve();
         });
       });
+
+      const session = identityAuthManager.createSession({
+        deviceId: "phase23-test-device",
+        identityId: "test_operator",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+        userAgent: "vitest",
+      });
+      authHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.tokens.accessToken}`,
+      };
     });
 
     afterEach(async () => {
@@ -548,7 +562,7 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
     it("processes investigation via POST /api/coding/process", async () => {
       const res = await fetch(`${baseUrl}/api/coding/process`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ goal: "QYROX ka login issue investigate karo" }),
       });
 
@@ -563,11 +577,13 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
       // First process a task to create a ChangeSet
       await fetch(`${baseUrl}/api/coding/process`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ goal: "Fix auth issue in src/auth.ts" }),
       });
 
-      const res = await fetch(`${baseUrl}/api/coding/changeset`);
+      const res = await fetch(`${baseUrl}/api/coding/changeset`, {
+        headers: authHeaders,
+      });
       expect(res.status).toBe(200);
       const data = await res.json() as any;
       expect(data.ok).toBe(true);
@@ -578,6 +594,7 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
     it("resets coding engineer state via POST /api/coding/reset", async () => {
       const res = await fetch(`${baseUrl}/api/coding/reset`, {
         method: "POST",
+        headers: authHeaders,
       });
 
       expect(res.status).toBe(200);

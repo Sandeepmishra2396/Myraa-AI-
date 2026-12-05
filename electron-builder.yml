@@ -16,6 +16,7 @@ afterAllArtifactBuild: electron/scripts/afterAllArtifactBuild.cjs
 files:
   - electron/main.cjs
   - electron/preload.cjs
+  - electron/IpcSecurityGate.cjs
   - electron/splash.html
   - assets/icon.ico
   - assets/icon.png

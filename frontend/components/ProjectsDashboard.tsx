@@ -793,7 +793,7 @@ export function ProjectsDashboard({
                             <input
                               type="text"
                               required
-                              placeholder="e.g. Sora AI Companion"
+                              placeholder="e.g. Myraa AI Companion"
                               value={newProjectName}
                               onChange={(e) => setNewProjectName(e.target.value)}
                               className="w-full px-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#1a2332] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-sky-500"
@@ -806,7 +806,7 @@ export function ProjectsDashboard({
                             <input
                               type="text"
                               required
-                              placeholder="e.g. d:\SORA AI\Sora AI"
+                              placeholder="e.g. d:\Projects\Myraa AI"
                               value={newProjectPath}
                               onChange={(e) => setNewProjectPath(e.target.value)}
                               className="w-full px-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#1a2332] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-sky-500 font-mono"

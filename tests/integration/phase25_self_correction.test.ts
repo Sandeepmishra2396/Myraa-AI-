@@ -20,6 +20,7 @@ import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoor
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
 import { cognitiveMemoryStore } from "../../backend/brain/CognitiveMemoryStore.ts";
 import { knowledgeGraphCoordinator } from "../../backend/knowledge/index.ts";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import http from "http";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
 
@@ -718,6 +719,15 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
 
   // ── 50. REST Endpoints (Localhost HTTP Server) ───────────────────────────
   it("50. exercises localhost REST API endpoints cleanly", async () => {
+    identityAuthManager.resetForTesting();
+    const { tokens } = identityAuthManager.createSession({
+      deviceId: "dev_phase25_local",
+      identityId: "operator_sandeep",
+      role: "admin",
+      ipAddress: "127.0.0.1",
+    });
+    const authHeaders = { Authorization: `Bearer ${tokens.accessToken}` };
+
     const app = createHttpApp();
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -728,7 +738,7 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       // POST /api/recovery/analyze
       const analyzeRes = await fetch(`${baseUrl}/api/recovery/analyze`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ operation: "openApp", errorMessage: "spawn code ENOENT", exitCode: 1 }),
       });
       expect(analyzeRes.status).toBe(200);
@@ -741,7 +751,7 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       // POST /api/recovery/strategies
       const stratRes = await fetch(`${baseUrl}/api/recovery/strategies`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ failureId }),
       });
       expect(stratRes.status).toBe(200);
@@ -751,7 +761,7 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       // POST /api/recovery/execute
       const execRes = await fetch(`${baseUrl}/api/recovery/execute`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ failureId, strategyId: "DISCOVER_EXECUTABLE_PATH", verifiedValue: "C:/Code/code.exe" }),
       });
       expect(execRes.status).toBe(200);
@@ -759,19 +769,19 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       expect(execBody.ok).toBe(true);
 
       // GET /api/recovery/status
-      const statusRes = await fetch(`${baseUrl}/api/recovery/status`);
+      const statusRes = await fetch(`${baseUrl}/api/recovery/status`, { headers: authHeaders });
       expect(statusRes.status).toBe(200);
       const statusBody = (await statusRes.json()) as any;
       expect(statusBody.ok).toBe(true);
 
       // GET /api/recovery/history
-      const historyRes = await fetch(`${baseUrl}/api/recovery/history`);
+      const historyRes = await fetch(`${baseUrl}/api/recovery/history`, { headers: authHeaders });
       expect(historyRes.status).toBe(200);
       const historyBody = (await historyRes.json()) as any;
       expect(historyBody.ok).toBe(true);
 
       // GET /api/recovery/:id
-      const singleRes = await fetch(`${baseUrl}/api/recovery/${failureId}`);
+      const singleRes = await fetch(`${baseUrl}/api/recovery/${failureId}`, { headers: authHeaders });
       expect(singleRes.status).toBe(200);
       const singleBody = (await singleRes.json()) as any;
       expect(singleBody.ok).toBe(true);
@@ -779,7 +789,7 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       // POST /api/recovery/cancel
       const cancelRes = await fetch(`${baseUrl}/api/recovery/cancel`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ reason: "api cancel test" }),
       });
       expect(cancelRes.status).toBe(200);
@@ -789,12 +799,14 @@ describe("Phase 25 — Self-Correction & Failure Recovery Engine", () => {
       // POST /api/recovery/reset
       const resetRes = await fetch(`${baseUrl}/api/recovery/reset`, {
         method: "POST",
+        headers: authHeaders,
       });
       expect(resetRes.status).toBe(200);
       const resetBody = (await resetRes.json()) as any;
       expect(resetBody.ok).toBe(true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      identityAuthManager.resetForTesting();
     }
   });
 

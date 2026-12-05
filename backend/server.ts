@@ -46,6 +46,7 @@ import { securityPolicyEngine } from "./security/SecurityPolicyEngine.ts";
 import { securityAuditLogger } from "./security/SecurityAuditLogger.ts";
 import { contentSanitizer } from "./security/ContentSanitizer.ts";
 import { isDlpClean } from "./memory/SharedMemoryManager.ts";
+import { outputDataFirewall } from "./security/OutputDataFirewall.ts";
 import { memoryStore } from "./memory/MemoryStore.ts";
 import type { MemoryApprovalContext } from "./companion/GoverningMemoryTypes.ts";
 
@@ -632,15 +633,168 @@ export function mountCompanionRoutes(app: import("express").Application): void {
     }
   });
 
-  // GET /api/companion/memory/requests — localhost + operator auth
+  // GET /api/companion/memory/requests — localhost + operator auth + RBAC + DLP
   app.get("/api/companion/memory/requests", requireLocalhost, requireOperatorSession, (req: any, res) => {
     try {
       const session = req.operatorSession;
+      const role = String(session?.role || "").toLowerCase();
+      if (!role || READ_ONLY_OPERATOR_ROLES.has(role)) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: {
+            identityId: session?.identityId || "unknown",
+            role: session?.role || "guest",
+            ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+            sessionId: session?.sessionId,
+          },
+          target: { resource: "/api/companion/memory/requests" },
+          decision: "BLOCK",
+          reason: `FORBIDDEN_ROLE: Role '${role || "unknown"}' cannot inspect pending memory proposals.`,
+          riskLevel: "HIGH",
+        });
+        return res.status(403).json({
+          error: `FORBIDDEN_ROLE: Role '${role || "unknown"}' is not permitted to review memory proposals.`,
+        });
+      }
+
       const filterActor = session.role === "admin" ? undefined : session.identityId;
       const requests = governingMemoryGate.listPendingRequests(filterActor);
-      res.json(requests);
+      const { sanitized } = outputDataFirewall.sanitizeResult(requests, {
+        toolName: "companion_memory_requests",
+        sessionId: session.sessionId,
+        ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+      });
+      res.json(sanitized);
     } catch (err: any) {
       res.status(500).json({ error: err?.message || "Failed to list memory requests" });
+    }
+  });
+
+  // Shared helper: resolve effective category across proposed payload and live stored target/source records
+  const SENSITIVE_MEMORY_CATEGORIES = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+  async function resolveEffectivePendingCategory(pendingRequest: NonNullable<ReturnType<typeof governingMemoryGate.getRequest>>): Promise<string | undefined> {
+    const proposedAny = (pendingRequest.proposedMemory || {}) as any;
+    const proposedCat = proposedAny.category ? String(proposedAny.category).toLowerCase() : undefined;
+    const proposedCogCat = proposedAny.cognitiveMeta?.category
+      ? String(proposedAny.cognitiveMeta.category).toLowerCase()
+      : undefined;
+    if (proposedCat && SENSITIVE_MEMORY_CATEGORIES.has(proposedCat)) {
+      return proposedCat;
+    }
+    if (proposedCogCat && SENSITIVE_MEMORY_CATEGORIES.has(proposedCogCat)) {
+      return proposedCogCat;
+    }
+
+    let category = proposedCat;
+    const lookupIds = [
+      proposedAny.id,
+      pendingRequest.action === "MERGE" ? proposedAny.mergeSourceId : undefined,
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+
+    if (
+      lookupIds.length > 0 &&
+      ["UPDATE", "DELETE", "ARCHIVE", "MERGE"].includes(pendingRequest.action)
+    ) {
+      const { approvedMemoryPersistenceAdapter } = await import("./memory/ApprovedMemoryPersistenceAdapter.ts");
+      const activeStore = (approvedMemoryPersistenceAdapter as any)?.store || memoryStore;
+      const all = await activeStore.load();
+      for (const lookupId of lookupIds) {
+        const existing = all.find((m) => m.id === lookupId);
+        if (!existing) continue;
+        const exCat = existing.category ? String(existing.category).toLowerCase() : undefined;
+        const exCogCat = existing.cognitiveMeta?.category
+          ? String(existing.cognitiveMeta.category).toLowerCase()
+          : undefined;
+        if (exCat && SENSITIVE_MEMORY_CATEGORIES.has(exCat)) {
+          return exCat;
+        }
+        if (exCogCat && SENSITIVE_MEMORY_CATEGORIES.has(exCogCat)) {
+          return exCogCat;
+        }
+        if (!category && exCat) {
+          category = exCat;
+        }
+      }
+    }
+    return category;
+  }
+
+  function buildOperatorApprovalContext(req: any): MemoryApprovalContext {
+    const session = req.operatorSession;
+    const socketIp = req.socket?.remoteAddress || req.connection?.remoteAddress || "127.0.0.1";
+    return {
+      actorId: session.identityId,
+      role: session.role,
+      ipAddress: socketIp,
+      sessionId: session.sessionId,
+      isStepUpAuthenticated: !!(session?.isStepUpAuthenticated && session?.stepUpExpiresAt && Date.now() < session.stepUpExpiresAt),
+    };
+  }
+
+  // POST /api/companion/memory/requests/:id/confirmation-token
+  // Issues the bound oneTimeToken for a single request ONLY to the verified localhost operator
+  // who owns the request (or admin for system proposals) and satisfies step-up if sensitive.
+  app.post("/api/companion/memory/requests/:id/confirmation-token", requireLocalhost, requireOperatorSession, async (req: any, res) => {
+    try {
+      if (!assertCompanionMutationAllowed(req, res, "/api/companion/memory/requests/confirmation-token")) return;
+
+      const { id } = req.params;
+      const pendingRequest = governingMemoryGate.getRequest(id);
+      if (!pendingRequest) {
+        return res.status(404).json({ error: `REQUEST_NOT_FOUND: Request '${id}' does not exist.` });
+      }
+      if (pendingRequest.approved === true) {
+        return res.status(409).json({ error: "REQUEST_ALREADY_APPROVED: Request has already been approved." });
+      }
+      if (pendingRequest.status === "cancelled") {
+        return res.status(409).json({ error: "REQUEST_ALREADY_CANCELLED: Request has already been cancelled." });
+      }
+      if (pendingRequest.approved === false) {
+        return res.status(409).json({ error: "REQUEST_ALREADY_REJECTED: Request has already been rejected." });
+      }
+      if (new Date(pendingRequest.expiresAt).getTime() < Date.now()) {
+        return res.status(410).json({ error: "REQUEST_EXPIRED: Request has expired (>24 hours)." });
+      }
+
+      const session = req.operatorSession;
+      const context = buildOperatorApprovalContext(req);
+      const isSystemOwnedAdminAction = pendingRequest.userId === "system" && context.role === "admin";
+      if (pendingRequest.userId && pendingRequest.userId !== context.actorId && !isSystemOwnedAdminAction) {
+        return res.status(403).json({
+          error: `UNAUTHORIZED_ACTOR: Actor '${context.actorId}' cannot confirm request owned by '${pendingRequest.userId}'.`,
+        });
+      }
+
+      const category = await resolveEffectivePendingCategory(pendingRequest);
+      if (category && SENSITIVE_MEMORY_CATEGORIES.has(category) && !context.isStepUpAuthenticated) {
+        let challengeId: string | undefined;
+        try {
+          if (session?.sessionId) {
+            const challenge = identityAuthManager.requestStepUpChallenge(session.sessionId, "memory_approve_sensitive");
+            challengeId = challenge.challengeId;
+            registerStepUpChallengeOwner(
+              challenge.challengeId,
+              session.sessionId,
+              new Date(challenge.expiresAt).getTime(),
+            );
+          }
+        } catch { /* step-up challenge issuance failed */ }
+        return res.status(403).json({
+          error: "STEP_UP_REQUIRED: Sensitive memory category requires verified step-up authentication.",
+          stepUpRequired: true,
+          challengeId,
+          category,
+        });
+      }
+
+      res.json({
+        ok: true,
+        requestId: pendingRequest.id,
+        token: pendingRequest.oneTimeToken,
+        payloadHash: pendingRequest.payloadHash,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to prepare approval confirmation token" });
     }
   });
 
@@ -650,7 +804,20 @@ export function mountCompanionRoutes(app: import("express").Application): void {
       if (!assertCompanionMutationAllowed(req, res, "/api/companion/memory/propose")) return;
 
       const session = req.operatorSession;
-      const { category, text, key, importance, confidence, source, reason } = req.body || {};
+      const {
+        category,
+        text,
+        key,
+        importance,
+        confidence,
+        source,
+        reason,
+        projectId,
+        memoryScope,
+        confidenceBasis,
+        verificationStatus,
+        relationships,
+      } = req.body || {};
       if (!category || !text) {
         return res.status(400).json({ error: "Category and text parameters are required." });
       }
@@ -670,7 +837,20 @@ export function mountCompanionRoutes(app: import("express").Application): void {
 
       const proposal = await governingMemoryGate.requestWrite({
         action: "CREATE",
-        proposedMemory: { category, text, key, importance, confidence },
+        proposedMemory: {
+          category,
+          text,
+          key,
+          importance,
+          confidence,
+          ...(typeof projectId === "string" && projectId.trim() ? { projectId: projectId.trim() } : {}),
+          ...(memoryScope ? { memoryScope } : {}),
+          ...(typeof confidenceBasis === "string" && confidenceBasis.trim()
+            ? { confidenceBasis: confidenceBasis.trim() }
+            : {}),
+          ...(verificationStatus ? { verificationStatus } : {}),
+          ...(relationships ? { relationships } : {}),
+        },
         reason: reason || "Companion proposal endpoint",
         confidence: typeof confidence === "number" ? confidence : 0.85,
         source: source || "user_explicit",
@@ -703,41 +883,51 @@ export function mountCompanionRoutes(app: import("express").Application): void {
       if (!assertCompanionMutationAllowed(req, res, "/api/companion/memory/approve")) return;
 
       const { id } = req.params;
-      const { token, modifiedMemory } = req.body || {};
+      const body = req.body || {};
 
-      // Build MemoryApprovalContext from validated operator session
+      // Reject client-supplied trust escalation flags (BM-AUD-01, BM-AUD-05)
+      const forbiddenTrustKeys = [
+        "approved",
+        "isStepUpAuthenticated",
+        "autoApprove",
+        "bypassApproval",
+        "actorId",
+        "role",
+      ];
+      for (const fk of forbiddenTrustKeys) {
+        if (Object.prototype.hasOwnProperty.call(body, fk)) {
+          const session = req.operatorSession;
+          securityAuditLogger.logEvent({
+            eventType: "TOOL_BLOCKED",
+            actor: {
+              identityId: session?.identityId || "unknown",
+              role: session?.role || "guest",
+              ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+              sessionId: session?.sessionId,
+            },
+            target: { resource: "/api/companion/memory/approve" },
+            decision: "BLOCK",
+            reason: `SPOOFED_TRUST_REJECTED: Forbidden client field '${fk}' supplied to approval endpoint.`,
+            riskLevel: "HIGH",
+            metadata: { requestId: id, forbiddenKey: fk },
+          });
+          return res.status(400).json({
+            error: `SPOOFED_TRUST_REJECTED: Client field '${fk}' is not permitted on approval requests.`,
+          });
+        }
+      }
+
+      const { token, modifiedMemory } = body;
+
+      // Build MemoryApprovalContext strictly from validated server-side operator session
       const session = req.operatorSession;
-      const socketIp = req.socket?.remoteAddress || req.connection?.remoteAddress || "127.0.0.1";
-      const context: MemoryApprovalContext = {
-        actorId: session.identityId,
-        role: session.role,
-        ipAddress: socketIp,
-        sessionId: session.sessionId,
-        isStepUpAuthenticated: !!(session?.isStepUpAuthenticated && session?.stepUpExpiresAt && Date.now() < session.stepUpExpiresAt),
-      };
+      const context = buildOperatorApprovalContext(req);
 
       // Check pending request AND live target record for sensitive category — issue step-up challenge if needed
       const pendingRequest = governingMemoryGate.getRequest(id);
       if (pendingRequest) {
-        const SENSITIVE_CATEGORIES = new Set(["identity", "credentials", "behavior"]);
-        let category = (pendingRequest.proposedMemory as any)?.category
-          ? String((pendingRequest.proposedMemory as any).category).toLowerCase()
-          : undefined;
-
-        if (
-          (!category || !SENSITIVE_CATEGORIES.has(category)) &&
-          pendingRequest.proposedMemory?.id &&
-          ["UPDATE", "DELETE", "ARCHIVE", "MERGE"].includes(pendingRequest.action)
-        ) {
-          const all = await memoryStore.load();
-          const existing = all.find((m) => m.id === pendingRequest.proposedMemory.id);
-          if (existing?.category && SENSITIVE_CATEGORIES.has(String(existing.category).toLowerCase())) {
-            category = String(existing.category).toLowerCase();
-          }
-        }
-
-        if (category && SENSITIVE_CATEGORIES.has(category) && !context.isStepUpAuthenticated) {
-          // Issue a step-up challenge for the operator session (never returning PIN in HTTP response)
+        const category = await resolveEffectivePendingCategory(pendingRequest);
+        if (category && SENSITIVE_MEMORY_CATEGORIES.has(category) && !context.isStepUpAuthenticated) {
           let challengeId: string | undefined;
           try {
             if (session?.sessionId) {
@@ -750,12 +940,17 @@ export function mountCompanionRoutes(app: import("express").Application): void {
               );
             }
           } catch { /* step-up challenge issuance failed */ }
-          return res.status(403).json({ stepUpRequired: true, challengeId });
+          return res.status(403).json({
+            error: "STEP_UP_REQUIRED: Sensitive memory category requires step-up authentication.",
+            stepUpRequired: true,
+            challengeId,
+            category,
+          });
         }
       }
 
       const saved = await governingMemoryGate.approveWrite(id, token, context, modifiedMemory);
-      res.json({ ok: true, memory: saved });
+      res.json({ ok: true, status: "approved", memory: saved });
     } catch (err: any) {
       const msg = err?.message || "Failed to approve memory request";
       if (msg.includes("REQUEST_NOT_FOUND")) {
@@ -781,6 +976,9 @@ export function mountCompanionRoutes(app: import("express").Application): void {
       if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) {
         return res.status(423).json({ error: msg, blocked: true });
       }
+      if (msg.includes("REQUEST_ALREADY_CANCELLED")) {
+        return res.status(409).json({ error: msg });
+      }
       if (
         msg.includes("PAYLOAD_TAMPERED") ||
         msg.includes("REQUEST_EXPIRED") ||
@@ -798,29 +996,37 @@ export function mountCompanionRoutes(app: import("express").Application): void {
   app.post("/api/companion/memory/requests/:id/approve", requireLocalhost, requireOperatorSession, handleApprove);
   app.post("/api/companion/memory/approve/:id", requireLocalhost, requireOperatorSession, handleApprove);
 
-  // Reject handler (FINDING-AUD-05 — passes authenticated actor + session context)
-  const handleReject = (req: any, res: any) => {
+  // Shared reject / cancel handler (FINDING-AUD-05 + Phase 12.7 lifecycle management)
+  const makeCloseRequestHandler = (mode: "reject" | "cancel") => (req: any, res: any) => {
+    const resource = mode === "cancel" ? "/api/companion/memory/cancel" : "/api/companion/memory/reject";
     try {
-      if (!assertCompanionMutationAllowed(req, res, "/api/companion/memory/reject")) return;
+      if (!assertCompanionMutationAllowed(req, res, resource)) return;
 
       const { id } = req.params;
       const { reason } = req.body || {};
-      const session = req.operatorSession;
-      const socketIp = req.socket?.remoteAddress || req.connection?.remoteAddress || "127.0.0.1";
-      const context: MemoryApprovalContext = {
-        actorId: session.identityId,
-        role: session.role,
-        ipAddress: socketIp,
-        sessionId: session.sessionId,
-        isStepUpAuthenticated: !!(session?.isStepUpAuthenticated && session?.stepUpExpiresAt && Date.now() < session.stepUpExpiresAt),
-      };
+      const context = buildOperatorApprovalContext(req);
 
-      governingMemoryGate.rejectWrite(id, reason, context);
-      res.json({ ok: true, message: `Request '${id}' rejected.` });
+      if (mode === "cancel") {
+        governingMemoryGate.cancelWrite(id, reason, context);
+        res.json({ ok: true, status: "cancelled", message: `Request '${id}' cancelled.` });
+      } else {
+        governingMemoryGate.rejectWrite(id, reason, context);
+        res.json({ ok: true, status: "rejected", message: `Request '${id}' rejected.` });
+      }
     } catch (err: any) {
-      const msg = err?.message || "Failed to reject memory request";
+      const msg = err?.message || `Failed to ${mode} memory request`;
       if (msg.includes("REQUEST_NOT_FOUND")) {
         return res.status(404).json({ error: msg });
+      }
+      if (msg.includes("REQUEST_EXPIRED")) {
+        return res.status(410).json({ error: msg });
+      }
+      if (
+        msg.includes("REQUEST_ALREADY_APPROVED") ||
+        msg.includes("REQUEST_ALREADY_REJECTED") ||
+        msg.includes("REQUEST_ALREADY_CANCELLED")
+      ) {
+        return res.status(409).json({ error: msg });
       }
       if (
         msg.includes("UNAUTHORIZED_ACTOR") ||
@@ -839,9 +1045,14 @@ export function mountCompanionRoutes(app: import("express").Application): void {
     }
   };
 
-  // Mount reject on both canonical paths
+  const handleReject = makeCloseRequestHandler("reject");
+  const handleCancel = makeCloseRequestHandler("cancel");
+
+  // Mount reject & cancel on canonical paths
   app.post("/api/companion/memory/requests/:id/reject", requireLocalhost, requireOperatorSession, handleReject);
   app.post("/api/companion/memory/reject/:id", requireLocalhost, requireOperatorSession, handleReject);
+  app.post("/api/companion/memory/requests/:id/cancel", requireLocalhost, requireOperatorSession, handleCancel);
+  app.post("/api/companion/memory/cancel/:id", requireLocalhost, requireOperatorSession, handleCancel);
 }
 
 async function startServer() {
@@ -1173,6 +1384,25 @@ async function startServer() {
     emergencyStopCoordinator.init().catch((e) =>
       console.warn(`[EmergencyStop] Init error: ${e?.message || e}`),
     );
+    import("./knowledge/index.ts")
+      .then(async ({ knowledgeGraphCoordinator }) => {
+        const stats = await knowledgeGraphCoordinator.initialize();
+        if (stats.nodeCount === 0) {
+          try {
+            const canonicalMemories = await memoryStore.load();
+            if (canonicalMemories.length > 0) {
+              await knowledgeGraphCoordinator.syncFromCanonicalMemories(canonicalMemories, {
+                fullReconcile: true,
+              });
+            }
+          } catch {
+            /* best-effort startup memory->KG catch-up */
+          }
+        }
+      })
+      .catch((e) =>
+        console.warn(`[KnowledgeGraph] Startup initialization failed safely: ${e?.message || e}`),
+      );
     import("./remote/RemoteStore.ts").then(({ remoteStore }) => {
       remoteStore.recoverSoleAdminDevice().catch((e) =>
         console.warn(`[RemoteStore] Sole admin recovery error: ${e?.message || e}`),

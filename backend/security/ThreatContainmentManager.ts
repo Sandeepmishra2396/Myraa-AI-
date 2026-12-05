@@ -277,17 +277,12 @@ export class ThreatContainmentManager {
       };
     }
 
-    // Remote operator step-up verification
-    if (!operatorContext.isLocal) {
-      if (stepUpPin && operatorContext.sessionId) {
-        // Verify provided step-up challenge PIN
-        // (IdentityAuthManager handles validation)
-      } else if (!operatorContext.isStepUpAuthenticated) {
-        return {
-          success: false,
-          reason: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to lift containment.",
-        };
-      }
+    // Remote operator step-up verification (BM-AUD-05: require genuine verified step-up context)
+    if (!operatorContext.isLocal && !operatorContext.isStepUpAuthenticated) {
+      return {
+        success: false,
+        reason: "STEP_UP_REQUIRED: Remote operators must complete step-up authentication to lift containment.",
+      };
     }
 
     const record = this._containments.get(containmentId);

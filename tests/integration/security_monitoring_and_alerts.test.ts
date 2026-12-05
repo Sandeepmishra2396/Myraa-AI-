@@ -543,13 +543,22 @@ describe("Phase 10C — MYRAA Security Monitoring & Real-Time Alert System", () 
         reason: "Device unauthorized.",
       });
 
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       const app = createHttpApp();
       const server = http.createServer(app);
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as any).port;
 
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/security/alerts`);
+        const res = await fetch(`http://127.0.0.1:${port}/api/security/alerts`, {
+          headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        });
         expect(res.status).toBe(200);
         const data = (await res.json()) as any;
         expect(data.success).toBe(true);
@@ -573,6 +582,13 @@ describe("Phase 10C — MYRAA Security Monitoring & Real-Time Alert System", () 
         reason: "3 failed logins.",
       });
 
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       const app = createHttpApp();
       const server = http.createServer(app);
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -581,7 +597,7 @@ describe("Phase 10C — MYRAA Security Monitoring & Real-Time Alert System", () 
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/security/alerts/acknowledge`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens.accessToken}` },
           body: JSON.stringify({ alertId: alert.alertId }),
         });
         expect(res.status).toBe(200);
@@ -594,13 +610,22 @@ describe("Phase 10C — MYRAA Security Monitoring & Real-Time Alert System", () 
     });
 
     it("GET /api/security/status returns monitoring health and threat counters", async () => {
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "local_desktop",
+        identityId: "admin_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+
       const app = createHttpApp();
       const server = http.createServer(app);
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as any).port;
 
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/security/status`);
+        const res = await fetch(`http://127.0.0.1:${port}/api/security/status`, {
+          headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        });
         expect(res.status).toBe(200);
         const data = (await res.json()) as any;
         expect(data.success).toBe(true);

@@ -22,6 +22,9 @@
  */
 
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { dataFile } from "../server_paths.ts";
 import type { ProductType } from "./DeviceTypes.ts";
 import { deviceRegistry } from "./DeviceRegistry.ts";
 import { remoteBridge } from "./RemoteBridge.ts";
@@ -294,12 +297,108 @@ interface AccountInternalState {
 // SharedAccountMemoryManager Implementation
 // ---------------------------------------------------------------------------
 
+const MAX_APPLIED_MUTATIONS_PER_ACCOUNT = 2000;
+const DEFAULT_ACCOUNT_SYNC_FILE = dataFile("account_sync_state.json");
+
 export class SharedAccountMemoryManager {
+  private _persistenceFile: string;
   private _accounts = new Map<string, AccountInternalState>();
   private _deviceLocalStore = new Map<string, Map<string, DeviceLocalItem>>();
   private _offlineQueues = new Map<string, QueuedOfflineMutation[]>();
   private _persistedQueueSnapshots = new Map<string, string>();
   private _maxOfflineQueueSize = MAX_OFFLINE_QUEUE_SIZE;
+
+  constructor(options?: { persistenceFile?: string }) {
+    this._persistenceFile = options?.persistenceFile || DEFAULT_ACCOUNT_SYNC_FILE;
+    this._hydrateSyncState();
+  }
+
+  private _persistSyncState(): void {
+    try {
+      const accountsPayload = Array.from(this._accounts.entries()).map(([id, state]) => ({
+        accountId: id,
+        record: state.record,
+        // Never persist plaintext bearer/refresh tokens to disk; callers supply accessToken or session checks verify via IdentityAuthManager
+        devices: Array.from(state.devices.entries()).map(([devId, dev]) => [
+          devId,
+          { ...dev, accessToken: "", refreshToken: "" },
+        ]),
+        preferences: Array.from(state.preferences.entries()),
+        memories: Array.from(state.memories.entries()),
+        tasks: Array.from(state.tasks.entries()),
+        appliedMutations: Array.from(state.appliedMutations.entries()).slice(
+          -MAX_APPLIED_MUTATIONS_PER_ACCOUNT,
+        ),
+        contentFingerprints: Array.from(state.contentFingerprints.entries()).slice(
+          -MAX_APPLIED_MUTATIONS_PER_ACCOUNT,
+        ),
+      }));
+      const offlineQueuesPayload = Array.from(this._offlineQueues.entries()).map(([devId, q]) => [
+        devId,
+        q.slice(0, this._maxOfflineQueueSize),
+      ]);
+      const json = JSON.stringify({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        accounts: accountsPayload,
+        offlineQueues: offlineQueuesPayload,
+      });
+
+      const dir = path.dirname(this._persistenceFile);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this._persistenceFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, json, { encoding: "utf-8", mode: 0o600 });
+      try {
+        fs.renameSync(tmp, this._persistenceFile);
+      } catch {
+        fs.copyFileSync(tmp, this._persistenceFile);
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    } catch {
+      /* best-effort non-fatal persistence */
+    }
+  }
+
+  private _hydrateSyncState(): void {
+    try {
+      if (!fs.existsSync(this._persistenceFile)) return;
+      const raw = fs.readFileSync(this._persistenceFile, "utf-8").trim();
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        accounts?: Array<any>;
+        offlineQueues?: Array<[string, QueuedOfflineMutation[]]>;
+      };
+      if (Array.isArray(parsed.accounts)) {
+        for (const acc of parsed.accounts) {
+          if (!acc || typeof acc.accountId !== "string" || !acc.record) continue;
+          this._accounts.set(acc.accountId, {
+            record: acc.record,
+            devices: new Map(Array.isArray(acc.devices) ? acc.devices : []),
+            preferences: new Map(Array.isArray(acc.preferences) ? acc.preferences : []),
+            memories: new Map(Array.isArray(acc.memories) ? acc.memories : []),
+            tasks: new Map(Array.isArray(acc.tasks) ? acc.tasks : []),
+            appliedMutations: new Map(
+              Array.isArray(acc.appliedMutations) ? acc.appliedMutations.slice(-MAX_APPLIED_MUTATIONS_PER_ACCOUNT) : [],
+            ),
+            contentFingerprints: new Map(
+              Array.isArray(acc.contentFingerprints) ? acc.contentFingerprints.slice(-MAX_APPLIED_MUTATIONS_PER_ACCOUNT) : [],
+            ),
+          });
+        }
+      }
+      if (Array.isArray(parsed.offlineQueues)) {
+        for (const entry of parsed.offlineQueues) {
+          if (Array.isArray(entry) && typeof entry[0] === "string" && Array.isArray(entry[1])) {
+            const bounded = entry[1].slice(0, this._maxOfflineQueueSize);
+            this._offlineQueues.set(entry[0], bounded);
+            this._persistedQueueSnapshots.set(entry[0], JSON.stringify(bounded));
+          }
+        }
+      }
+    } catch {
+      /* corrupted file starts clean rather than crashing startup */
+    }
+  }
 
   // =========================================================================
   // E. DATA SCOPE CLASSIFICATION (SHARED vs DEVICE_LOCAL)
@@ -405,28 +504,48 @@ export class SharedAccountMemoryManager {
 
   /**
    * Create or update a Unified Account record.
+   * SEC-10: Enforces account ownership and blocks unauthorized role escalation.
    */
   registerAccount(params: {
     accountId: string;
     displayName?: string;
     email?: string;
     role?: IdentityRole;
+    actorRole?: IdentityRole;
+    actorIdentityId?: string;
   }): UnifiedAccountRecord {
     const existing = this._accounts.get(params.accountId);
     const now = new Date().toISOString();
     if (existing) {
+      // SEC-10: Account Ownership & Role Escalation Defense
+      if (params.actorRole && params.actorRole !== "admin") {
+        if (params.role && params.role !== existing.record.role) {
+          throw new Error("UNAUTHORIZED_ROLE_ESCALATION: Standard operators cannot change account roles.");
+        }
+        if (params.actorIdentityId && params.actorIdentityId !== params.accountId) {
+          throw new Error("FORBIDDEN_ACCOUNT_MUTATION: Cannot mutate another user's account.");
+        }
+      }
+
       existing.record.displayName = params.displayName || existing.record.displayName;
       existing.record.email = params.email ?? existing.record.email;
-      existing.record.role = params.role || existing.record.role;
+      if (!params.actorRole || params.actorRole === "admin") {
+        if (params.role) {
+          existing.record.role = params.role;
+        }
+      }
       existing.record.updatedAt = now;
       return { ...existing.record };
     }
+
+    // SEC-10: Default role MUST be "standard", NEVER default to "admin" unless explicitly passed!
+    const role: IdentityRole = params.role || "standard";
 
     const record: UnifiedAccountRecord = {
       accountId: params.accountId,
       displayName: params.displayName || params.accountId,
       email: params.email,
-      role: params.role || "admin",
+      role,
       createdAt: now,
       updatedAt: now,
       ledgerVersion: 0,
@@ -441,6 +560,7 @@ export class SharedAccountMemoryManager {
       appliedMutations: new Map(),
       contentFingerprints: new Map(),
     });
+    this._persistSyncState();
 
     return { ...record };
   }
@@ -461,16 +581,24 @@ export class SharedAccountMemoryManager {
     role?: IdentityRole;
     online?: boolean;
     ipAddress?: string;
+    actorRole?: IdentityRole;
+    actorIdentityId?: string;
   }): AccountDeviceRegistration {
     if (!this._accounts.has(params.accountId)) {
       this.registerAccount({
         accountId: params.accountId,
-        role: params.role || "admin",
+        role: params.role || "standard",
+        actorRole: params.actorRole,
+        actorIdentityId: params.actorIdentityId,
       });
     }
 
     const account = this._accounts.get(params.accountId)!;
-    const role = params.role || account.record.role || "admin";
+    // SEC-10: Device role cannot exceed the account's role unless authorized admin
+    let role = params.role || account.record.role || "standard";
+    if (account.record.role !== "admin" && role === "admin" && params.actorRole !== "admin") {
+      role = account.record.role;
+    }
     const now = new Date().toISOString();
 
     // Issue cryptographic session via existing IdentityAuthManager
@@ -533,6 +661,8 @@ export class SharedAccountMemoryManager {
       reason: `Device '${params.deviceId}' (${params.productType}) registered to account '${params.accountId}'. RemoteBridge remains INACTIVE.`,
       riskLevel: "LOW",
     });
+
+    this._persistSyncState();
 
     return { ...registration };
   }
@@ -1196,11 +1326,22 @@ export class SharedAccountMemoryManager {
 
     domainMap.set(classification.normalizedKey, updatedItem);
     account.appliedMutations.set(normalizedMutation.mutationId, updatedItem);
+    while (account.appliedMutations.size > MAX_APPLIED_MUTATIONS_PER_ACCOUNT) {
+      const oldestMutKey = account.appliedMutations.keys().next().value;
+      if (oldestMutKey) account.appliedMutations.delete(oldestMutKey);
+      else break;
+    }
     account.contentFingerprints.set(fingerprint, updatedItem);
+    while (account.contentFingerprints.size > MAX_APPLIED_MUTATIONS_PER_ACCOUNT) {
+      const oldestFpKey = account.contentFingerprints.keys().next().value;
+      if (oldestFpKey) account.contentFingerprints.delete(oldestFpKey);
+      else break;
+    }
 
     device.lastSeenAt = new Date().toISOString();
     device.lastSyncedVersion = account.record.ledgerVersion;
     device.lastSyncedAt = updatedItem.updatedAt;
+    this._persistSyncState();
 
     securityAuditLogger.logEvent({
       eventType: "TOOL_ALLOW",
@@ -1294,6 +1435,7 @@ export class SharedAccountMemoryManager {
 
     this._offlineQueues.set(device.deviceId, queue);
     this._persistedQueueSnapshots.set(device.deviceId, JSON.stringify(queue));
+    this._persistSyncState();
 
     return {
       ok: true,
@@ -1320,6 +1462,7 @@ export class SharedAccountMemoryManager {
     const bounded = parsed.slice(0, this._maxOfflineQueueSize);
     this._offlineQueues.set(deviceId, bounded);
     this._persistedQueueSnapshots.set(deviceId, JSON.stringify(bounded));
+    this._persistSyncState();
     return bounded.length;
   }
 
@@ -1892,6 +2035,7 @@ export class SharedAccountMemoryManager {
 
     auth.device.lastSyncedVersion = auth.account.record.ledgerVersion;
     auth.device.lastSyncedAt = new Date().toISOString();
+    this._persistSyncState();
 
     return {
       ok: rejectedMutations.length === 0 && snapshot.ok,
@@ -1983,6 +2127,13 @@ export class SharedAccountMemoryManager {
     this._offlineQueues.clear();
     this._persistedQueueSnapshots.clear();
     this._maxOfflineQueueSize = MAX_OFFLINE_QUEUE_SIZE;
+    try {
+      if (fs.existsSync(this._persistenceFile)) {
+        fs.unlinkSync(this._persistenceFile);
+      }
+    } catch {
+      /* ignore cleanup error */
+    }
   }
 }
 

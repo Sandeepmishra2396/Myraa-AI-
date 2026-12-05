@@ -1,4 +1,12 @@
 import { StoredRemoteSession, STORAGE_KEY } from "../components/remote/CloudPairingModal";
+import {
+  setAuthTokens,
+  getAccessToken,
+  getRefreshToken,
+  getDeviceToken,
+  saveSessionMetadata,
+  loadSessionMetadata,
+} from "./secureTokenStore";
 
 export type { StoredRemoteSession };
 export { STORAGE_KEY };
@@ -75,16 +83,8 @@ export function getAccessTokenExpiryInfo(
     token = tokenOrSession;
   } else if (tokenOrSession && typeof tokenOrSession === "object") {
     token = tokenOrSession.accessToken;
-  } else if (typeof localStorage !== "undefined") {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        token = parsed?.accessToken;
-      }
-    } catch {
-      token = null;
-    }
+  } else {
+    token = getAccessToken();
   }
 
   if (!token || typeof token !== "string" || !token.startsWith("myraa_at_")) {
@@ -120,27 +120,20 @@ export function getAccessTokenExpiryInfo(
 /**
  * Attempts to refresh the remote session access token using the rotating refresh token
  * and/or durable device token. Deduplicates concurrent refresh attempts via a single
- * shared in-flight promise and updates localStorage on success.
+ * shared in-flight promise. Sets in-memory tokens and updates metadata without writing
+ * raw tokens to localStorage (SEC-11).
  */
 export async function refreshRemoteSession(
   session: StoredRemoteSession,
   onUpdate?: (updated: StoredRemoteSession) => void,
 ): Promise<RefreshResult> {
-  // Always read latest stored session if available so we never send a stale rotated refreshToken
-  let latestSession = session;
-  if (typeof localStorage !== "undefined") {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as StoredRemoteSession;
-        if (parsed && (parsed.refreshToken || parsed.token)) {
-          latestSession = { ...session, ...parsed };
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-  }
+  const inMemRefresh = getRefreshToken();
+  const inMemDevice = getDeviceToken();
+  const latestSession: StoredRemoteSession = {
+    ...session,
+    refreshToken: session.refreshToken || inMemRefresh || undefined,
+    token: session.token || inMemDevice || session.token,
+  };
 
   if (!latestSession.refreshToken && !latestSession.token) {
     return { success: false, error: "No refresh token or device token available." };
@@ -159,6 +152,7 @@ export async function refreshRemoteSession(
     try {
       const res = await fetch("/api/remote/token/refresh", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           refreshToken: latestSession.refreshToken,
@@ -177,13 +171,19 @@ export async function refreshRemoteSession(
         refreshToken: data.refreshToken || latestSession.refreshToken,
       };
 
-      if (typeof localStorage !== "undefined") {
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-        } catch {
-          /* ignore storage quota/security errors */
-        }
-      }
+      // SEC-11: Store tokens in-memory and only persist safe metadata
+      setAuthTokens({
+        accessToken: data.accessToken,
+        refreshToken: data.refreshToken || latestSession.refreshToken,
+        deviceToken: latestSession.token,
+      });
+      saveSessionMetadata({
+        deviceId: latestSession.deviceId,
+        deviceName: latestSession.deviceName,
+        deviceType: (latestSession as any).deviceType,
+        role: latestSession.role,
+        pairedAt: latestSession.pairedAt,
+      });
 
       return { success: true, session: updated };
     } catch (err: any) {
@@ -230,42 +230,49 @@ export async function authenticatedRemoteFetch(
     }
   }
 
-  let currentToken = currentSession.accessToken || currentSession.token;
+  let currentToken = currentSession.accessToken || getAccessToken() || currentSession.token || getDeviceToken();
 
-  const buildHeaders = (tok: string): HeadersInit => {
-    const baseHeaders: Record<string, string> = {
-      Authorization: `Bearer ${tok}`,
-    };
+  const buildHeaders = (tok?: string | null): HeadersInit => {
+    const baseHeaders: Record<string, string> = {};
+    if (tok) {
+      baseHeaders["Authorization"] = `Bearer ${tok}`;
+    }
     if (options.body && !(options.headers as any)?.["Content-Type"]) {
       baseHeaders["Content-Type"] = "application/json";
     }
     return { ...baseHeaders, ...(options.headers as Record<string, string>) };
   };
 
-  // 1. Initial attempt
-  let res = await fetch(url, {
+  const fetchOptions: RequestInit = {
     ...options,
+    credentials: "same-origin",
     headers: buildHeaders(currentToken),
-  });
+  };
+
+  // 1. Initial attempt
+  let res = await fetch(url, fetchOptions);
 
   // 2. If 401 Unauthorized, attempt refresh if we have a refresh token or device token
-  if (res.status === 401 && (currentSession.refreshToken || currentSession.token)) {
+  if (res.status === 401 && (currentSession.refreshToken || currentSession.token || getRefreshToken() || getDeviceToken())) {
     const refreshResult = await refreshRemoteSession(currentSession, onUpdate);
     if (refreshResult.success && refreshResult.session?.accessToken) {
       currentSession = refreshResult.session;
       currentToken = refreshResult.session.accessToken;
       res = await fetch(url, {
         ...options,
+        credentials: "same-origin",
         headers: buildHeaders(currentToken),
       });
       return { response: res, updatedSession: currentSession };
     }
 
     // If refresh failed, fall back to durable device token (sora_dev_...) if available
-    if (currentSession.token && currentToken !== currentSession.token) {
-      currentToken = currentSession.token;
+    const fallbackToken = currentSession.token || getDeviceToken();
+    if (fallbackToken && currentToken !== fallbackToken) {
+      currentToken = fallbackToken;
       res = await fetch(url, {
         ...options,
+        credentials: "same-origin",
         headers: buildHeaders(currentToken),
       });
       return { response: res, updatedSession: currentSession };
@@ -284,21 +291,26 @@ export interface GetValidWsTokenOptions {
  * Resolves a valid access token or durable device token for remote WebSocket connection.
  * - Proactively refreshes when the current access token is missing, expired, or within
  *   the 90-second safety window (or when forceRefresh=true after a 1006 handshake failure).
- * - NEVER returns an expired accessToken when a durable device token (sora_dev_...) is available.
+ * - SEC-11: Uses in-memory tokens and does not persist tokens to localStorage.
  */
 export async function getValidRemoteWsToken(
   onUpdate?: (updated: StoredRemoteSession) => void,
   options?: GetValidWsTokenOptions,
 ): Promise<string | null> {
-  if (typeof localStorage === "undefined") return null;
-  let sess: StoredRemoteSession | null = null;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) sess = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!sess) return null;
+  const memAccess = getAccessToken();
+  const memRefresh = getRefreshToken();
+  const memDevice = getDeviceToken();
+  const meta = loadSessionMetadata();
+
+  const sess: StoredRemoteSession = {
+    deviceId: meta?.deviceId || "remote_device",
+    deviceName: meta?.deviceName || "Remote Device",
+    token: memDevice || "",
+    accessToken: memAccess || undefined,
+    refreshToken: memRefresh || undefined,
+    role: (meta?.role as "read_only" | "standard" | "admin") || "standard",
+    pairedAt: meta?.pairedAt || Date.now(),
+  };
 
   const safetyWindowSec = options?.safetyWindowSec ?? ACCESS_TOKEN_SAFETY_WINDOW_SEC;
   const forceRefresh = Boolean(options?.forceRefresh);
@@ -317,10 +329,7 @@ export async function getValidRemoteWsToken(
     }
   }
 
-  // 3. Refresh failed (e.g. Render instance still waking up or network glitch):
-  //    - If the accessToken is NOT actually expired yet and forceRefresh wasn't set, we can still use it.
-  //    - If the accessToken IS expired (or forceRefresh was requested after a 1006 rejection),
-  //      NEVER return the expired accessToken; return the durable device token (sora_dev_...) instead!
+  // 3. Refresh failed:
   if (!forceRefresh && sess.accessToken && !expiryInfo.isExpired) {
     return sess.accessToken;
   }

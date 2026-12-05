@@ -20,8 +20,20 @@ import type {
   EvidenceRecord,
   CompletenessStatus,
   TaskReasonCategory,
+  EpistemicMemoryClass,
+  MemoryExplanationItem,
+  MemoryRetrievalExplanation,
+  MemoryRetrievalExplanationQuery,
 } from "./ExplainabilityTypes.ts";
-import { MAX_EXPLANATIONS_RETURNED } from "./ExplainabilityTypes.ts";
+import {
+  MAX_EVIDENCE_PER_EXPLANATION,
+  MAX_EXPLANATIONS_RETURNED,
+} from "./ExplainabilityTypes.ts";
+import {
+  adaptiveContextRetriever,
+  type AdaptiveContextResult,
+  type RetrievedMemoryItem,
+} from "../companion/AdaptiveContextRetriever.ts";
 import { explainabilityFormatter, ExplainabilityFormatter } from "./ExplainabilityFormatter.ts";
 import { explainabilityEvidenceReader, ExplainabilityEvidenceReader } from "./ExplainabilityEvidenceReader.ts";
 
@@ -584,6 +596,221 @@ export class ExplainabilityService {
       },
       safeNextSteps,
       limitations: [],
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Read-Only Memory Retrieval Explainability (Phase 13.11)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Generates a safe, user-facing explanation of which memories/categories informed
+   * context assembly, why each memory was relevant, its source/verification status,
+   * verified vs inferred distinction, and stale/conflict warnings.
+   * Strictly read-only; never exposes hidden chain-of-thought, secrets, or cross-user records.
+   */
+  async explainMemoryRetrieval(
+    context: SecurityContext,
+    query: MemoryRetrievalExplanationQuery,
+  ): Promise<MemoryRetrievalExplanation> {
+    this._assertAuthenticated(context);
+
+    const explanationId = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    let result: AdaptiveContextResult;
+    if (query.retrievalResult) {
+      result = query.retrievalResult;
+    } else {
+      result = await adaptiveContextRetriever.retrieveAndAssembleContext({
+        query: query.query || "",
+        projectName: query.projectName,
+        ownerId: context.identityId,
+        sessionId: query.sessionId || context.sessionId,
+        deviceId: query.deviceId || context.deviceId,
+        isExternal: query.isExternal ?? !context.isLocal,
+        includeShared: query.includeShared ?? Boolean(context.isLocal),
+        isStepUpAuthenticated: Boolean(query.isStepUpAuthenticated),
+        failClosedOnLockdown: true,
+      });
+    }
+
+    if (result.diagnostics.failClosed) {
+      return {
+        explanationId,
+        timestamp: now,
+        category: "memory_retrieval",
+        completenessStatus: "unavailable",
+        categoriesUsed: [],
+        knowledgeTypesUsed: [],
+        verifiedCount: 0,
+        inferredCount: 0,
+        unverifiedCount: 0,
+        staleCount: 0,
+        conflictCount: 0,
+        items: [],
+        summary: `Context retrieval was blocked fail-closed (${result.diagnostics.failClosedReason || "security policy"}).`,
+        limitations: [
+          `Retrieval halted: ${result.diagnostics.failClosedReason || "security gate active"}.`,
+        ],
+        diagnostics: {
+          candidateCount: result.diagnostics.candidateCount,
+          selectedCount: 0,
+          filteredOutCount: result.diagnostics.filteredOutCount,
+          retrievalMode: result.diagnostics.retrievalMode,
+          usedFallback: result.diagnostics.usedFallback,
+          latencyMs: result.diagnostics.latencyMs,
+          budgetLimit: result.diagnostics.budgetLimit,
+          assembledLength: result.diagnostics.assembledLength,
+        },
+      };
+    }
+
+    const categoriesSet = new Set<string>();
+    const knowledgeTypesSet = new Set<string>();
+    let verifiedCount = 0;
+    let inferredCount = 0;
+    let unverifiedCount = 0;
+    let staleCount = 0;
+    let conflictCount = 0;
+
+    const boundedMemories = (result.memories || []).slice(0, MAX_EVIDENCE_PER_EXPLANATION);
+    const items: MemoryExplanationItem[] = boundedMemories.map((m: RetrievedMemoryItem) => {
+      categoriesSet.add(m.category);
+      if (m.knowledgeType) knowledgeTypesSet.add(m.knowledgeType);
+
+      const bd = m.scoreBreakdown;
+      const relevanceReasons: string[] = [];
+      if (bd) {
+        if (bd.semanticSimilarityScore > 0.25) relevanceReasons.push("High semantic similarity");
+        if (bd.keywordRelevanceScore > 0.25) relevanceReasons.push("Strong keyword/identifier match");
+        if (bd.projectRelevanceScore > 0) relevanceReasons.push("Matches active project scope");
+        if (bd.relationshipRelevanceScore > 0) relevanceReasons.push("Connected via Knowledge Graph relationship");
+        if (bd.queryIntentScore > 0) relevanceReasons.push("Matches query intent & knowledge category");
+        if (bd.verificationScore > 0 || bd.sourceQualityScore > 0.5) relevanceReasons.push("High-trust verified or explicit source");
+        if (bd.freshnessScore < 0) relevanceReasons.push("Down-ranked due to age/staleness");
+      }
+      if (relevanceReasons.length === 0) {
+        relevanceReasons.push("Selected by relevance ranking within caller scope");
+      }
+
+      const isExplicitVerified =
+        (m.verificationStatus === "user_confirmed" ||
+          m.verificationStatus === "tool_verified" ||
+          m.verificationStatus === "test_verified") &&
+        !m.isInferredMatch &&
+        !m.isInferredAssertion;
+
+      const isInferred =
+        Boolean(m.isInferredMatch) ||
+        Boolean(m.isInferredAssertion) ||
+        ((m.source === "conversation_extracted" || m.source === "system_generated") &&
+          !isExplicitVerified);
+
+      const epistemicClass: EpistemicMemoryClass = isExplicitVerified
+        ? "verified"
+        : isInferred
+          ? "inferred"
+          : "unverified";
+
+      if (epistemicClass === "verified") verifiedCount++;
+      else if (epistemicClass === "inferred") inferredCount++;
+      else unverifiedCount++;
+
+      const isStale =
+        m.status === "needs_revalidation" ||
+        (Boolean(m.freshnessAction) && m.freshnessAction !== "none");
+      const hasConflict =
+        m.hasContradiction === true || m.verificationStatus === "contradicted";
+
+      if (isStale) staleCount++;
+      if (hasConflict) conflictCount++;
+
+      const warnings: string[] = [];
+      if (hasConflict) {
+        warnings.push("Potential conflict detected; treat fact as disputed pending human confirmation.");
+      }
+      if (isStale) {
+        warnings.push(
+          m.freshnessAction === "propose_reverify" || m.status === "needs_revalidation"
+            ? "Memory may be outdated and needs re-verification."
+            : "Memory age triggered staleness advisory.",
+        );
+      }
+      if (epistemicClass === "inferred") {
+        warnings.push("Inferred or extracted information rather than user-verified fact.");
+      }
+
+      const rawSnippet = m.summary ? m.summary : m.text;
+      const cleanSnippet = this._formatter.sanitizeText(rawSnippet).slice(0, 220);
+      const cleanRef = m.sourceProvenance?.reference
+        ? this._formatter.sanitizeText(m.sourceProvenance.reference)
+        : undefined;
+
+      return {
+        memoryId: m.id,
+        category: m.category,
+        ...(m.knowledgeType ? { knowledgeType: m.knowledgeType } : {}),
+        relevanceReasons,
+        relevanceScore: m.relevanceScore,
+        source: m.source,
+        ...(m.verificationStatus ? { verificationStatus: m.verificationStatus } : {}),
+        ...(cleanRef ? { sourceReference: cleanRef } : {}),
+        epistemicClass,
+        isStale,
+        ...(m.freshnessAction ? { freshnessAction: m.freshnessAction } : {}),
+        hasConflict,
+        warnings,
+        snippet: cleanSnippet,
+      };
+    });
+
+    const categoriesUsed = Array.from(categoriesSet);
+    const knowledgeTypesUsed = Array.from(knowledgeTypesSet);
+    const limitations: string[] = [];
+    if (result.diagnostics.usedFallback) {
+      limitations.push("Semantic vectors ran in deterministic fallback mode; online embedding model was not used.");
+    }
+    if ((result.memories?.length || 0) > MAX_EVIDENCE_PER_EXPLANATION) {
+      limitations.push(`Explanation capped at ${MAX_EVIDENCE_PER_EXPLANATION} retrieved memories.`);
+    }
+    if ((result.diagnostics.filteredOutCount ?? 0) > 0) {
+      limitations.push(
+        `${result.diagnostics.filteredOutCount} out-of-scope, archived, expired, or unauthorized memory candidate(s) were excluded before ranking.`,
+      );
+    }
+
+    const summary =
+      items.length === 0
+        ? "No persistent memories were selected for this context."
+        : `Used ${items.length} memory item(s) across categories [${categoriesUsed.join(", ")}] (${verifiedCount} verified, ${inferredCount} inferred, ${unverifiedCount} unverified; ${staleCount} stale, ${conflictCount} potential conflict(s)).`;
+
+    return {
+      explanationId,
+      timestamp: now,
+      category: "memory_retrieval",
+      completenessStatus:
+        (result.diagnostics.sourcesFailed?.length || 0) > 0 ? "partial" : "complete",
+      categoriesUsed,
+      knowledgeTypesUsed,
+      verifiedCount,
+      inferredCount,
+      unverifiedCount,
+      staleCount,
+      conflictCount,
+      items,
+      summary: this._formatter.sanitizeText(summary),
+      limitations,
+      diagnostics: {
+        candidateCount: result.diagnostics.candidateCount,
+        selectedCount: items.length,
+        filteredOutCount: result.diagnostics.filteredOutCount,
+        retrievalMode: result.diagnostics.retrievalMode,
+        usedFallback: result.diagnostics.usedFallback,
+        latencyMs: result.diagnostics.latencyMs,
+        budgetLimit: result.diagnostics.budgetLimit,
+        assembledLength: result.diagnostics.assembledLength,
+      },
     };
   }
 

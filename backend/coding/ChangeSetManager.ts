@@ -10,6 +10,7 @@
  *   - Records pre-modification file snapshots for deterministic rollback proposals.
  */
 
+import crypto from "crypto";
 import type { ChangeSet, ChangeSetStatus } from "./CodingEngineerTypes.ts";
 
 export interface CreateChangeSetInput {
@@ -48,15 +49,23 @@ export class ChangeSetManager {
    */
   public createChangeSet(input: CreateChangeSetInput): ChangeSet {
     const changeSetId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const patchHash = crypto.createHash("sha256").update(input.patch || "").digest("hex");
+    const approvalToken = `cs_tok_${crypto.randomBytes(32).toString("hex")}`;
+    const tokenExpiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes TTL
+
     const changeSet: ChangeSet = {
       changeSetId,
       taskId: input.taskId,
       patch: input.patch,
+      patchHash,
       approvedFiles: [...input.files],
       approvedOperations: input.operations || ["file.replaceContent"],
       approvedRisk: input.risk,
       executionStatus: "PENDING",
       originalFileBackups: input.fileBackups || {},
+      approvalToken,
+      tokenExpiresAt,
+      tokenConsumed: false,
     };
 
     this._activeChangeSets.set(changeSetId, changeSet);
@@ -65,11 +74,90 @@ export class ChangeSetManager {
   }
 
   /**
+   * Cryptographically verifies and single-use consumes an approval token for a ChangeSet.
+   * Enforces replay prevention, token expiry, and patch integrity.
+   */
+  public verifyAndConsumeApprovalToken(
+    changeSetId: string,
+    token: string,
+    expectedPatch?: string
+  ): { valid: boolean; reason?: string } {
+    if (!changeSetId || !token) {
+      return { valid: false, reason: "MISSING_APPROVAL_TOKEN: Both changeSetId and approvalToken are required." };
+    }
+
+    const cs = this._activeChangeSets.get(changeSetId);
+    if (!cs) {
+      return { valid: false, reason: `CHANGESET_NOT_FOUND: ChangeSet '${changeSetId}' does not exist.` };
+    }
+
+    if (cs.executionStatus === "INVALIDATED") {
+      return { valid: false, reason: `APPROVAL_INVALIDATED: ChangeSet '${changeSetId}' has been invalidated.` };
+    }
+
+    if (cs.executionStatus === "EXECUTED") {
+      return { valid: false, reason: `ALREADY_EXECUTED: ChangeSet '${changeSetId}' has already been executed.` };
+    }
+
+    if (cs.tokenConsumed) {
+      return {
+        valid: false,
+        reason: `TOKEN_ALREADY_CONSUMED: Approval token for '${changeSetId}' was already consumed (replay attack prevention).`,
+      };
+    }
+
+    if (!cs.tokenExpiresAt || Date.now() > cs.tokenExpiresAt) {
+      cs.executionStatus = "INVALIDATED";
+      return { valid: false, reason: `TOKEN_EXPIRED: Approval token for '${changeSetId}' has expired.` };
+    }
+
+    if (!cs.approvalToken || typeof token !== "string") {
+      return { valid: false, reason: `INVALID_APPROVAL_TOKEN: Invalid approval token for '${changeSetId}'.` };
+    }
+
+    const expectedBuf = Buffer.from(cs.approvalToken, "utf8");
+    const actualBuf = Buffer.from(token, "utf8");
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      return { valid: false, reason: `INVALID_APPROVAL_TOKEN: Provided token does not match ChangeSet '${changeSetId}'.` };
+    }
+
+    // Verify patch integrity: ensure patch was not tampered with
+    const currentPatchHash = crypto.createHash("sha256").update(cs.patch || "").digest("hex");
+    if (currentPatchHash !== cs.patchHash) {
+      cs.executionStatus = "INVALIDATED";
+      return {
+        valid: false,
+        reason: "PATCH_INTEGRITY_COMPROMISED: Patch content was altered after approval token issuance.",
+      };
+    }
+
+    if (expectedPatch !== undefined) {
+      const expectedPatchHash = crypto.createHash("sha256").update(expectedPatch || "").digest("hex");
+      if (expectedPatchHash !== cs.patchHash) {
+        cs.executionStatus = "INVALIDATED";
+        return {
+          valid: false,
+          reason: "PATCH_MISMATCH: Provided patch content does not match approved ChangeSet patch.",
+        };
+      }
+    }
+
+    // Atomically burn the token and approve execution
+    cs.tokenConsumed = true;
+    cs.tokenConsumedAt = Date.now();
+    cs.executionStatus = "APPROVED";
+    cs.approvalTimestamp = Date.now();
+    cs.approvalSource = "USER_EXPLICIT";
+    return { valid: true };
+  }
+
+  /**
    * Approves a ChangeSet upon explicit user confirmation.
    */
   public approveChangeSet(
     changeSetId: string,
-    source: "USER_EXPLICIT" | "CONVERSATIONAL_CONFIRMATION" = "USER_EXPLICIT"
+    source: "USER_EXPLICIT" | "CONVERSATIONAL_CONFIRMATION" = "USER_EXPLICIT",
+    token?: string
   ): ChangeSet {
     const cs = this._activeChangeSets.get(changeSetId);
     if (!cs) {
@@ -80,6 +168,16 @@ export class ChangeSetManager {
       throw new Error(`Cannot approve invalidated ChangeSet '${changeSetId}'.`);
     }
 
+    if (token) {
+      const verification = this.verifyAndConsumeApprovalToken(changeSetId, token);
+      if (!verification.valid) {
+        throw new Error(verification.reason || "Invalid approval token.");
+      }
+      return cs;
+    }
+
+    cs.tokenConsumed = true;
+    cs.tokenConsumedAt = Date.now();
     cs.executionStatus = "APPROVED";
     cs.approvalTimestamp = Date.now();
     cs.approvalSource = source;
@@ -98,6 +196,8 @@ export class ChangeSetManager {
     cs.executionStatus = "INVALIDATED";
     cs.approvalTimestamp = undefined;
     cs.approvalSource = undefined;
+    cs.approvalToken = undefined;
+    cs.tokenConsumed = true; // Mark burned
     return cs;
   }
 

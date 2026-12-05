@@ -22,6 +22,20 @@ export interface ErrorBoundary extends Component<Props, State> {
   setState(state: Partial<State> | ((prevState: State) => Partial<State>), callback?: () => void): void;
 }
 
+function sanitizeErrorMessage(msg?: string): string {
+  if (!msg) return "An unexpected error occurred in this view.";
+  const cleaned = msg
+    .replace(/[a-zA-Z]:\\(?:[^\s,;"'<>()]+[/\\])*[^\s,;"'<>()]+/g, "[internal path]")
+    .replace(/\/(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+/g, "[internal path]")
+    .replace(/node:internal[^\s,;"'<>()]*/g, "[internal]")
+    .replace(/at\s+(?:[^\s(]+|<anonymous>)?\s*\(?.*:\d+:\d+\)?/g, "")
+    .replace(/\b(myraa|sora)_(?:at|rf|dt|admin|dev)_[a-zA-Z0-9_-]+/gi, "[REDACTED_TOKEN]")
+    .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .trim();
+  return cleaned || "An unexpected error occurred in this view.";
+}
+
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
@@ -57,7 +71,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <span>{this.props.fallbackTitle || "Interface Module Recovered"}</span>
           </div>
           <p className="text-xs text-rose-800 dark:text-rose-200/90 font-mono leading-relaxed mb-4 break-words">
-            {this.state.error?.message || "An unexpected error occurred in this view."}
+            {sanitizeErrorMessage(this.state.error?.message)}
           </p>
           <button
             onClick={this.handleReset}

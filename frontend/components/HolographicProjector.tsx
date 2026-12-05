@@ -64,7 +64,7 @@ export const HolographicProjector: React.FC<HolographicProjectorProps> = ({
             src={formattedUrl}
             title={`Holographic Projector: ${formattedUrl}`}
             className="w-full h-full border-none bg-slate-950"
-            sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
+            sandbox="allow-scripts allow-forms allow-popups"
             referrerPolicy="no-referrer"
           />
 

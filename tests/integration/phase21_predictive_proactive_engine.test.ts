@@ -33,6 +33,7 @@ import {
 import { naturalConversationEngine } from "../../backend/conversation/index.ts";
 import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
 
 describe("Phase 21 — Predictive / Proactive Engine", () => {
@@ -483,8 +484,18 @@ Tests: 1 failed, 12 passed
   describe("12. REST Endpoints Integration", () => {
     let server: http.Server;
     let baseUrl: string;
+    let authHeaders: Record<string, string>;
 
     beforeEach(async () => {
+      identityAuthManager.resetForTesting();
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "dev_phase21_local",
+        identityId: "operator_sandeep",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+      authHeaders = { Authorization: `Bearer ${tokens.accessToken}` };
+
       const app = createHttpApp();
       await new Promise<void>((resolve) => {
         server = app.listen(0, "127.0.0.1", () => {
@@ -497,12 +508,13 @@ Tests: 1 failed, 12 passed
 
     afterEach(async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      identityAuthManager.resetForTesting();
     });
 
     it("observes a signal via POST /api/proactive/observe", async () => {
       const res = await fetch(`${baseUrl}/api/proactive/observe`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({
           source: "compiler",
           rawText: "src/test.ts:1:1 - error TS2304: Cannot find name 'x'.",
@@ -523,7 +535,7 @@ Tests: 1 failed, 12 passed
         file: "src/test.ts",
       });
 
-      const res = await fetch(`${baseUrl}/api/proactive/pending`);
+      const res = await fetch(`${baseUrl}/api/proactive/pending`, { headers: authHeaders });
       expect(res.status).toBe(200);
       const json = await res.json() as any;
       expect(json.ok).toBe(true);
@@ -540,7 +552,7 @@ Tests: 1 failed, 12 passed
 
       const res = await fetch(`${baseUrl}/api/proactive/respond`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ userUtterance: "haan" }),
       });
 
@@ -551,7 +563,7 @@ Tests: 1 failed, 12 passed
     });
 
     it("lists recent events via GET /api/proactive/events", async () => {
-      const res = await fetch(`${baseUrl}/api/proactive/events?limit=5`);
+      const res = await fetch(`${baseUrl}/api/proactive/events?limit=5`, { headers: authHeaders });
       expect(res.status).toBe(200);
       const json = await res.json() as any;
       expect(json.ok).toBe(true);
@@ -559,7 +571,10 @@ Tests: 1 failed, 12 passed
     });
 
     it("resets state via POST /api/proactive/reset", async () => {
-      const res = await fetch(`${baseUrl}/api/proactive/reset`, { method: "POST" });
+      const res = await fetch(`${baseUrl}/api/proactive/reset`, {
+        method: "POST",
+        headers: authHeaders,
+      });
       expect(res.status).toBe(200);
       const json = await res.json() as any;
       expect(json.ok).toBe(true);

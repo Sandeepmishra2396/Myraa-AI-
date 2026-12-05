@@ -11,8 +11,13 @@
 
 import crypto from "crypto";
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
+} from "./KnowledgeGraphTypes.ts";
+import {
+  DEFAULT_GRAPH_OWNER,
+  isNodeAccessibleInScope,
 } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeRelationshipResolver, knowledgeRelationshipResolver } from "./KnowledgeRelationshipResolver.ts";
@@ -35,13 +40,16 @@ export class KnowledgeGraphResearchBridge {
   }
 
   /**
-   * Ingests a validated research claim and links it to its documentation source.
+   * Ingests a validated research claim and links it to its documentation source within optional isolation scope.
    */
   public ingestResearchClaim(
     claim: ResearchClaim,
-    source?: ResearchSource
+    source?: ResearchSource,
+    scope?: GraphAccessScope,
   ): { claimNode: KnowledgeNode; sourceNode?: KnowledgeNode; edge?: KnowledgeEdge } {
     const now = Date.now();
+    const ownerId = (scope?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = scope?.projectId?.trim() || undefined;
 
     // 1. Create or get Claim Node
     const claimNode: KnowledgeNode = {
@@ -76,6 +84,8 @@ export class KnowledgeGraphResearchBridge {
       sourceContextIds: [],
       sourceTaskIds: [],
       sourceResearchIds: [claim.id],
+      ownerId,
+      ...(projectId ? { projectId } : {}),
     };
 
     const storedClaimNode = this._nodeStore.addNode(claimNode);
@@ -114,6 +124,8 @@ export class KnowledgeGraphResearchBridge {
         sourceContextIds: [],
         sourceTaskIds: [],
         sourceResearchIds: [source.id],
+        ownerId,
+        ...(projectId ? { projectId } : {}),
       };
 
       storedSourceNode = this._nodeStore.addNode(sourceNode);
@@ -124,6 +136,8 @@ export class KnowledgeGraphResearchBridge {
         relationType: "SUPPORTED_BY",
         targetNodeId: storedSourceNode.id,
         confidence: claim.confidence,
+        ownerId,
+        ...(projectId ? { projectId } : {}),
         provenance: [
           {
             source: source.url,
@@ -149,13 +163,19 @@ export class KnowledgeGraphResearchBridge {
    */
   public ingestComparisonReport(
     report: ComparisonReport,
-    projectName: string
+    projectName: string,
+    scope?: GraphAccessScope,
   ): { nodesCreated: number; edgesCreated: number } {
     let nodesCreated = 0;
     let edgesCreated = 0;
     const now = Date.now();
+    const ownerId = (scope?.ownerId || DEFAULT_GRAPH_OWNER).trim();
+    const projectId = (scope?.projectId || projectName).trim();
+    const lookupScope: GraphAccessScope = { ownerId, projectId, includeUnscopedDefault: false };
 
-    const projNodes = this._nodeStore.findByCanonicalName(projectName);
+    const projNodes = this._nodeStore
+      .findByCanonicalName(projectName)
+      .filter((n) => isNodeAccessibleInScope(n, lookupScope));
     const projNode = projNodes[0];
 
     for (const finding of report.findings) {
@@ -187,6 +207,8 @@ export class KnowledgeGraphResearchBridge {
           sourceContextIds: [],
           sourceTaskIds: [],
           sourceResearchIds: [finding.requirementId],
+          ownerId,
+          projectId,
         };
 
         const storedFile = this._nodeStore.addNode(fileNode);
@@ -198,6 +220,8 @@ export class KnowledgeGraphResearchBridge {
             relationType: "CONTAINS",
             targetNodeId: storedFile.id,
             confidence: 0.95,
+            ownerId,
+            projectId,
             provenance: [
               {
                 source: "project_structure",

@@ -34,6 +34,7 @@ import {
 } from "../../backend/diagnostics/RuntimeObservability.ts";
 import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import { LIVE_TOOLS } from "../../backend/ai/GeminiSessionFactory.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
 
@@ -50,6 +51,7 @@ describe("MYRAA — Phase 11.6: Runtime Observability & Structured Diagnostics",
     testMetrics = new RuntimeMetricsRegistry();
     await emergencyStopCoordinator.reset("obs_test_setup");
     securityPolicyEngine.resetForTesting();
+    identityAuthManager.resetForTesting();
   });
 
   afterEach(async () => {
@@ -62,7 +64,18 @@ describe("MYRAA — Phase 11.6: Runtime Observability & Structured Diagnostics",
     } catch {}
     await emergencyStopCoordinator.reset("obs_test_cleanup");
     securityPolicyEngine.resetForTesting();
+    identityAuthManager.resetForTesting();
   });
+
+  function makeAdminObsHeaders(): Record<string, string> {
+    const admin = identityAuthManager.createSession({
+      identityId: "obs_admin",
+      role: "admin",
+      ipAddress: "127.0.0.1",
+      deviceId: "local_desktop",
+    });
+    return { Authorization: `Bearer ${admin.tokens.accessToken}` };
+  }
 
   async function startServer(): Promise<string> {
     const app = createHttpApp();
@@ -465,9 +478,14 @@ describe("MYRAA — Phase 11.6: Runtime Observability & Structured Diagnostics",
       expect(body.error).toMatch(/Localhost only|INSECURE_TRANSPORT_REJECTED/);
     });
 
-    it("7.4 GET /api/diagnostics/metrics succeeds for local requests", async () => {
+    it("7.4 GET /api/diagnostics/metrics requires operator auth and succeeds for authenticated local admin", async () => {
       const hostUrl = await startServer();
-      const res = await fetch(`${hostUrl}/api/diagnostics/metrics`);
+      const unauth = await fetch(`${hostUrl}/api/diagnostics/metrics`);
+      expect(unauth.status).toBe(401);
+
+      const res = await fetch(`${hostUrl}/api/diagnostics/metrics`, {
+        headers: makeAdminObsHeaders(),
+      });
       expect(res.status).toBe(200);
 
       const body = await res.json();
@@ -477,9 +495,14 @@ describe("MYRAA — Phase 11.6: Runtime Observability & Structured Diagnostics",
       expect(body.metrics.timings).toBeDefined();
     });
 
-    it("7.5 GET /api/diagnostics/health succeeds for local requests", async () => {
+    it("7.5 GET /api/diagnostics/health requires operator auth and succeeds for authenticated local admin", async () => {
       const hostUrl = await startServer();
-      const res = await fetch(`${hostUrl}/api/diagnostics/health`);
+      const unauth = await fetch(`${hostUrl}/api/diagnostics/health`);
+      expect(unauth.status).toBe(401);
+
+      const res = await fetch(`${hostUrl}/api/diagnostics/health`, {
+        headers: makeAdminObsHeaders(),
+      });
       expect(res.status).toBe(200);
 
       const body = await res.json();
@@ -489,13 +512,17 @@ describe("MYRAA — Phase 11.6: Runtime Observability & Structured Diagnostics",
       expect(body.health.components.storage).toBeDefined();
     });
 
-    it("7.6 GET /api/diagnostics/events returns recent bounded events for local requests", async () => {
+    it("7.6 GET /api/diagnostics/events requires operator auth and returns recent bounded events", async () => {
       const hostUrl = await startServer();
+      const unauth = await fetch(`${hostUrl}/api/diagnostics/events?limit=10`);
+      expect(unauth.status).toBe(401);
 
       // Log a diagnostic event
       logDiagnosticJson("info", "test_http_event", { testParam: "value" });
 
-      const res = await fetch(`${hostUrl}/api/diagnostics/events?limit=10`);
+      const res = await fetch(`${hostUrl}/api/diagnostics/events?limit=10`, {
+        headers: makeAdminObsHeaders(),
+      });
       expect(res.status).toBe(200);
 
       const body = await res.json();

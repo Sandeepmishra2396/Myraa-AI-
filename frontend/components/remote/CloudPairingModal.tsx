@@ -10,6 +10,7 @@ import {
   Smartphone,
   Laptop,
 } from "lucide-react";
+import { setAuthTokens, saveSessionMetadata } from "../../lib/secureTokenStore";
 
 export interface StoredRemoteSession {
   deviceId: string;
@@ -138,11 +139,19 @@ export const CloudPairingModal: React.FC<CloudPairingModalProps> = ({
         refreshToken: data.refreshToken,
       };
 
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(newSession));
-      } catch {
-        /* storage may be quota-restricted */
-      }
+      // SEC-11: Keep tokens in memory and save only non-sensitive metadata
+      setAuthTokens({
+        accessToken: data.accessToken,
+        refreshToken: data.refreshToken,
+        deviceToken: data.device.token,
+      });
+      saveSessionMetadata({
+        deviceId: data.device.id,
+        deviceName: data.device.name,
+        deviceType: data.device.deviceType,
+        role: data.device.role,
+        pairedAt: Date.now(),
+      });
 
       onPairSuccess(newSession);
     } catch (err: any) {

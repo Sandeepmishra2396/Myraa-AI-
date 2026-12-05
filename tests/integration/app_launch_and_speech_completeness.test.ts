@@ -142,12 +142,13 @@ describe("Response Length & Anti-Truncation Suite", () => {
     expect(decisionDetailed.instructionDirective).toContain("complete response");
   });
 
-  it("permits file modification tools when DesktopSecurityGate is UNLOCKED by operator ('Mummy Ka Beta')", async () => {
+  it("permits file modification tools when DesktopSecurityGate is UNLOCKED by operator", async () => {
     const { desktopSecurityGate } = await import("../../backend/security/DesktopSecurityGate.ts");
     const { securityPolicyEngine } = await import("../../backend/security/SecurityPolicyEngine.ts");
 
-    // Unlock gate with secret code
-    const unlockRes = desktopSecurityGate.verifyPasscode("Mummy Ka Beta");
+    // Unlock gate with configured test passcode
+    desktopSecurityGate.setPasscode("test-speech-code");
+    const unlockRes = desktopSecurityGate.verifyPasscode("test-speech-code");
     expect(unlockRes.success).toBe(true);
     expect(desktopSecurityGate.isUnlocked()).toBe(true);
 

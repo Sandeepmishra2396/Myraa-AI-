@@ -23,6 +23,16 @@ import {
 } from "lucide-react";
 import { MyraAudioSession, LiveState } from "../../lib/audio";
 import { authenticatedRemoteFetch } from "../../lib/remoteAuth";
+import {
+  setAuthTokens,
+  getAccessToken,
+  getRefreshToken,
+  getDeviceToken,
+  clearAuthTokens,
+  saveSessionMetadata,
+  loadSessionMetadata,
+  clearSessionMetadata,
+} from "../../lib/secureTokenStore";
 import { ProductionControlHubModal } from "../ux/ProductionUxPanels";
 
 interface StoredRemoteSession {
@@ -56,8 +66,17 @@ export const RemoteMobileApp: React.FC = () => {
   // Authentication / Pairing State
   const [session, setSession] = useState<StoredRemoteSession | null>(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : null;
+      const meta = loadSessionMetadata();
+      if (!meta || !meta.deviceId) return null;
+      return {
+        deviceId: meta.deviceId,
+        deviceName: meta.deviceName || "Mobile Companion",
+        role: (meta.role as any) || "standard",
+        pairedAt: meta.pairedAt || Date.now(),
+        token: getDeviceToken() || "",
+        accessToken: getAccessToken() || undefined,
+        refreshToken: getRefreshToken() || undefined,
+      };
     } catch {
       return null;
     }
@@ -134,7 +153,7 @@ export const RemoteMobileApp: React.FC = () => {
           const data = await res.json();
           if (data.device?.role && data.device.role !== session.role) {
             const updated = { ...session, role: data.device.role };
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+            saveSessionMetadata(updated);
             setSession(updated);
           }
         }
@@ -370,7 +389,18 @@ export const RemoteMobileApp: React.FC = () => {
         refreshToken: data.refreshToken,
       };
 
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(newSession));
+      setAuthTokens({
+        accessToken: data.accessToken,
+        refreshToken: data.refreshToken,
+        deviceToken: data.device.token,
+      });
+      saveSessionMetadata({
+        deviceId: data.device.id,
+        deviceName: data.device.name,
+        deviceType: data.device.deviceType,
+        role: data.device.role,
+        pairedAt: Date.now(),
+      });
       setSession(newSession);
       setPinCode("");
     } catch (err: any) {
@@ -386,7 +416,7 @@ export const RemoteMobileApp: React.FC = () => {
     try {
       await fetch(`/api/remote/devices/${session.deviceId}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${session.token}` },
+        headers: { Authorization: `Bearer ${session.token || getDeviceToken() || ""}` },
       });
     } catch {
       // Ignore network errors during revoke
@@ -395,7 +425,8 @@ export const RemoteMobileApp: React.FC = () => {
     if (audioSessionRef.current) {
       audioSessionRef.current.disconnect();
     }
-    localStorage.removeItem(STORAGE_KEY);
+    clearAuthTokens();
+    clearSessionMetadata();
     setSession(null);
     setMessages([]);
     setNotifications([]);
@@ -631,6 +662,10 @@ export const RemoteMobileApp: React.FC = () => {
           isOpen={showControlHub}
           onClose={() => setShowControlHub(false)}
           defaultSurface="mobile"
+          getAuthHeaders={() => {
+            const token = session?.accessToken || getAccessToken() || session?.token || getDeviceToken();
+            return token ? { Authorization: `Bearer ${token}` } : {};
+          }}
         />
       </div>
     );
@@ -1123,6 +1158,10 @@ export const RemoteMobileApp: React.FC = () => {
         isOpen={showControlHub}
         onClose={() => setShowControlHub(false)}
         defaultSurface="mobile"
+        getAuthHeaders={() => {
+          const token = session?.accessToken || getAccessToken() || session?.token || getDeviceToken();
+          return token ? { Authorization: `Bearer ${token}` } : {};
+        }}
       />
     </div>
   );

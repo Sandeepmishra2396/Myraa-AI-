@@ -196,3 +196,64 @@ export interface CorrelationExplanationQuery {
   projectId?: string;
   limit?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 13.11 — Read-Only Memory Retrieval Explainability Types
+// ---------------------------------------------------------------------------
+
+export type EpistemicMemoryClass = "verified" | "inferred" | "unverified";
+
+export interface MemoryExplanationItem {
+  memoryId: string;
+  category: string;
+  knowledgeType?: string;
+  relevanceReasons: string[];
+  relevanceScore: number;
+  source: string;
+  verificationStatus?: string;
+  sourceReference?: string;
+  epistemicClass: EpistemicMemoryClass;
+  isStale: boolean;
+  freshnessAction?: string;
+  hasConflict: boolean;
+  warnings: string[];
+  snippet: string;
+}
+
+export interface MemoryRetrievalExplanationQuery {
+  query?: string;
+  projectName?: string;
+  sessionId?: string;
+  deviceId?: string;
+  isExternal?: boolean;
+  includeShared?: boolean;
+  isStepUpAuthenticated?: boolean;
+  retrievalResult?: import("../companion/AdaptiveContextRetriever.ts").AdaptiveContextResult;
+}
+
+export interface MemoryRetrievalExplanation {
+  explanationId: string;
+  timestamp: string;
+  category: "memory_retrieval";
+  completenessStatus: CompletenessStatus;
+  categoriesUsed: string[];
+  knowledgeTypesUsed: string[];
+  verifiedCount: number;
+  inferredCount: number;
+  unverifiedCount: number;
+  staleCount: number;
+  conflictCount: number;
+  items: MemoryExplanationItem[];
+  summary: string;
+  limitations: string[];
+  diagnostics?: {
+    candidateCount?: number;
+    selectedCount?: number;
+    filteredOutCount?: number;
+    retrievalMode?: string;
+    usedFallback?: boolean;
+    latencyMs?: number;
+    budgetLimit?: number;
+    assembledLength?: number;
+  };
+}

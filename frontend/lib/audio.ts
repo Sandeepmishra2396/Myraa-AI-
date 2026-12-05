@@ -15,6 +15,10 @@ import {
   StoredRemoteSession,
 } from "./remoteAuth";
 import {
+  getAccessToken,
+  getDeviceToken,
+} from "./secureTokenStore";
+import {
   CanonicalConnectionState,
   SafeDiagnosticMetadata,
   RemoteReconnectController,
@@ -488,20 +492,18 @@ export class MyraAudioSession {
       return;
     }
 
-    if (!isLocalHost && !this.token && typeof localStorage !== "undefined") {
-      try {
-        const raw = localStorage.getItem("sora_remote_session");
-        if (raw) {
-          const sess = JSON.parse(raw);
-          const expiryInfo = getAccessTokenExpiryInfo(sess);
-          // NEVER use an expired accessToken — fall back to durable device token (sora_dev_...)
-          if (sess?.accessToken && !expiryInfo.isExpired) {
-            this.token = sess.accessToken;
-          } else if (sess?.token) {
-            this.token = sess.token;
-          }
+    if (!isLocalHost && !this.token) {
+      const memAccess = getAccessToken();
+      const memDevice = getDeviceToken();
+      if (memAccess) {
+        const expiryInfo = getAccessTokenExpiryInfo(memAccess);
+        if (!expiryInfo.isExpired) {
+          this.token = memAccess;
         }
-      } catch { /* ignore */ }
+      }
+      if (!this.token && memDevice) {
+        this.token = memDevice;
+      }
     }
 
     if (!isLocalHost && !this.token) {
@@ -1039,9 +1041,9 @@ export class MyraAudioSession {
       if (data.type === "audio_warning") {
         const now = Date.now();
         if (data.reason === "QUEUE_FULL") {
-          this._queueFullCooldownUntil = now + 400; // Pause mic transmission for 400ms to allow server queue to drain
+          this._queueFullCooldownUntil = now + 1000; // Pause mic transmission for 1000ms to allow server queue to drain
         }
-        if (now - this._lastAudioWarningLogTime > 3000) {
+        if (now - this._lastAudioWarningLogTime > 15000) {
           console.warn("[Myraa Audio] Server audio warning:", data.reason || "unknown", `(queue=${data.queueSize ?? '?'}/${data.maxFrames ?? '?'})`);
           this._lastAudioWarningLogTime = now;
         }

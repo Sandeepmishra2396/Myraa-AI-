@@ -1,3 +1,5 @@
+import { getAccessToken } from "./secureTokenStore";
+
 /**
  * MYRAA Settings Store — persistent user preferences (V2).
  *
@@ -98,9 +100,16 @@ export function saveSettings(patch: Partial<MyraaSettings>): MyraaSettings {
 /** Push settings to the backend (server.ts persists to settings.json). */
 async function syncSettingsToBackend(settings: MyraaSettings): Promise<void> {
   try {
+    const token = getAccessToken() || "";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
     await fetch("/api/settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers,
       body: JSON.stringify(settings),
     });
   } catch {

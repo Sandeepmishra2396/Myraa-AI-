@@ -14,6 +14,7 @@ even when the bare `python` shim is broken (common on this machine).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -208,43 +209,84 @@ def run_python_script(args: Dict[str, Any]) -> Dict[str, Any]:
 
 @register("runShellCommand")
 def run_shell_command(args: Dict[str, Any]) -> Dict[str, Any]:
-    """Execute an arbitrary PowerShell or cmd command on Windows and return stdout/stderr.
+    """Execute an approved developer command on Windows and return stdout/stderr.
 
-    IMPORTANT: Only run safe, user-requested commands. Do NOT run destructive
-    commands (rm -rf, format, del /S, etc.) without explicit user confirmation.
-    Prefer PowerShell for Windows system tasks (execution policy, registry, etc.)
+    SECURITY ENFORCEMENT (FIX-01):
+    Unrestricted shell execution is strictly disabled.
+    Only approved, non-destructive developer tooling commands (npm, pip, python, git, node, etc.)
+    are permitted. Arbitrary script execution, execution policy bypass, and download cradles
+    are blocked.
     """
     command = args.get("command") or args.get("cmd")
     if not command:
         raise ToolError("Parameter 'command' is required.")
 
+    cmd_str = str(command).strip()
+    cmd_lower = cmd_str.lower()
     shell_type = str(args.get("shell", "powershell")).strip().lower()
     timeout = int(args.get("timeout", 30))
     cwd = args.get("cwd") or os.getcwd()
 
-    # Safety: block outright destructive one-liners
-    BLOCKED = [
+    # 1. Block destructive commands & administrative tamper tools
+    BLOCKED_PATTERNS = [
         "format ", "del /s", "rmdir /s", "rm -rf", "remove-item -recurse",
         "rd /s /q", "> /dev/", "dd if=",
+        "diskpart", "bcdedit", "vssadmin", "wevtutil",
+        "net user", "net localgroup", "netsh advfirewall",
+        "reg add", "reg delete", "schtasks", "taskkill /f /im",
+        "shutdown", "restart-computer", "stop-computer",
     ]
-    cmd_lower = str(command).lower()
-    for b in BLOCKED:
+    for b in BLOCKED_PATTERNS:
         if b in cmd_lower:
             raise ToolError(
                 f"Command blocked for safety (matches '{b}'). "
-                "Please ask the user to run this manually."
+                "Destructive and administrative commands are disabled."
             )
 
+    # 2. Block download cradles, remote command execution, and encoded payloads
+    CRADLE_PATTERNS = [
+        "invoke-expression", "iex", "downloadstring", "downloadfile",
+        "invoke-webrequest", "iwr", "bitsadmin", "certutil",
+        "webclient", "frombase64string", "-enc", "-encodedcommand",
+        "invoke-command", "enter-pssession", "start-process", "rundll32",
+        "mshta", "cscript", "wscript", "regsvr32",
+    ]
+    for c in CRADLE_PATTERNS:
+        if re.search(r"\b" + re.escape(c) + r"\b", cmd_lower) or c in cmd_lower:
+            raise ToolError(
+                f"Command blocked for safety (matches suspicious execution pattern '{c}'). "
+                "Download cradles, encoded execution, and command chaining are prohibited."
+            )
+
+    # 3. Allowlist of permitted developer tools and safe system commands
+    APPROVED_PREFIXES = (
+        "npm", "npx", "pnpm", "yarn",
+        "pip", "pip3", "python", "python3", "py",
+        "git", "node", "tsc", "tsx",
+        "pytest", "vitest", "jest",
+        "dir", "echo", "type", "where", "which",
+        "hostname", "whoami",
+        "get-process", "get-service", "get-childitem",
+        "set-executionpolicy remotesigned",
+    )
+    tokens = cmd_lower.split()
+    first_token = tokens[0].replace(".exe", "").strip() if tokens else ""
+    if not any(cmd_lower.startswith(p) or first_token == p for p in APPROVED_PREFIXES):
+        raise ToolError(
+            f"Command '{first_token}' blocked: Unrestricted shell execution is disabled. "
+            "Only approved developer commands (npm, pip, python, git, node, etc.) are permitted."
+        )
+
+    # 4. Execute with non-elevated, non-bypassing parameters (strictly NO -ExecutionPolicy Bypass)
     if shell_type == "cmd":
-        full_cmd = ["cmd.exe", "/C", str(command)]
+        full_cmd = ["cmd.exe", "/C", cmd_str]
     else:
-        # Default: PowerShell — bypass execution policy for this invocation only
+        # PowerShell: strictly enforce NoProfile and NonInteractive without Bypass
         full_cmd = [
             "powershell.exe",
             "-NonInteractive",
             "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-Command", str(command),
+            "-Command", cmd_str,
         ]
 
     try:

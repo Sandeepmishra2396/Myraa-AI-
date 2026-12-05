@@ -41,6 +41,7 @@ export interface ChangeSet {
   changeSetId: string;
   taskId: string;
   patch: string;
+  patchHash?: string;
   approvedFiles: string[];
   approvedOperations: string[];
   approvedRisk: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
@@ -53,6 +54,11 @@ export interface ChangeSet {
     restoreOperations: string[];
     targetFiles: string[];
   };
+  // SEC-09: Cryptographic approval token bindings
+  approvalToken?: string;
+  tokenExpiresAt?: number;
+  tokenConsumed?: boolean;
+  tokenConsumedAt?: number;
 }
 
 export interface CodingExecutionPlan {
@@ -66,6 +72,8 @@ export interface CodingExecutionPlan {
   approvalPrompt: string;
   isApproved: boolean;
   changeSetId: string;
+  approvalToken?: string;
+  tokenExpiresAt?: number;
 }
 
 export interface CodingVerificationReport {
@@ -98,6 +106,7 @@ export interface CodingEngineerRequest {
   subsystem?: string;
   file?: string;
   userApprovalGranted?: boolean;
+  approvalToken?: string;
   changeSetId?: string;
   mockCompilerError?: string;
   mockLogOutput?: string;

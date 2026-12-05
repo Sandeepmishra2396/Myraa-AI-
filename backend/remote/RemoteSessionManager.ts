@@ -522,6 +522,14 @@ export class RemoteSessionManager {
       lastFailureClass: "DEVICE_REVOKED",
     });
 
+    // Invalidate device in IdentityAuthManager (SEC-14)
+    try {
+      const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
+      identityAuthManager.revokeDevice(deviceId, reason);
+    } catch {
+      /* best-effort */
+    }
+
     // Disconnect any active connections for this device immediately
     for (const [sessionId, client] of this._activeClients.entries()) {
       if (client.session.deviceId === deviceId) {
@@ -823,6 +831,17 @@ export class RemoteSessionManager {
    * Terminate a specific active remote session immediately.
    */
   terminateSession(sessionId: string, reason = "Session terminated by security containment"): boolean {
+    // Invalidate session in IdentityAuthManager (SEC-14)
+    try {
+      import("../security/IdentityAuthManager.ts")
+        .then(({ identityAuthManager }) => {
+          identityAuthManager.revokeSession(sessionId, reason);
+        })
+        .catch(() => {});
+    } catch {
+      /* best-effort */
+    }
+
     const client = this._activeClients.get(sessionId);
     if (!client) return false;
     try {

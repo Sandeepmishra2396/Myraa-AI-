@@ -70,8 +70,195 @@ export type MemorySource =
 export type MemoryStatus = "active" | "archived" | "needs_revalidation";
 
 // ---------------------------------------------------------------------------
+// Phase 13.1 — Unified Knowledge Taxonomy & Structured Knowledge Types
+// ---------------------------------------------------------------------------
+
+/**
+ * MYRAA — Phase 13.1 Unified Knowledge Categories (8 logical classifications).
+ */
+export type KnowledgeCategory =
+  | "preferences"
+  | "project_knowledge"
+  | "instructions"
+  | "facts"
+  | "concepts"
+  | "decisions"
+  | "task_context"
+  | "research_knowledge";
+
+export const KNOWLEDGE_CATEGORIES: readonly KnowledgeCategory[] = [
+  "preferences",
+  "project_knowledge",
+  "instructions",
+  "facts",
+  "concepts",
+  "decisions",
+  "task_context",
+  "research_knowledge",
+] as const;
+
+/**
+ * Deterministic mapping rules from canonical MemoryCategory to Phase 13.1 KnowledgeCategory.
+ * Categories without an unambiguous mapping (e.g. relationship, emotional) return undefined
+ * so legacy records remain safely unclassified rather than inaccurately categorized.
+ */
+export const CATEGORY_TO_KNOWLEDGE_TYPE_MAP: Record<string, KnowledgeCategory> = {
+  preference: "preferences",
+  behavior: "preferences",
+  project: "project_knowledge",
+  fact: "facts",
+  identity: "facts",
+  skill: "concepts",
+  decision: "decisions",
+  task: "task_context",
+  goal: "task_context",
+  // Direct identity synonyms
+  preferences: "preferences",
+  project_knowledge: "project_knowledge",
+  instructions: "instructions",
+  instruction: "instructions",
+  facts: "facts",
+  concepts: "concepts",
+  concept: "concepts",
+  decisions: "decisions",
+  task_context: "task_context",
+  research_knowledge: "research_knowledge",
+  research: "research_knowledge",
+  research_claim: "research_knowledge",
+};
+
+/**
+ * Deterministic mapping rules from Cognitive Brain categories to Phase 13.1 KnowledgeCategory.
+ */
+export const COGNITIVE_TO_KNOWLEDGE_TYPE_MAP: Record<string, KnowledgeCategory> = {
+  preference: "preferences",
+  coding_preference: "preferences",
+  workflow_preference: "preferences",
+  ui_preference: "preferences",
+  communication_style: "preferences",
+  correction: "instructions",
+  command_pattern: "task_context",
+};
+
+/**
+ * Deterministic resolver for KnowledgeCategory from canonical category and/or cognitive category.
+ * Safely returns undefined for unclassified, unknown, or ambiguous records.
+ */
+export function resolveKnowledgeCategory(
+  category?: string,
+  cognitiveCategory?: string,
+): KnowledgeCategory | undefined {
+  if (cognitiveCategory) {
+    const cogNorm = String(cognitiveCategory).toLowerCase().trim();
+    if (COGNITIVE_TO_KNOWLEDGE_TYPE_MAP[cogNorm]) {
+      return COGNITIVE_TO_KNOWLEDGE_TYPE_MAP[cogNorm];
+    }
+  }
+  if (category) {
+    const catNorm = String(category).toLowerCase().trim();
+    if (CATEGORY_TO_KNOWLEDGE_TYPE_MAP[catNorm]) {
+      return CATEGORY_TO_KNOWLEDGE_TYPE_MAP[catNorm];
+    }
+  }
+  return undefined;
+}
+
+/** Verification status for knowledge statements. */
+export type MemoryVerificationStatus =
+  | "unverified"
+  | "user_confirmed"
+  | "tool_verified"
+  | "test_verified"
+  | "contradicted";
+
+/** Access and governance boundary scope. */
+export type MemoryScope = "owner" | "project" | "session" | "device";
+
+/** Structured provenance for source tracking. */
+export interface MemorySourceProvenance {
+  sourceType: string;
+  reference?: string;
+  evidence?: string;
+  extractedAt?: string;
+}
+
+/** Explicit graph references and supersession relations. */
+export interface MemoryRelationships {
+  relatedMemoryIds?: string[];
+  supersedes?: string[];
+  supersededBy?: string;
+  contradicts?: string[];
+  derivedFrom?: string[];
+}
+
+/** External knowledge entity or Knowledge Graph reference. */
+export interface MemoryEntityReference {
+  nodeId?: string;
+  name: string;
+  entityType: string;
+  relation?: string;
+}
+
+/** Governance request and verified approval capability metadata. */
+export interface MemoryGovernanceReference {
+  requestId?: string;
+  approvalStatus?: "pending_approval" | "approved" | "rejected" | "auto_approved";
+  approvedBy?: string;
+  approvedAt?: string;
+  proofId?: string;
+  policyApplied?: string;
+}
+
+/**
+ * Phase 13.3 — Authoritative backend-computed freshness metadata attached at read/API time.
+ * Never persisted inside canonical memories.json.
+ */
+export interface MemoryFreshnessMetadata {
+  isExpired: boolean;
+  isStale: boolean;
+  isFresh: boolean;
+  ageDays?: number;
+  staleProbability?: number;
+  suggestedAction: "none" | "review" | "propose_reverify" | "do_not_retrieve";
+  needsReVerification: boolean;
+  policyCategory?: string;
+  explanation?: string;
+}
+
+// ---------------------------------------------------------------------------
 // Enhanced memory record
 // ---------------------------------------------------------------------------
+
+/**
+ * Structured Phase 18 cognitive metadata persisted alongside canonical EnhancedMemory records
+ * in memories.json so cognitive reads and governance writes share one schema without split-brain.
+ */
+export interface CognitiveMemoryMetadata {
+  category:
+    | "preference"
+    | "correction"
+    | "communication_style"
+    | "command_pattern"
+    | "coding_preference"
+    | "workflow_preference"
+    | "ui_preference";
+  key: string;
+  value: unknown;
+  importance: number;
+  confidence: number;
+  sourceSignal:
+    | "explicit_statement"
+    | "explicit_correction"
+    | "observed_pattern"
+    | "user_feedback"
+    | "system_configured";
+  status?: "active" | "superseded" | "expired" | "archived";
+  supersededBy?: string;
+  lastUsedAt?: string;
+  usageCount?: number;
+  reinforcementCount?: number;
+  rawSignal?: string;
+}
 
 /**
  * EnhancedMemory is a strict superset of Memory.
@@ -123,6 +310,60 @@ export interface EnhancedMemory extends Memory {
 
   /** Optional client mutation ID for idempotent offline synchronization. */
   clientMutationId?: string;
+
+  /** Authenticated owner identity ID for multi-user / remote isolation. */
+  ownerId?: string;
+
+  /** Optional explicit project ID for project-scoped retrieval. */
+  projectId?: string;
+
+  /** Canonical cognitive preference metadata when originating from Phase 18 Brain. */
+  cognitiveMeta?: CognitiveMemoryMetadata;
+
+  /** High-level classification (one of the 8 Phase 13.1 unified categories). */
+  knowledgeType?: KnowledgeCategory;
+
+  /** Short retrieval-friendly summary. */
+  summary?: string;
+
+  /** Topic or domain labels. */
+  tags?: string[];
+
+  /**
+   * Optional numeric confidence score from 0.0 to 1.0.
+   * Note: NEVER synthesized from coarse confidence; must remain undefined if unspecified.
+   */
+  confidenceScore?: number;
+
+  /** Explicit justification or basis for the confidence assessment. */
+  confidenceBasis?: string;
+
+  /** Verification status of this knowledge statement. */
+  verificationStatus?: MemoryVerificationStatus;
+
+  /** Detailed structured source provenance and supporting evidence. */
+  sourceProvenance?: MemorySourceProvenance;
+
+  /** References to related memory IDs, supersession, or contradictions. */
+  relationships?: MemoryRelationships;
+
+  /** Access and boundary scope. */
+  memoryScope?: MemoryScope;
+
+  /** Optional arbitrary typed knowledge attributes. */
+  structuredAttributes?: Record<string, unknown>;
+
+  /** Optional Knowledge Graph or entity references. */
+  entityRefs?: MemoryEntityReference[];
+
+  /** Optional governance approval request and proof metadata. */
+  governanceReference?: MemoryGovernanceReference;
+
+  /**
+   * Phase 13.3 — Derived backend freshness metadata attached dynamically on read/API responses.
+   * Never persisted on disk in memories.json.
+   */
+  freshness?: MemoryFreshnessMetadata;
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +391,19 @@ export interface MemorySyncMutation {
     source?: MemorySource;
     expiresAt?: string;
     status?: MemoryStatus;
+    projectId?: string;
+    knowledgeType?: KnowledgeCategory;
+    summary?: string;
+    tags?: string[];
+    confidenceScore?: number;
+    confidenceBasis?: string;
+    verificationStatus?: MemoryVerificationStatus;
+    sourceProvenance?: MemorySourceProvenance;
+    relationships?: MemoryRelationships;
+    memoryScope?: MemoryScope;
+    structuredAttributes?: Record<string, unknown>;
+    entityRefs?: MemoryEntityReference[];
+    governanceReference?: MemoryGovernanceReference;
   };
   /** Client-side ISO8601 mutation timestamp. */
   timestamp: string;
@@ -202,7 +456,7 @@ export interface SharedMemoryOperationResult {
 
 /** Options for MemoryManager.searchMemories(). */
 export interface MemorySearchOptions {
-  /** Free-text keyword search across text, key, category. */
+  /** Free-text keyword or semantic search across text, key, category. */
   query?: string;
   /** Filter to one or more categories. */
   categories?: MemoryCategory[];
@@ -212,12 +466,46 @@ export interface MemorySearchOptions {
   minConfidence?: Confidence;
   /** Only return memories with this source. */
   source?: MemorySource;
-  /** Maximum number of results. Default: 20. */
+  /** Maximum number of results. Default: 20 (capped at 100). */
   limit?: number;
   /** Include archived memories. Default: false. */
   includeArchived?: boolean;
   /** Include needs_revalidation memories. Default: true. */
   includeNeedsRevalidation?: boolean;
+  /** Owner scope filter (authenticated caller identity). */
+  ownerId?: string;
+  /** External / remote session indicator (disables unscoped default-owner fallback). */
+  isExternal?: boolean;
+  /** Whether unscoped memories (no ownerId) are visible to local callers. Default: true for local. */
+  includeShared?: boolean;
+  /** Whether sensitive categories (identity, credentials, behavior) are unlocked via step-up. */
+  isStepUpAuthenticated?: boolean;
+  /** Project scope filter (matches memory.projectId when present). */
+  projectId?: string;
+  /** Semantic similarity weight for hybrid search (default: 6 online, 3.5 fallback). */
+  semanticWeight?: number;
+  /** Override minimum cosine similarity threshold for pure semantic recall. */
+  minSemanticSimilarity?: number;
+  /** Optional session ID for session-scoped memory isolation. */
+  sessionId?: string;
+  /** Optional device ID for device-scoped memory isolation. */
+  deviceId?: string;
+  /** Phase 13.5 — Query-identified preferred knowledge categories (ordered primary -> secondary). */
+  preferredKnowledgeCategories?: KnowledgeCategory[];
+  /** Phase 13.5 — Explicit phase hint extracted from query (e.g. "11", "13.5"). */
+  phaseHint?: string;
+  /** Phase 13.5 — Explicit task hint extracted from query. */
+  taskHint?: string;
+  /** Phase 13.5 — Whether query project context is known (explicit/active) vs inferred. */
+  projectConfidence?: "known" | "inferred" | "unknown";
+  /** Phase 13.5 — Known project names used to detect cross-project mismatch in legacy untagged records. */
+  knownProjectNames?: string[];
+  /** Phase 13.5 — Scope-verified memory IDs linked via Knowledge Graph or relatedMemoryIds. */
+  boostedMemoryIds?: string[];
+  /** Phase 13.5 — Filter strictly to memories matching these knowledge categories when specified. */
+  knowledgeCategories?: KnowledgeCategory[];
+  /** Phase 13.6 — Retrieval mode: "hybrid" (default), "lexical", or "exact" (strict phrase/identifier/all-token match). */
+  matchMode?: "hybrid" | "lexical" | "exact";
 }
 
 /** Options for MemoryManager.getRelevantContext(). */
@@ -242,12 +530,34 @@ export interface ContextOptions {
 
 export type DeduplicationMatch = "exact" | "similar" | "conflict" | "none";
 
+export type MemoryComparisonClassification =
+  | "exact_duplicate"
+  | "paraphrase_duplicate"
+  | "summary_duplicate"
+  | "project_decision_duplicate"
+  | "actual_contradiction"
+  | "historical_change"
+  | "different_scope"
+  | "different_context"
+  | "unverified_disagreement"
+  | "unrelated";
+
 export interface DeduplicationResult {
   match: DeduplicationMatch;
   /** The existing memory that matched (undefined when match === "none"). */
   existing?: EnhancedMemory;
-  /** Similarity score 0–1 (Jaccard word-level). */
+  /** Similarity score 0–1 (combined lexical + semantic when available). */
   score: number;
+  /** Lexical Unicode Jaccard score 0–1 when evaluated. */
+  lexicalScore?: number;
+  /** Normalized/summary similarity score 0–1 when evaluated. */
+  normalizedScore?: number;
+  /** Semantic cosine similarity 0–1 when evaluated via EmbeddingEngine. */
+  semanticScore?: number;
+  /** Fine-grained duplicate vs conflict vs non-conflict classification (Phase 13.7). */
+  classification?: MemoryComparisonClassification;
+  /** Diagnostic explanation of duplicate/conflict detection. */
+  reason?: string;
 }
 
 // Re-export base types for convenience

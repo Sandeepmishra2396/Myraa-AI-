@@ -106,9 +106,44 @@ export class VectorStore {
   }
 
   /**
+   * Fail-closed guard: blocks VectorStore mutations during Emergency Stop or Security Lockdown.
+   */
+  private async assertWriteAllowed(operation: string, docId: string): Promise<void> {
+    const [{ emergencyStopCoordinator }, { securityPolicyEngine }, { securityAuditLogger }] =
+      await Promise.all([
+        import("../remote/EmergencyStopCoordinator.ts"),
+        import("../security/SecurityPolicyEngine.ts"),
+        import("../security/SecurityAuditLogger.ts"),
+      ]);
+    if (emergencyStopCoordinator.isActive()) {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: { identityId: "system", role: "standard", ipAddress: "127.0.0.1" },
+        target: { resource: "knowledge_vectors.json" },
+        decision: "BLOCK",
+        reason: `EMERGENCY_STOP_ACTIVE: VectorStore.${operation} blocked for '${docId}'.`,
+        riskLevel: "CRITICAL",
+      });
+      throw new Error("EMERGENCY_STOP_ACTIVE: Knowledge store mutations are halted during Emergency Stop.");
+    }
+    if (securityPolicyEngine.getMode() === "LOCKDOWN") {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: { identityId: "system", role: "standard", ipAddress: "127.0.0.1" },
+        target: { resource: "knowledge_vectors.json" },
+        decision: "BLOCK",
+        reason: `SECURITY_LOCKDOWN: VectorStore.${operation} blocked for '${docId}'.`,
+        riskLevel: "HIGH",
+      });
+      throw new Error("SECURITY_LOCKDOWN: Knowledge store mutations are blocked in LOCKDOWN mode.");
+    }
+  }
+
+  /**
    * Upserts a document and replaces any prior chunks for that document.
    */
   async upsertDocument(doc: StoredDocument, chunks: VectorChunk[]): Promise<void> {
+    await this.assertWriteAllowed("upsertDocument", doc.id);
     const db = await this.load();
 
     // Remove any previous chunks associated with this docId
@@ -133,6 +168,7 @@ export class VectorStore {
    * Deletes a document and all of its associated chunks.
    */
   async deleteDocument(docId: string): Promise<boolean> {
+    await this.assertWriteAllowed("deleteDocument", docId);
     const db = await this.load();
     if (!db.documents[docId]) {
       return false;

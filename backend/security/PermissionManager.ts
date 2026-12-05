@@ -56,14 +56,85 @@ export function requireLocalhost(req: any, res: any, next: () => void): void {
 }
 
 // ---------------------------------------------------------------------------
-// Security: Sanitizer to prevent any API key leakage into logs / error responses.
+// Security: Sanitizer to prevent secrets, tokens, internal filesystem paths,
+// and stack traces from leaking into HTTP error responses or logs (SEC-15 Remediation).
 // ---------------------------------------------------------------------------
 export function sanitizeError(msg: unknown): string {
-  return String(msg || "")
-    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, "AIzaSy...[REDACTED]")
-    .replace(/AQ\.[0-9A-Za-z\-_.]{10,}/g, "AQ...[REDACTED]")
-    .replace(/ya29\.[0-9A-Za-z\-_.]{10,}/g, "ya29...[REDACTED]")
-    .replace(/auth_tokens\/[0-9A-Za-z\-_.]{10,}/g, "auth_tokens/...[REDACTED]");
+  if (msg === null || msg === undefined) return "";
+  let str: string;
+  if (msg instanceof Error) {
+    str = msg.message || String(msg);
+  } else if (typeof msg === "object") {
+    try {
+      str = JSON.stringify(msg);
+    } catch {
+      str = String(msg);
+    }
+  } else {
+    str = String(msg);
+  }
+
+  // 1. Strip stack traces (e.g. "\n    at ...")
+  str = str.replace(/(?:\r?\n|\r)\s+at\s+.*$/gm, "");
+  str = str.replace(/^Error:\s*/, "");
+
+  // 2. Strip sensitive credentials, keys, and tokens
+  // Google / Gemini API keys & tokens
+  str = str.replace(/AIza[0-9A-Za-z\-_]{16,}/g, "AIza...[REDACTED]");
+  str = str.replace(/AQ\.[0-9A-Za-z\-_.]{10,}/g, "AQ...[REDACTED]");
+  str = str.replace(/ya29\.[0-9A-Za-z\-_.]{10,}/g, "ya29...[REDACTED]");
+  str = str.replace(/auth_tokens\/[0-9A-Za-z\-_.]{10,}/g, "auth_tokens/...[REDACTED]");
+
+  // Myraa / Sora auth tokens & refresh tokens
+  str = str.replace(/(?:myraa|sora)_(?:at|rf|dev)_[0-9A-Za-z\-_.]+/gi, "[AUTH_TOKEN_REDACTED]");
+  str = str.replace(/(?:sora|myraa)_[0-9A-Za-z\-_.]+/gi, "myraa_...[REDACTED]");
+
+  // Bearer tokens & JWTs
+  str = str.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, "Bearer [REDACTED]");
+  str = str.replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/g, "eyJ...[REDACTED]");
+
+  // OpenAI / Third-party keys
+  str = str.replace(/sk-[A-Za-z0-9_-]{20,}/g, "sk-...[REDACTED]");
+
+  // PEM Private keys
+  str = str.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[PRIVATE_KEY_REDACTED]");
+
+  // Sensitive environment variable assignments
+  str = str.replace(
+    /(?:GEMINI_API_KEY|MYRAA_SECURITY_SECRET|SORA_REMOTE_SECRET|MYRAA_MASTER_KEY|AUTH_SECRET|COOKIE_SECRET)\s*[:=]\s*[^\s\r\n]+/gi,
+    "[ENV_KEY_REDACTED]"
+  );
+
+  // Sensitive URL parameters
+  str = str.replace(
+    /([?&])(key|token|secret|apiKey|api_key|password|passcode|code|pairingCode|auth)=([^&\s]+)/gi,
+    "$1$2=[REDACTED]"
+  );
+
+  // Key-value credentials in JSON or log output
+  str = str.replace(
+    /(password|passwd|passcode|secret|token|checkpointId|apiKey|api_key|authorization|credential)["']?\s*[:=]\s*["']?(?!\[REDACTED\]|\[AUTH_TOKEN_REDACTED\]|AIza\.\.\.\[REDACTED\])([^"',\s}]+)/gi,
+    "$1: [REDACTED]"
+  );
+
+  // Cookies
+  str = str.replace(/(?:cookie|set-cookie)\s*:\s*[^;\r\n]+/gi, "cookie: [REDACTED]");
+
+  // 3. Strip internal filesystem paths
+  // Windows absolute paths (e.g. C:\Users\..., D:\SORA AI\...)
+  str = str.replace(/[A-Za-z]:\\[^:\s"'<>\n\r\t]+/g, "[PATH_REDACTED]");
+  str = str.replace(/[A-Za-z]:\/[^:\s"'<>\n\r\t]+/g, "[PATH_REDACTED]");
+
+  // Unix absolute paths (e.g. /home/..., /var/..., /etc/..., /Users/...)
+  str = str.replace(/(?:\/[a-zA-Z0-9_\-\.]+){2,}/g, (match) => {
+    if (match.startsWith("/api/") || match.startsWith("/live")) return match;
+    return "[PATH_REDACTED]";
+  });
+
+  // Node runtime internal paths
+  str = str.replace(/node:(?:internal\/)?[a-z_]+/g, "[INTERNAL_RUNTIME]");
+
+  return str.trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -149,43 +220,127 @@ export function isPathWithinWorkspace(
   }
 }
 
+const DYNAMIC_SAFE_ROOTS: Set<string> = new Set();
+
+/**
+ * Dynamically register an authorized project or workspace directory.
+ */
+export function registerSafeRoot(rootPath: string): void {
+  try {
+    const resolved = path.resolve(rootPath);
+    // Avoid case-duplicate entries on Windows
+    for (const existing of DYNAMIC_SAFE_ROOTS) {
+      if (existing.toLowerCase() === resolved.toLowerCase()) {
+        return;
+      }
+    }
+    DYNAMIC_SAFE_ROOTS.add(resolved);
+  } catch {}
+}
+
+/**
+ * Remove an authorized workspace directory from the dynamic registry.
+ */
+export function unregisterSafeRoot(rootPath: string): void {
+  try {
+    const target = path.resolve(rootPath).toLowerCase();
+    for (const r of DYNAMIC_SAFE_ROOTS) {
+      if (r.toLowerCase() === target) {
+        DYNAMIC_SAFE_ROOTS.delete(r);
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Clear all dynamically registered safe roots (useful for test isolation).
+ */
+export function clearDynamicSafeRoots(): void {
+  DYNAMIC_SAFE_ROOTS.clear();
+}
+
+/**
+ * Returns the authoritative list of approved filesystem roots.
+ */
+export function getSafeRoots(workspaceRoot: string = process.cwd()): string[] {
+  const roots: string[] = [path.resolve(workspaceRoot)];
+  const home = process.env.USERPROFILE || process.env.HOME;
+  if (home) {
+    roots.push(path.resolve(home, "Desktop"));
+    roots.push(path.resolve(home, "Documents"));
+    roots.push(path.resolve(home, "Downloads"));
+  }
+  const dailyCoding = path.resolve("D:/Daily New Coding Game");
+  if (fs.existsSync(dailyCoding)) {
+    roots.push(dailyCoding);
+  }
+  for (const extra of DYNAMIC_SAFE_ROOTS) {
+    roots.push(extra);
+  }
+  return roots;
+}
+
 /**
  * Checks whether targetPath is within safe roots on the machine (workspace, user home folders, or valid Windows drives)
- * while strictly disallowing directory traversal (..) and protected system paths.
+ * while strictly disallowing directory traversal (..), UNC network shares, drive roots, and protected system paths.
  */
 export function isPathWithinSafeRoots(
   targetPath: string,
-  workspaceRoot: string,
+  workspaceRoot: string = process.cwd(),
 ): boolean {
-  if (isPathWithinWorkspace(targetPath, workspaceRoot)) {
-    return true;
-  }
   try {
     const raw = String(targetPath || "").trim();
+
+    // 1. Block directory traversal
     if (raw.includes("..") || raw.includes("../") || raw.includes("..\\")) {
       return false;
     }
 
-    // Friendly drive strings ("d drive", "c:", "d:")
-    const driveAliasMatch = raw.toLowerCase().match(/^([a-z])\s*(drive|:)?$/);
-    if (driveAliasMatch) {
-      return true;
+    // 2. Block UNC / Network paths (e.g. \\attacker\share, //server/share)
+    if (raw.startsWith("\\\\") || raw.startsWith("//")) {
+      return false;
+    }
+
+    // 3. Block raw drive roots (e.g. "C:\", "D:\", "C:", "D:", "c drive", "d drive")
+    if (
+      /^[a-zA-Z]:[\\/]?$/.test(raw) ||
+      /^[a-zA-Z]\s*(drive|:)?$/i.test(raw)
+    ) {
+      return false;
     }
 
     const resolved = path.resolve(raw);
     const resolvedLower = resolved.toLowerCase();
 
-    // Block protected system folders and sensitive secret files
+    // If resolved path is exactly a drive root (e.g. "C:\" or "D:\"), disallow
+    if (process.platform === "win32" && /^[a-zA-Z]:\\?$/.test(resolved)) {
+      return false;
+    }
+
+    // 4. Block protected system folders and sensitive secret files
     const protectedPatterns = [
-      /system32/i,
+      /windows[\/\\](system32|syswow64|security|config)/i,
+      /windows/i,
+      /program files/i,
+      /program files \(x86\)/i,
+      /system volume information/i,
+      /\$recycle\.bin/i,
       /\.env(\..+)?$/i,
       /secrets?\.json$/i,
+      /credentials?\.json$/i,
       /id_rsa/i,
       /id_ed25519/i,
+      /id_ecdsa/i,
+      /id_dsa/i,
       /\.ssh/i,
+      /\.aws/i,
+      /\.azure/i,
+      /\.config[\/\\]gcloud/i,
+      /\.gnupg/i,
+      /google[\/\\]chrome[\/\\]user data/i,
+      /mozilla[\/\\]firefox/i,
       /\bsam\b/i,
       /\bntds\.dit\b/i,
-      /windows[\/\\](system32|syswow64|security|config)/i,
     ];
     for (const pat of protectedPatterns) {
       if (pat.test(resolvedLower)) {
@@ -193,18 +348,12 @@ export function isPathWithinSafeRoots(
       }
     }
 
-    // On Windows, allow any valid drive letter (e.g. C:\..., D:\...)
-    if (process.platform === "win32") {
-      if (/^[a-zA-Z]:\\?/.test(resolved)) {
-        return true;
-      }
-    }
-
-    // Allow user home directory and common user subfolders
-    const home = process.env.USERPROFILE || process.env.HOME;
-    if (home) {
-      const homeResolved = path.resolve(home).toLowerCase();
-      if (resolvedLower === homeResolved || resolvedLower.startsWith(homeResolved + path.sep)) {
+    // 5. Check containment within approved safe roots
+    const safeRoots = getSafeRoots(workspaceRoot);
+    const normResolved = resolvedLower.replace(/[\\/]+$/, "");
+    for (const root of safeRoots) {
+      const normRoot = path.resolve(root).toLowerCase().replace(/[\\/]+$/, "");
+      if (normResolved === normRoot || normResolved.startsWith(normRoot + path.sep)) {
         return true;
       }
     }

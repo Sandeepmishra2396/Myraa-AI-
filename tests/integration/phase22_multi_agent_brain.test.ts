@@ -429,8 +429,18 @@ describe("Phase 22 — Multi-Agent Brain", () => {
   describe("12. REST Endpoints Integration", () => {
     let server: http.Server;
     let baseUrl: string;
+    let authToken = "";
 
     beforeEach(async () => {
+      const { identityAuthManager } = await import("../../backend/security/IdentityAuthManager.ts");
+      const { tokens } = identityAuthManager.createSession({
+        deviceId: "operator_pc",
+        identityId: "operator_p22",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+      });
+      authToken = tokens.accessToken;
+
       const app = createHttpApp();
       await new Promise<void>((resolve) => {
         server = app.listen(0, "127.0.0.1", () => {
@@ -448,7 +458,7 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     it("orchestrates multi-agent task via POST /api/multiagent/orchestrate", async () => {
       const res = await fetch(`${baseUrl}/api/multiagent/orchestrate`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
           goal: "Weather batao",
         }),
@@ -464,7 +474,7 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     it("cancels orchestration via POST /api/multiagent/cancel", async () => {
       const res = await fetch(`${baseUrl}/api/multiagent/cancel`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ reason: "User cancelled via API" }),
       });
 
@@ -474,7 +484,9 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     });
 
     it("retrieves traces via GET /api/multiagent/traces", async () => {
-      const res = await fetch(`${baseUrl}/api/multiagent/traces?limit=10`);
+      const res = await fetch(`${baseUrl}/api/multiagent/traces?limit=10`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
       expect(res.status).toBe(200);
       const json = await res.json() as any;
       expect(json.ok).toBe(true);
@@ -482,7 +494,10 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     });
 
     it("resets state via POST /api/multiagent/reset", async () => {
-      const res = await fetch(`${baseUrl}/api/multiagent/reset`, { method: "POST" });
+      const res = await fetch(`${baseUrl}/api/multiagent/reset`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
       expect(res.status).toBe(200);
       const json = await res.json() as any;
       expect(json.ok).toBe(true);

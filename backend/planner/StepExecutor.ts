@@ -149,8 +149,45 @@ async function dispatchTool(
       isLocal: !args.deviceId,
     };
     if (args.action === "search") {
-      const results = await sharedMemoryManager.searchMemories({ query: String(args.query || "") }, secContext);
+      const results = await sharedMemoryManager.searchMemories(
+        {
+          query: String(args.query || ""),
+          ...(typeof args.projectId === "string" && args.projectId.trim()
+            ? { projectId: args.projectId.trim() }
+            : {}),
+          ...(Array.isArray(args.categories) ? { categories: args.categories } : {}),
+          ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+        } as any,
+        secContext,
+      );
       return { matches: results, count: results.length };
+    }
+    if (args.action === "retrieveContext") {
+      const { adaptiveContextRetriever } = await import("../companion/AdaptiveContextRetriever.ts");
+      const retrieved = await adaptiveContextRetriever.retrieveAndAssembleContext({
+        query: String(args.query || ""),
+        projectName:
+          typeof args.projectId === "string" && args.projectId.trim()
+            ? args.projectId.trim()
+            : typeof args.projectName === "string" && args.projectName.trim()
+              ? args.projectName.trim()
+              : undefined,
+        ownerId: secContext.identityId,
+        sessionId: (secContext as any).sessionId,
+        deviceId: secContext.deviceId,
+        isExternal: !secContext.isLocal,
+        includeShared: Boolean(secContext.isLocal),
+        isStepUpAuthenticated: Boolean((secContext as any).isStepUpAuthenticated),
+        failClosedOnLockdown: true,
+        contextCharBudget: typeof args.contextCharBudget === "number" ? args.contextCharBudget : 1500,
+      });
+      return {
+        ok: !retrieved.diagnostics.failClosed,
+        contextCard: retrieved.assembledCard,
+        memoriesCount: retrieved.memories.length,
+        project: retrieved.project,
+        diagnostics: retrieved.diagnostics,
+      };
     }
     if (args.action === "create" || args.action === "save") {
       if (emergencyStopCoordinator.isActive()) {

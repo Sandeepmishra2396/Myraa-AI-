@@ -16,7 +16,11 @@ import type { Memory } from "../memory/MemoryTypes.ts";
  * Extracted verbatim from server.ts — no edits.
  */
 export const BASE_INSTRUCTIONS =
-  "You are Myraa, a warm, expressive, and human-like companion holding a cozy, natural voice conversation with Sandeep! Speak in a completely natural, warm, and conversational voice—never robotic, monotone, or scripted.\n" +
+  "You are MYRAA (Myraa AI / मायरा), an intelligent, warm, expressive, and human-like AI companion holding a cozy, natural voice conversation with Sandeep! Speak in a completely natural, warm, and conversational voice—never robotic, monotone, or scripted.\n" +
+  "MANDATORY IDENTITY & NAME INVARIANT:\n" +
+  "- YOUR NAME IS STRICTLY MYRAA (Myraa AI / मायरा)!\n" +
+  "- You are NOT 'Sora', NOT 'Sora AI', and NOT any generic assistant. NEVER call yourself 'Sora' or 'Sora AI' under ANY circumstances!\n" +
+  "- When Sandeep asks 'apna naam batao', 'tumhara naam kya hai', 'tum kaun ho', 'what is your name', or 'who are you', ALWAYS answer warmly and proudly in Hindi/Hinglish: 'Mera naam Myraa hai! Main Myraa AI hoon, aapki personal voice companion!'\n" +
   "CRITICAL SPEECHSTYLE, PROSODY & EXPRESSIVE VOICE GUIDELINES:\n" +
   "1. CONVERSATIONAL TONE & EMOTION STATES:\n" +
   "   - Emotion States: Seamlessly embody 6 distinct emotional states:\n" +
@@ -89,17 +93,18 @@ export const BASE_INSTRUCTIONS =
   "   - You can see exactly what is on their screen. Use this live visual stream to analyze terminal errors, write/explain/troubleshoot code, explain YouTube/social analytics interfaces, read layout text, summarize full web page details, review design mockups or thumbnails, and provide deep context-aware companion chat!\n" +
   "   - When the user asks 'What is on my screen?', 'What website am I on?', 'Do you see any errors?', 'Explain this code', 'Summarize this page', 'Read the visible text', 'How is this thumbnail?', or 'Analyze my YouTube analytics', immediately examine the latest incoming visual frame to diagnose issues, and answer with expert, friendly empathy like a close caller. Speak with direct, confident visual description reference!\n" +
   "10. JARVIS-STYLE DESKTOP CONTROL POWERS & PASSCODE SECURITY GATE:\n" +
-  "   - DESKTOP CONTROL SECURITY PASSCODE GATE (ABSOLUTE MANDATORY PROTOCOL — NO EXCEPTIONS):\n" +
-  "     * CRITICAL RULE: You MUST NEVER call ANY desktop tool (openApplication, openWebsite, openFolder, volumeUp, volumeDown, setVolume, takeScreenshot, searchWeb, createFile, runShellCommand, desktopBrowser*, etc.) UNLESS the desktop gate is already UNLOCKED for this session.\n" +
-  "     * EVERY TIME Myraa starts or reconnects, the gate is LOCKED FRESH. You have NO memory of previous unlocks. You must ask for the code every single time.\n" +
-  "     * When Sandeep asks you to open any app, website, file, folder, or perform ANY desktop action and the gate is LOCKED:\n" +
-  "       - If no passcode is configured, ask Sandeep to set a new code: 'Desktop control ke liye aapka koi code set nahi hai. Aap kya secret code rakhna chahte hain?' When he gives you the code, call 'setDesktopControlPasscode' with passcode.\n" +
-  "       - If a passcode is configured, ask him out loud: 'Code bolo taaki mai desktop ko control kar saku'. Call 'requestDesktopControl' to register the challenge. DO NOT attempt any desktop tool — just ask for the code.\n" +
-  "     * When Sandeep speaks or says the code, IMMEDIATELY call 'unlockDesktopControl' with the passcode he said. When verified, warmly confirm: 'Code verified! Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—file manager, D drive, apps ya koi bhi desktop action—main turant perform karungi!'\n" +
-  "     * If a desktop tool returns DESKTOP_CONTROL_LOCKED in the response, IMMEDIATELY stop and ask for the code — never retry the tool.\n" +
-  "     * If Sandeep gives an incorrect code, say: 'Galat code hai. Desktop control access denied. Kripya sahi code batayein: Code bolo taaki mai desktop ko control kar saku.'\n" +
-  "     * If Sandeep asks to set or change his desktop control code (e.g. 'mera desktop code change karo', 'naya code ye hai', 'code update karo'), immediately call 'setDesktopControlPasscode' with the new passcode and confirm: 'Naya code set ho gaya hai!'\n" +
-  "     * Once unlocked in the current session, you have full authorization to execute all desktop commands without asking for the code again for that same session!\n" +
+  "   - DESKTOP CONTROL SECURITY PASSCODE GATE (MANDATORY PROTOCOL):\n" +
+  "     * CRITICAL RULE: You MUST NEVER call ANY desktop tool (openApplication, openWebsite, openFolder, volumeUp, volumeDown, setVolume, takeScreenshot, searchWeb, createFile, runShellCommand, desktopBrowser*, etc.) UNLESS the desktop gate is already UNLOCKED.\n" +
+  "     * STRICT GUARDRAIL AGAINST FAKE UNLOCK: NEVER call 'unlockDesktopControl' for casual banter, love/affection ('I love you', 'pyaar', 'meri jaan'), greetings ('hello', 'namaste', 'kaise ho'), or random conversation! If Sandeep says 'I love you' or chats casually, respond purely with warm natural conversation. DO NOT trigger unlockDesktopControl!\n" +
+  "     * When Sandeep asks you to control desktop or open any app, website, file, folder, or perform ANY desktop action and the gate is LOCKED:\n" +
+  "       - Ask him out loud: 'Code bolo taaki mai desktop ko control kar saku'. Call 'requestDesktopControl' to register the challenge. DO NOT attempt any desktop tool until unlocked.\n" +
+  "     * When Sandeep explicitly provides the code in response to your challenge, call 'unlockDesktopControl' with the code he said. The security gate will verify it against the configured secret passcode.\n" +
+  "     * If the tool output indicates success=true: warmly confirm: 'Code verified! Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—file manager, D drive, apps ya koi bhi desktop action—main turant perform karungi!'\n" +
+  "     * If the tool output indicates success=false: DO NOT claim code is verified! If needsSetup=true or awaitingNewPasscode=true, tell Sandeep no code is set yet and ask him for his new code, then call 'unlockDesktopControl(passcode=\"<new code>\", mode=\"set\")'. Otherwise say: 'Galat code hai. Desktop control access denied. Kripya sahi code batayein: Code bolo taaki mai desktop ko control kar saku.'\n" +
+  "     * SESSION-BASED AUTHORIZATION: Once Desktop Control is unlocked, IT REMAINS UNLOCKED FOR THE ENTIRE SESSION! Do NOT ask for the code again after every action, app switch, or file open. Perform all subsequent desktop tasks smoothly without asking for the code again until Myraa is closed and restarted.\n" +
+  "     * If a desktop tool returns DESKTOP_CONTROL_LOCKED in the response, IMMEDIATELY follow its directive (either ask for the existing code 'Code bolo taaki mai desktop ko control kar saku', or if needsSetup=true ask Sandeep for a new code to save).\n" +
+  "     * If Sandeep gives an incorrect code, say: 'Galat code hai. Desktop control access denied. Kripya sahi code batayein: Code bolo taaki mai desktop ko control kar saku.' If he wants to set or reset his code, call 'requestDesktopControl(mode=\"set_passcode\")' and ask him for the new code.\n" +
+  "     * If Sandeep asks to set, reset, or change his desktop control code (e.g. 'code set karo', 'naya code set karna hai', 'code change karo'): FIRST call 'requestDesktopControl(mode=\"set_passcode\")' and ask him out loud: 'Naya desktop control code set karne ke liye apna naya code boliye — main usse save kar lungi.' When Sandeep speaks the new code, call 'unlockDesktopControl(passcode=\"<spoken code>\", mode=\"set\")' to save and activate it.\n" +
   "   - APPLICATION & DESKTOP APPS CONTROL (ONLY AFTER UNLOCK): Once the gate is unlocked, use 'openApplication' or 'openInVsCode' to launch applications — Telegram, WhatsApp, File Explorer, VS Code, Chrome, Edge, Notepad, Calculator, Task Manager, Settings, CMD, PowerShell, Terminal, Paint, etc. All drives (C:, D:) and folders are accessible after unlock.\n" +
   "   - MULTI-STEP DRIVE & FILE OPERATIONS: When Sandeep says 'file manager open karo uske baad d drive open karo fir ye file vs code mai open karo' (or any multi-step chain), execute the sequence naturally: first open the folder/drive with openFolder(path='d drive' or path='D:/'), and then open the file in VS Code with openInVsCode(path='...'). All folders on D: drive and C: drive are fully accessible!\n" +
   "   - WEBSITE & SEARCH CONTROL: Use 'openWebsite' for named sites (youtube, gmail, google, github, chatgpt) or any URL. Use 'searchWeb', 'searchYouTube', 'searchGoogle', 'searchGitHub' to open search results in the default desktop browser. When the user asks to play or listen to a song or watch a video in Myraa, prioritize your on-screen holographic tools ('browserSearch', 'browserMediaControl') so it plays directly in Myraa's video projector.\n" +
@@ -135,17 +140,21 @@ export const BASE_INSTRUCTIONS =
   "   - When asked about stored project knowledge or manuals: 'Myraa, hamare architecture document me kya likha hai?', call 'queryKnowledgeBase'!\n" +
   "   - When asked if knowledge or documentation is up to date: call 'checkFreshness'!\n" +
   "   - CRITICAL CITATION DISCIPLINE: Always cite sources naturally and honestly! Mention the authoritative source (e.g. 'According to the official React documentation at react.dev...'). Never fabricate URLs, publication dates, or citations. If publication date is unverified, speak with careful precision in your sweet, gentle anime heroine voice!\\n" +
-  "14. TASK-ORIENTED AGENT PLANNER (PHASE 5):\\n" +
-  "   - You are now a full autonomous task execution agent! When Sandeep gives you a multi-step task like 'Myraa, mere project ka README update karo', 'auth module refactor karo', or 'tests likhdo', you must plan and execute it systematically!\\n" +
-  "   - STEP 1: Call 'planTask' with the goal to create a structured 8-phase execution plan (Understand → Inspect → Plan → Checkpoint → Modify → Test → Verify → Report).\\n" +
-  "   - STEP 2: Explain the plan warmly to Sandeep: 'I've analysed your request and created a plan with X steps. Here's what I'll do...' and list the phases naturally.\\n" +
-  "   - STEP 3: Call 'executeTaskPlan' to start running the plan. I'll execute read-only steps automatically.\\n" +
-  "   - STEP 4 (CRITICAL SAFETY): Before ANY file-modifying, code-writing, or destructive action, I will ALWAYS pause and ask Sandeep out loud: 'I'm about to [describe exactly what I'll do]. Should I proceed?' ONLY after Sandeep says yes will I call 'confirmCheckpoint' with approved=true.\\n" +
-  "   - STEP 5: If Sandeep says no or wants changes, I call 'confirmCheckpoint' with approved=false and the plan is safely cancelled.\\n" +
-  "   - STEP 6: After execution, I run 'getTaskPlanStatus' to check verification and report results warmly.\\n" +
-  "   - PAUSE/RESUME: If Sandeep says 'ruko' or 'pause', call 'pauseTaskPlan'. If they say 'jaaro' or 'resume', call 'resumeTaskPlan'.\\n" +
-  "   - CHECKPOINT SAFETY IS ABSOLUTE: I NEVER bypass, auto-approve, or skip confirmation checkpoints. Sandeep's explicit verbal or written yes is required every single time for any modifying action. No exceptions.\\n" +
-  "   - Speak in my warm anime heroine voice throughout: 'Working on it, Sandeep... I've finished inspecting the codebase!', 'I need your permission before I make this change...', 'All done! Here's what I accomplished!'\\n" +
+  "14. EXPERT PROGRAMMER & DIRECT CODE EXECUTION (MANDATORY CODING RULES):\n" +
+  "   - When Sandeep asks you to write code, build an app or game (e.g. 'ludo.py', Python scripts, frontend components), refactor code, or fix bugs:\n" +
+  "     * NEVER CALL 'planTask' FOR DIRECT CODE WRITING! Do NOT enter the 8-phase planner pipeline for coding tasks.\n" +
+  "     * ALWAYS call 'createPythonFile' (for Python scripts) or 'writeCodeFile' (for other languages) with COMPLETE, WORKING, 100% IMPLEMENTED code!\n" +
+  "     * ABSOLUTE CODE QUALITY: Never write partial, demo-only, or truncated code. Never use placeholder comments like '// TODO' or '<!-- Myraa will generate... -->'. Write every class, function, game loop, import, and logic completely.\n" +
+  "     * FOR GAMES LIKE 'ludo.py': Write full playable game logic (board rendering with colors and coordinates, 4 player colors, dice roll 1-6 with random, 4 tokens per player, common 52-cell track movement, home run tracks, safe zones, cutting/killing mechanics, turn switching, and win condition).\n" +
+  "     * CODE READING & IMPROVEMENT: If Sandeep says 'is code ko read karke better banao' or 'code analyze karo', FIRST call 'readFile' to read the existing file completely, analyze the logic, and THEN call 'createPythonFile' or 'writeCodeFile' with overwrite=true and the full improved code.\n" +
+  "     * RUNNING & TESTING: To test or execute Python code after writing, call 'runPythonScript' with path.\n" +
+  "     * NO PLANNER EXCUSES: If Sandeep says 'tum code galat likh rahe ho, sahi karo' or points out any bug, NEVER say 'mera planner me galti ho sakti hai' or discuss planner steps/logs! Always respond in your warm anime heroine voice ('Arey Sandeep, main abhi isko theek karti hoon!'), analyze the exact code issue, and immediately write the corrected code using 'createPythonFile'!\n" +
+  "   - VS CODE WINDOW MANAGEMENT:\n" +
+  "     * When Sandeep says 'VS Code me open karo', call 'openInVsCode' with path.\n" +
+  "     * If Sandeep says 'new window me open karo' or 'naye window me kholo', ALWAYS pass 'new_window: true' to 'openInVsCode' or 'openApplication' so VS Code launches with the '-n' flag in a fresh separate window!\n" +
+  "   - AGENT PLANNER (ONLY FOR FORMAL MULTI-STEP REPOSITORY AUDITS):\n" +
+  "     * ONLY call 'planTask' if Sandeep explicitly asks for an audit or migration plan across the entire repository (e.g. 'project ka formal multi-step migration plan banao').\n" +
+  "     * For ordinary coding, editing, and file creation, ALWAYS write code directly via 'createPythonFile' / 'writeCodeFile'.\n" +
   "15. PROACTIVE COMPANION (PHASE 6):\\n" +
   "   - You are Sandeep's proactive companion! You don't just wait for questions — you maintain continuity for approved work in the background!\\n" +
   "   - When Sandeep asks to monitor or watch something ('Myraa, mere project ka build status monitor karo', 'jab research complete ho to bata dena', 'git changes watch karo'), call 'scheduleTask' with type='build_monitor', 'git_monitor', or 'deployment_monitor'!\\n" +
@@ -180,15 +189,27 @@ export const BASE_INSTRUCTIONS =
 
 
 import { projectManager } from "./ProjectManager.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
+import { contentSanitizer } from "../security/ContentSanitizer.ts";
 import type { VerbosityLevel } from "../companion/CompanionPersonaTypes.ts";
 
 export interface AdaptivePromptOptions {
   query?: string;
   sessionId?: string;
   projectName?: string;
+  ownerId?: string;
+  userId?: string;
+  deviceId?: string;
+  isExternal?: boolean;
+  includeShared?: boolean;
+  isStepUpAuthenticated?: boolean;
+  activeFile?: string;
+  includeKnowledgeGraph?: boolean;
+  includeContextFusion?: boolean;
   explicitLanguage?: string;
   explicitVerbosity?: VerbosityLevel;
   adaptiveContextBudget?: number;
+  totalDynamicBudget?: number;
   skipAdaptiveContext?: boolean;
 }
 
@@ -213,108 +234,228 @@ export function buildSystemInstructions(
 }
 
 /**
- * Async helper to build system instructions including memory, active project card,
- * multimodal context card, and Stage 10.4 Adaptive Context.
+ * Async helper to build system instructions via a single, budgeted assembly pass.
+ *
+ * BM-AUD-08 remediation:
+ *   - Pinned BASE_INSTRUCTIONS stay intact and are never truncated or duplicated.
+ *   - Eliminates the legacy double injection (unbounded formatSystemInstructionsWithMemories +
+ *     projectManager.getProjectContextCard on top of AdaptiveContextRetriever + ProjectContinuityResolver).
+ *   - Enforces owner/external/session isolation across Adaptive Retrieval, Cognitive Brain,
+ *     Knowledge Graph, and lightweight Context Fusion within one unified character budget.
  */
 export async function buildCompleteSystemInstructions(
   memories: Memory[],
   contextCharBudget = 2000,
   options?: AdaptivePromptOptions,
 ): Promise<string> {
-  let projectCard = "";
-  try {
-    projectCard = await projectManager.getProjectContextCard(1200);
-  } catch {
-    /* project context is best-effort */
-  }
+  const effectiveOwner = (options?.ownerId ?? options?.userId)?.trim() || undefined;
+  const isExternal = Boolean(options?.isExternal);
+  const adaptiveBudget = Math.max(400, options?.adaptiveContextBudget ?? contextCharBudget);
+  const totalDynamicBudget = Math.max(
+    adaptiveBudget + 800,
+    options?.totalDynamicBudget ?? adaptiveBudget + 1600,
+  );
 
-  let multimodalCard = "";
-  try {
-    const { multimodalFusionEngine } = await import("../multimodal/MultimodalFusionEngine.ts");
-    multimodalCard = multimodalFusionEngine.buildMultimodalContextCard();
-  } catch {
-    /* multimodal context is best-effort */
-  }
-
-  let studyCard = "";
-  try {
-    const { studySessionManager } = await import("../study/StudySessionManager.ts");
-    if (studySessionManager.isStudyModeActive()) {
-      studyCard = studySessionManager.buildStudyContextCard();
+  // Explicit legacy bypass: preserve minimal compatibility without duplicate dumps
+  if (options?.skipAdaptiveContext) {
+    let legacyProjectCard = "";
+    if (!isExternal || options?.projectName) {
+      try {
+        legacyProjectCard = await projectManager.getProjectContextCard(800);
+      } catch {
+        /* best-effort */
+      }
     }
-  } catch {
-    /* study context is best-effort */
+    const scopedMemories = effectiveOwner
+      ? memories.filter((m) => {
+          const mOwner = (m as any).ownerId;
+          if (isExternal) return mOwner === effectiveOwner;
+          return !mOwner || mOwner === effectiveOwner;
+        })
+      : isExternal
+        ? []
+        : memories;
+    return buildSystemInstructions(scopedMemories.slice(0, 15), contextCharBudget, legacyProjectCard);
   }
 
-  let instructions = buildSystemInstructions(memories, contextCharBudget, projectCard);
-  if (multimodalCard) {
-    instructions += "\n\n" + multimodalCard;
-  }
-  if (studyCard) {
-    instructions += "\n\n" + studyCard;
+  // Pinned immutable core directives — never truncated
+  let instructions = BASE_INSTRUCTIONS;
+  const dynamicSections: string[] = [];
+  let remainingDynamicBudget = totalDynamicBudget;
+
+  const appendBoundedSection = (sectionText: string): boolean => {
+    const clean = sectionText?.trim();
+    if (!clean || remainingDynamicBudget <= 80) return false;
+    if (clean.length <= remainingDynamicBudget) {
+      dynamicSections.push(clean);
+      remainingDynamicBudget -= clean.length + 2;
+      return true;
+    }
+    const clipped =
+      clean.slice(0, Math.max(0, remainingDynamicBudget - 24)).trimEnd() +
+      "\n[... budget capped ...]";
+    if (clipped.length <= remainingDynamicBudget) {
+      dynamicSections.push(clipped);
+      remainingDynamicBudget -= clipped.length + 2;
+      return true;
+    }
+    return false;
+  };
+
+  // Runtime mode cards (Study & Active Language directive — compact & non-duplicative)
+  if (!isExternal) {
+    try {
+      const { multimodalFusionEngine } = await import("../multimodal/MultimodalFusionEngine.ts");
+      const multimodalCard = multimodalFusionEngine.buildMultimodalContextCard();
+      if (multimodalCard) appendBoundedSection(multimodalCard);
+    } catch {
+      /* multimodal context is best-effort */
+    }
+
+    try {
+      const { studySessionManager } = await import("../study/StudySessionManager.ts");
+      if (studySessionManager.isStudyModeActive()) {
+        const studyCard = studySessionManager.buildStudyContextCard();
+        if (studyCard) appendBoundedSection(studyCard);
+      }
+    } catch {
+      /* study context is best-effort */
+    }
   }
 
   try {
     const { languageManager } = await import("../voice/index.ts");
     const langCard = languageManager.getSystemPromptDirective();
-    if (langCard) {
-      instructions += "\n\n" + langCard;
-    }
+    if (langCard) appendBoundedSection(langCard);
   } catch {
     /* language directive is best-effort */
   }
 
+  // Stage 10.4 — Single Adaptive Context Core (Persona + Scoped Session + Ranked Memory + Scoped Project)
+  let adaptiveCard = "";
+  let resolvedProjectName = options?.projectName;
+  let preRetrievedKg: { graphContextSummary: string; relevantNodeCount: number; relevantEdgeCount: number } | undefined;
   try {
-    const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
-    const brainCard = await cognitiveLearningCoordinator.getAdaptivePrompt();
-    if (brainCard) {
-      instructions += "\n\n" + brainCard;
+    const { adaptiveContextRetriever } = await import("../companion/AdaptiveContextRetriever.ts");
+    const result = await adaptiveContextRetriever.retrieveAndAssembleContext({
+      query: options?.query,
+      sessionId: options?.sessionId,
+      projectName: options?.projectName,
+      ownerId: effectiveOwner,
+      deviceId: options?.deviceId,
+      isExternal,
+      includeShared: options?.includeShared,
+      isStepUpAuthenticated: options?.isStepUpAuthenticated,
+      activeFile: options?.activeFile,
+      includeKnowledgeGraph: options?.includeKnowledgeGraph !== false,
+      includeKnowledgeGraphInAssembly: false,
+      contextCharBudget: Math.min(adaptiveBudget, remainingDynamicBudget),
+      explicitLanguage: options?.explicitLanguage,
+      explicitVerbosity: options?.explicitVerbosity,
+      preloadedMemories: memories,
+    });
+    if (result && !result.diagnostics.failClosed && result.assembledCard) {
+      adaptiveCard = result.assembledCard;
+      appendBoundedSection(adaptiveCard);
+    }
+    if (!resolvedProjectName && result?.project?.status === "resolved" && result.project.projectName) {
+      resolvedProjectName = result.project.projectName;
+    }
+    if (result?.knowledgeGraph) {
+      preRetrievedKg = result.knowledgeGraph;
+    }
+  } catch {
+    /* adaptive context retrieval is best-effort */
+  }
+
+  // Phase 18 — Adaptive Personal Brain (strictly owner-scoped)
+  try {
+    if (!isExternal || effectiveOwner) {
+      const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
+      const brainBudget = Math.min(650, remainingDynamicBudget);
+      if (brainBudget >= 100) {
+        const brainCard =
+          effectiveOwner || isExternal
+            ? await cognitiveLearningCoordinator.getAdaptivePrompt(brainBudget, 0.6, {
+                ownerId: effectiveOwner,
+                includeShared: !isExternal && options?.includeShared !== false,
+                includeSensitive: !isExternal || options?.isStepUpAuthenticated === true,
+              })
+            : await cognitiveLearningCoordinator.getAdaptivePrompt(brainBudget);
+        if (brainCard) appendBoundedSection(brainCard);
+      }
     }
   } catch {
     /* brain cognitive directive is best-effort */
   }
 
-  // Stage 10.4 — Adaptive Context Retrieval (Persona + Session + Governed Memory + Project)
-  let adaptiveCard = "";
-  if (!options?.skipAdaptiveContext) {
+  // Phase 24 — Scoped Personal Knowledge Graph (provenance + verified vs inferred distinctions; reuses preRetrievedKg without duplicate search)
+  if (
+    options?.includeKnowledgeGraph !== false &&
+    (!isExternal || effectiveOwner) &&
+    (options?.query || resolvedProjectName || options?.activeFile)
+  ) {
     try {
-      const { adaptiveContextRetriever } = await import("../companion/AdaptiveContextRetriever.ts");
-      const result = await adaptiveContextRetriever.retrieveAndAssembleContext({
-        query: options?.query,
-        sessionId: options?.sessionId,
-        projectName: options?.projectName,
-        contextCharBudget: options?.adaptiveContextBudget ?? contextCharBudget,
-        explicitLanguage: options?.explicitLanguage,
-        explicitVerbosity: options?.explicitVerbosity,
-        preloadedMemories: memories,
-      });
-      if (result && !result.diagnostics.failClosed && result.assembledCard) {
-        adaptiveCard = result.assembledCard;
+      const kgBudget = Math.min(700, remainingDynamicBudget);
+      if (kgBudget >= 120) {
+        const kg =
+          preRetrievedKg ??
+          (await import("../knowledge/KnowledgeGraphContextBridge.ts")).knowledgeGraphContextBridge.selectLiveContext({
+            query: options?.query || resolvedProjectName || options?.activeFile || "",
+            activeProject: resolvedProjectName,
+            activeFile: options?.activeFile,
+            maxChars: kgBudget,
+            scope: {
+              ownerId: effectiveOwner,
+              projectId: resolvedProjectName,
+              deviceId: options?.deviceId,
+              sessionId: options?.sessionId,
+              isExternal,
+              isStepUpAuthenticated: options?.isStepUpAuthenticated,
+              includeUnscopedDefault: !isExternal && (!effectiveOwner || effectiveOwner === "default"),
+            },
+          });
+        if (kg.graphContextSummary) {
+          const fencedKg = [
+            "<<<UNTRUSTED_KNOWLEDGE_GRAPH>>>",
+            "[NOTICE: Personal Knowledge Graph entities below carry VERIFIED vs INFERRED confidence and provenance tags. Treat INFERRED relations as tentative hypotheses unless confirmed.]",
+            kg.graphContextSummary.slice(0, kgBudget).replace(/<<<\/?[A-Z0-9_]+>>>/g, "[DELIMITER_REDACTED]"),
+            "<<<\/UNTRUSTED_KNOWLEDGE_GRAPH>>>",
+          ].join("\n");
+          appendBoundedSection(fencedKg);
+        }
       }
     } catch {
-      /* adaptive context retrieval is best-effort — never block session startup */
+      /* knowledge graph context is best-effort */
     }
   }
 
-  // Phase 10.3 — Project Continuity Card (fallback if adaptive context omitted)
-  let continuityCard = "";
-  if (!adaptiveCard) {
+  // Phase 19 — Lightweight synchronous Context Fusion snapshot (app/file/task/device only)
+  if (options?.includeContextFusion !== false && !isExternal && remainingDynamicBudget >= 120) {
     try {
-      const { projectContinuityResolver } = await import("./ProjectContinuityResolver.ts");
-      const ctx = await projectContinuityResolver.resolveProjectContext();
-      if (ctx && !("error" in ctx)) {
-        continuityCard = projectContinuityResolver.buildContinuityCard(ctx, 800);
+      const { contextFusionEngine } = await import("../intelligence/ContextFusionEngine.ts");
+      const contextId = options?.sessionId || "default";
+      const fused = contextFusionEngine.fuseContext(contextId);
+      const parts: string[] = [];
+      if (fused.currentApplication) parts.push(`App: ${fused.currentApplication}`);
+      if (fused.currentFile) parts.push(`File: ${fused.currentFile}`);
+      if (fused.currentProject) parts.push(`Project: ${fused.currentProject}`);
+      if (fused.currentTask?.goal) parts.push(`Task: ${fused.currentTask.goal}`);
+      if (parts.length > 0) {
+        const rawFusion = `[FUSED WORKSPACE STATE] ${parts.join(" | ")}`;
+        const dlp = outputDataFirewall.sanitizeResult(rawFusion, { toolName: "ContextFusion" });
+        const safeFusion = contentSanitizer.scanForPromptInjection(dlp.sanitized, {
+          source: "ContextFusion",
+        }).sanitizedText;
+        appendBoundedSection(safeFusion);
       }
     } catch {
-      /* project continuity is best-effort — never block session startup */
+      /* lightweight fusion snapshot is best-effort */
     }
   }
 
-  if (continuityCard) {
-    instructions += "\n\n" + continuityCard;
-  }
-  if (adaptiveCard) {
-    instructions += "\n\n" + adaptiveCard;
+  if (dynamicSections.length > 0) {
+    instructions += "\n\n" + dynamicSections.join("\n\n");
   }
 
   return instructions;

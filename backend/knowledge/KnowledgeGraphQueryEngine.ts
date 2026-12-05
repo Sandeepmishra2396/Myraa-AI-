@@ -8,12 +8,19 @@
  */
 
 import type {
+  GraphAccessScope,
   KnowledgeNode,
   KnowledgeEdge,
   GraphQueryOptions,
   GraphQueryResult,
   GraphDerivedFact,
   KnowledgeRelationType,
+} from "./KnowledgeGraphTypes.ts";
+import {
+  getInverseRelationType,
+  isEdgeAccessibleInScope,
+  isNodeAccessibleInScope,
+  normalizeGraphScopeToken,
 } from "./KnowledgeGraphTypes.ts";
 import { KnowledgeNodeStore, knowledgeNodeStore } from "./KnowledgeNodeStore.ts";
 import { KnowledgeEdgeStore, knowledgeEdgeStore } from "./KnowledgeEdgeStore.ts";
@@ -42,66 +49,123 @@ export class KnowledgeGraphQueryEngine {
     this._provenanceTracker = provenanceTracker;
   }
 
+  private _buildEffectiveScope(options: GraphQueryOptions): GraphAccessScope | undefined {
+    const projectFilter = normalizeGraphScopeToken(options.filter?.project);
+    if (!options.scope && !projectFilter) {
+      return undefined;
+    }
+    return {
+      ...(options.scope || {}),
+      ...(projectFilter ? { projectId: projectFilter } : {}),
+    };
+  }
+
+  private _filterResultByScope(
+    result: GraphQueryResult,
+    scope?: GraphAccessScope,
+  ): GraphQueryResult {
+    if (!scope) return result;
+    const safeNodes = result.nodes.filter((n) => isNodeAccessibleInScope(n, scope));
+    const safeNodeIds = new Set(safeNodes.map((n) => n.id));
+    const safeEdges = result.edges.filter((e) =>
+      isEdgeAccessibleInScope(e, scope, (id) => this._nodeStore.getNode(id)) &&
+      (safeNodeIds.has(e.sourceNodeId) || safeNodeIds.has(e.targetNodeId)),
+    );
+    const safeFacts = result.derivedFacts.filter((f) =>
+      f.sourceNodeIds.every((nid) => {
+        const n = this._nodeStore.getNode(nid);
+        if (!n) return false;
+        // User hub node allowed for owner if owner matches
+        if (n.type === "USER") {
+          return isNodeAccessibleInScope(n, {
+            ownerId: scope.ownerId,
+            isAdmin: scope.isAdmin,
+            isExternal: scope.isExternal,
+            isStepUpAuthenticated: scope.isStepUpAuthenticated,
+            deviceId: scope.deviceId,
+            sessionId: scope.sessionId,
+            includeUnscopedDefault: scope.includeUnscopedDefault,
+          });
+        }
+        return isNodeAccessibleInScope(n, scope);
+      }),
+    );
+    return {
+      ...result,
+      nodes: safeNodes,
+      edges: safeEdges,
+      derivedFacts: safeFacts,
+      totalNodesMatched: safeNodes.length,
+      totalEdgesMatched: safeEdges.length,
+    };
+  }
+
   /**
    * Executes a structured or natural-language query across the Knowledge Graph.
    */
   public query(options: GraphQueryOptions): GraphQueryResult {
     const rawQuery = (options.query || "").trim();
     const lowerQuery = rawQuery.toLowerCase();
+    const effectiveScope = this._buildEffectiveScope(options);
+    const scopedOptions: GraphQueryOptions = effectiveScope
+      ? { ...options, scope: effectiveScope }
+      : options;
+
+    let result: GraphQueryResult;
 
     // ── Pattern 1: "What projects am I working on?" ────────────────────────
     if (/what projects (am i|are we) working on|mere projects|active projects/i.test(lowerQuery)) {
-      return this._queryUserProjects(options);
+      result = this._queryUserProjects(scopedOptions);
+    } else {
+      // ── Pattern 2: "Which technologies does [X] use?" / "What does [X] use?" ─
+      const techMatch = lowerQuery.match(/(?:which technologies|what technologies|what tech|kya use karta hai).*?\b(?:does\s+)?([a-z0-9_\-\s]+?)(?:\s+use|\s+uses)?\??$/i) ||
+        lowerQuery.match(/technologies (?:of|in|for) ([a-z0-9_\-\s]+)/i);
+      if (techMatch) {
+        const entityName = techMatch[1].trim();
+        result = this._queryEntityTechnologies(entityName, scopedOptions);
+      } else {
+        // ── Pattern 3: "What issues / errors are connected to [X]?" ─────────────
+        const issueMatch = lowerQuery.match(/(?:what issues|what errors|kya issues|kya problem).*?\b(?:connected to|in|for)?\s*([a-z0-9_\-\s]+)\??$/i);
+        if (issueMatch) {
+          const entityName = issueMatch[1].trim();
+          result = this._queryEntityIssues(entityName, scopedOptions);
+        } else {
+          // ── Pattern 4: "What features belong to [X]?" ───────────────────────────
+          const featureMatch = lowerQuery.match(/(?:what features|kya features|features of).*?\b([a-z0-9_\-\s]+)\??$/i);
+          if (featureMatch) {
+            const entityName = featureMatch[1].trim();
+            result = this._queryEntityFeatures(entityName, scopedOptions);
+          } else {
+            // ── Pattern 5: "Which projects use [Technology]?" ───────────────────────
+            const projByTechMatch = lowerQuery.match(/(?:which projects|konse projects).*?\b(?:use|uses)\s+([a-z0-9_\-\s]+)\??$/i);
+            if (projByTechMatch) {
+              const techName = projByTechMatch[1].trim();
+              result = this._queryProjectsUsingTechnology(techName, scopedOptions);
+            } else {
+              // ── Pattern 6: "What preferences apply to [Domain]?" ────────────────────
+              const prefMatch = lowerQuery.match(/(?:what preferences|kya preferences).*?\b(?:apply to|for|in)\s+([a-z0-9_\-\s]+)\??$/i);
+              if (prefMatch) {
+                const domain = prefMatch[1].trim();
+                result = this._queryPreferencesByDomain(domain, scopedOptions);
+              } else {
+                // ── Pattern 7: "Why do you know this?" / Provenance Explanation ─────────
+                if (/why do you know|kaise pata|tumhe kaise pata|how do you know|source of this/i.test(lowerQuery)) {
+                  result = this._queryProvenanceExplanation(rawQuery, scopedOptions);
+                } else if (/what changed|kya change hua|changes|history|previous state/i.test(lowerQuery)) {
+                  // ── Pattern 8: "What changed?" / Historical vs Current State ────────────
+                  result = this._queryTemporalChanges(scopedOptions);
+                } else {
+                  // ── Generic Structured Filter Fallback ──────────────────────────────────
+                  result = this._queryGeneric(scopedOptions);
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
-    // ── Pattern 2: "Which technologies does [X] use?" / "What does [X] use?" ─
-    const techMatch = lowerQuery.match(/(?:which technologies|what technologies|what tech|kya use karta hai).*?\b(?:does\s+)?([a-z0-9_\-\s]+?)(?:\s+use|\s+uses)?\??$/i) ||
-      lowerQuery.match(/technologies (?:of|in|for) ([a-z0-9_\-\s]+)/i);
-    if (techMatch) {
-      const entityName = techMatch[1].trim();
-      return this._queryEntityTechnologies(entityName, options);
-    }
-
-    // ── Pattern 3: "What issues / errors are connected to [X]?" ─────────────
-    const issueMatch = lowerQuery.match(/(?:what issues|what errors|kya issues|kya problem).*?\b(?:connected to|in|for)?\s*([a-z0-9_\-\s]+)\??$/i);
-    if (issueMatch) {
-      const entityName = issueMatch[1].trim();
-      return this._queryEntityIssues(entityName, options);
-    }
-
-    // ── Pattern 4: "What features belong to [X]?" ───────────────────────────
-    const featureMatch = lowerQuery.match(/(?:what features|kya features|features of).*?\b([a-z0-9_\-\s]+)\??$/i);
-    if (featureMatch) {
-      const entityName = featureMatch[1].trim();
-      return this._queryEntityFeatures(entityName, options);
-    }
-
-    // ── Pattern 5: "Which projects use [Technology]?" ───────────────────────
-    const projByTechMatch = lowerQuery.match(/(?:which projects|konse projects).*?\b(?:use|uses)\s+([a-z0-9_\-\s]+)\??$/i);
-    if (projByTechMatch) {
-      const techName = projByTechMatch[1].trim();
-      return this._queryProjectsUsingTechnology(techName, options);
-    }
-
-    // ── Pattern 6: "What preferences apply to [Domain]?" ────────────────────
-    const prefMatch = lowerQuery.match(/(?:what preferences|kya preferences).*?\b(?:apply to|for|in)\s+([a-z0-9_\-\s]+)\??$/i);
-    if (prefMatch) {
-      const domain = prefMatch[1].trim();
-      return this._queryPreferencesByDomain(domain, options);
-    }
-
-    // ── Pattern 7: "Why do you know this?" / Provenance Explanation ─────────
-    if (/why do you know|kaise pata|tumhe kaise pata|how do you know|source of this/i.test(lowerQuery)) {
-      return this._queryProvenanceExplanation(rawQuery, options);
-    }
-
-    // ── Pattern 8: "What changed?" / Historical vs Current State ────────────
-    if (/what changed|kya change hua|changes|history|previous state/i.test(lowerQuery)) {
-      return this._queryTemporalChanges(options);
-    }
-
-    // ── Generic Structured Filter Fallback ──────────────────────────────────
-    return this._queryGeneric(options);
+    return this._filterResultByScope(result, effectiveScope);
   }
 
   // ---------------------------------------------------------------------------
@@ -109,20 +173,32 @@ export class KnowledgeGraphQueryEngine {
   // ---------------------------------------------------------------------------
 
   private _queryUserProjects(options: GraphQueryOptions): GraphQueryResult {
-    // Look for USER node
-    const userNodes = this._nodeStore.findByType("USER");
-    const userNode = userNodes[0];
+    const scope = options.scope;
+    const ownerOnlyScope: GraphAccessScope | undefined = scope
+      ? {
+          ownerId: scope.ownerId,
+          isAdmin: scope.isAdmin,
+          isExternal: scope.isExternal,
+          isStepUpAuthenticated: scope.isStepUpAuthenticated,
+          deviceId: scope.deviceId,
+          sessionId: scope.sessionId,
+          includeUnscopedDefault: scope.includeUnscopedDefault,
+        }
+      : undefined;
+
+    // Look for accessible USER node(s)
+    const userNodes = this._nodeStore.findByTypeInScope("USER", ownerOnlyScope);
 
     const nodes: KnowledgeNode[] = [];
     const edges: KnowledgeEdge[] = [];
     const derivedFacts: GraphDerivedFact[] = [];
 
-    if (userNode) {
+    for (const userNode of userNodes) {
       const outgoing = this._edgeStore.getOutgoingEdges(userNode.id, "ACTIVE");
       for (const e of outgoing) {
         if (e.relationType === "WORKS_ON" || e.relationType === "OWNS" || e.relationType === "CREATED") {
           const target = this._nodeStore.getNode(e.targetNodeId);
-          if (target && target.type === "PROJECT") {
+          if (target && target.type === "PROJECT" && isNodeAccessibleInScope(target, scope)) {
             nodes.push(target);
             edges.push(e);
             derivedFacts.push({
@@ -138,9 +214,11 @@ export class KnowledgeGraphQueryEngine {
       }
     }
 
-    // Also include projects found directly if user edge wasn't set yet
+    // Also include accessible projects found directly if user edge wasn't set yet
     if (nodes.length === 0) {
-      const allProjects = this._nodeStore.findByType("PROJECT").filter((p) => p.status === "ACTIVE");
+      const allProjects = this._nodeStore
+        .findByTypeInScope("PROJECT", scope)
+        .filter((p) => p.status === "ACTIVE");
       nodes.push(...allProjects);
     }
 
@@ -159,7 +237,8 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryEntityTechnologies(entityName: string, options: GraphQueryOptions): GraphQueryResult {
-    const resolution = this._entityResolver.resolveEntity(entityName);
+    const scope = options.scope;
+    const resolution = this._entityResolver.resolveEntity(entityName, { scope });
     if (!resolution.matchedNode) {
       return {
         nodes: [],
@@ -188,7 +267,7 @@ export class KnowledgeGraphQueryEngine {
     for (const e of outgoing) {
       if (techRelations.has(e.relationType)) {
         const techNode = this._nodeStore.getNode(e.targetNodeId);
-        if (techNode) {
+        if (techNode && isNodeAccessibleInScope(techNode, scope)) {
           nodes.push(techNode);
           edges.push(e);
           derivedFacts.push({
@@ -218,7 +297,8 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryEntityIssues(entityName: string, options: GraphQueryOptions): GraphQueryResult {
-    const resolution = this._entityResolver.resolveEntity(entityName);
+    const scope = options.scope;
+    const resolution = this._entityResolver.resolveEntity(entityName, { scope });
     if (!resolution.matchedNode) {
       return {
         nodes: [],
@@ -240,7 +320,7 @@ export class KnowledgeGraphQueryEngine {
     for (const e of outgoing) {
       if (e.relationType === "HAS_ISSUE") {
         const issueNode = this._nodeStore.getNode(e.targetNodeId);
-        if (issueNode) {
+        if (issueNode && isNodeAccessibleInScope(issueNode, scope)) {
           nodes.push(issueNode);
           edges.push(e);
           derivedFacts.push({
@@ -270,7 +350,8 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryEntityFeatures(entityName: string, options: GraphQueryOptions): GraphQueryResult {
-    const resolution = this._entityResolver.resolveEntity(entityName);
+    const scope = options.scope;
+    const resolution = this._entityResolver.resolveEntity(entityName, { scope });
     if (!resolution.matchedNode) {
       return {
         nodes: [],
@@ -292,7 +373,7 @@ export class KnowledgeGraphQueryEngine {
     for (const e of outgoing) {
       if (e.relationType === "HAS_FEATURE" || e.relationType === "HAS_PHASE") {
         const featureNode = this._nodeStore.getNode(e.targetNodeId);
-        if (featureNode) {
+        if (featureNode && isNodeAccessibleInScope(featureNode, scope)) {
           nodes.push(featureNode);
           edges.push(e);
         }
@@ -314,7 +395,8 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryProjectsUsingTechnology(techName: string, options: GraphQueryOptions): GraphQueryResult {
-    const resolution = this._entityResolver.resolveEntity(techName);
+    const scope = options.scope;
+    const resolution = this._entityResolver.resolveEntity(techName, { scope });
     const techNode = resolution.matchedNode;
 
     const nodes: KnowledgeNode[] = [];
@@ -326,7 +408,7 @@ export class KnowledgeGraphQueryEngine {
       for (const e of incoming) {
         if (e.relationType === "USES" || e.relationType === "USES_TECHNOLOGY" || e.relationType === "USES_FRAMEWORK") {
           const projectNode = this._nodeStore.getNode(e.sourceNodeId);
-          if (projectNode && projectNode.type === "PROJECT") {
+          if (projectNode && projectNode.type === "PROJECT" && isNodeAccessibleInScope(projectNode, scope)) {
             nodes.push(projectNode);
             edges.push(e);
             derivedFacts.push({
@@ -357,7 +439,10 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryPreferencesByDomain(domain: string, options: GraphQueryOptions): GraphQueryResult {
-    const allPreferences = this._nodeStore.findByType("PREFERENCE").filter((p) => p.status === "ACTIVE");
+    const scope = options.scope;
+    const allPreferences = this._nodeStore
+      .findByTypeInScope("PREFERENCE", scope)
+      .filter((p) => p.status === "ACTIVE");
     const domainNorm = domain.toLowerCase();
 
     const matched = allPreferences.filter((p) => {
@@ -381,11 +466,12 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryProvenanceExplanation(query: string, options: GraphQueryOptions): GraphQueryResult {
+    const scope = options.scope;
     // Try to extract entity mentioned in "Why do you know X?"
     const words = query.split(/\s+/).filter((w) => w.length > 3);
     for (const w of words) {
-      const res = this._entityResolver.resolveEntity(w);
-      if (res.matchedNode) {
+      const res = this._entityResolver.resolveEntity(w, { scope });
+      if (res.matchedNode && isNodeAccessibleInScope(res.matchedNode, scope)) {
         const provExp = this._provenanceTracker.explainNode(res.matchedNode);
         return {
           nodes: [res.matchedNode],
@@ -409,7 +495,12 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryTemporalChanges(options: GraphQueryOptions): GraphQueryResult {
-    const supersededEdges = this._edgeStore.findByStatus("SUPERSEDED");
+    const scope = options.scope;
+    const supersededEdges = this._edgeStore
+      .findByStatus("SUPERSEDED")
+      .filter((edge) =>
+        isEdgeAccessibleInScope(edge, scope, (id) => this._nodeStore.getNode(id)),
+      );
     const derivedFacts: GraphDerivedFact[] = [];
     const nodes: KnowledgeNode[] = [];
 
@@ -444,10 +535,12 @@ export class KnowledgeGraphQueryEngine {
   }
 
   private _queryGeneric(options: GraphQueryOptions): GraphQueryResult {
-    let nodes = this._nodeStore.getAllNodes();
+    const scope = options.scope;
+    let nodes = this._nodeStore.getAllNodes(scope);
 
-    if (options.nodeTypes && options.nodeTypes.length > 0) {
-      const typeSet = new Set(options.nodeTypes);
+    const typeFilter = options.nodeTypes?.length ? options.nodeTypes : options.filter?.types;
+    if (typeFilter && typeFilter.length > 0) {
+      const typeSet = new Set(typeFilter);
       nodes = nodes.filter((n) => typeSet.has(n.type));
     }
 
@@ -457,17 +550,52 @@ export class KnowledgeGraphQueryEngine {
       nodes = nodes.filter((n) => n.status === "ACTIVE");
     }
 
+    if (typeof options.filter?.minConfidence === "number") {
+      nodes = nodes.filter((n) => n.confidence >= options.filter!.minConfidence!);
+    }
+
+    if (options.filter?.temporal) {
+      nodes = this._temporalEngine.filterByTemporalState(
+        nodes,
+        options.filter.temporal,
+        options.filter.atTimestamp,
+      );
+    }
+
     if (options.maxResults) {
       nodes = nodes.slice(0, options.maxResults);
     }
 
+    const reqRelTypes = options.relationTypes?.length
+      ? options.relationTypes
+      : options.filter?.relationTypes;
+    let edges: KnowledgeEdge[] = [];
+    if (reqRelTypes && reqRelTypes.length > 0) {
+      const targetRelSet = new Set<KnowledgeRelationType>(reqRelTypes);
+      const inverseAccepted = new Set<KnowledgeRelationType>();
+      for (const r of reqRelTypes) {
+        const inv = getInverseRelationType(r);
+        if (inv) inverseAccepted.add(inv);
+      }
+      const statusWanted = options.filter?.status ?? (options.includeSuperseded ? undefined : "ACTIVE");
+      edges = this._edgeStore
+        .getAllEdges(scope, (id) => this._nodeStore.getNode(id))
+        .filter((e) => {
+          if (statusWanted && e.status !== statusWanted) return false;
+          return targetRelSet.has(e.relationType) || inverseAccepted.has(e.relationType);
+        });
+      if (options.maxResults) {
+        edges = edges.slice(0, options.maxResults);
+      }
+    }
+
     return {
       nodes,
-      edges: [],
+      edges,
       derivedFacts: [],
-      explanation: `Found ${nodes.length} matching nodes.`,
+      explanation: `Found ${nodes.length} matching nodes${edges.length > 0 ? ` and ${edges.length} matching edges` : ""}.`,
       totalNodesMatched: nodes.length,
-      totalEdgesMatched: 0,
+      totalEdgesMatched: edges.length,
     };
   }
 }
