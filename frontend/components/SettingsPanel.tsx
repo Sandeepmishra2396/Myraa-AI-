@@ -39,6 +39,8 @@ interface SettingsPanelProps {
   onClose: () => void;
   /** Optional tab to focus when opened externally. */
   requestedTab?: SettingsTab;
+  /** When true, opens only the requested section without showing all 6 tabs. */
+  singleSectionMode?: boolean;
   /** Current settings (owned by App so wake-word state stays in sync). */
   settings: MyraaSettings;
   /** Persist a settings patch (also notifies App of changes). */
@@ -94,6 +96,7 @@ export function SettingsPanel({
   isOpen,
   onClose,
   requestedTab,
+  singleSectionMode = false,
   settings,
   onChange,
   themeColor,
@@ -476,14 +479,16 @@ export function SettingsPanel({
     }
   };
 
-  const tabs: { id: SettingsTab; label: string; icon: any }[] = [
-    { id: "general", label: "GENERAL", icon: Power },
-    { id: "voice", label: "VOICE", icon: Mic },
-    { id: "system", label: "SYSTEM", icon: Cpu },
-    { id: "security", label: "SECURITY", icon: ShieldCheck },
-    { id: "memory", label: "MEMORY", icon: Brain },
-    { id: "about", label: "ABOUT", icon: Info },
+  const tabs: { id: SettingsTab; label: string; icon: any; title: string; subtitle: string }[] = [
+    { id: "general", label: "GENERAL", icon: Power, title: "General Settings", subtitle: "Startup & appearance" },
+    { id: "voice", label: "VOICE", icon: Mic, title: "Voice Settings", subtitle: "Language, wake word & microphone" },
+    { id: "system", label: "SYSTEM", icon: Cpu, title: "System Settings", subtitle: "Runtime, agent & capabilities" },
+    { id: "security", label: "SECURITY", icon: ShieldCheck, title: "Security Settings", subtitle: "Zero-trust guardrails & pairing" },
+    { id: "memory", label: "MEMORY", icon: Brain, title: "Memory Settings", subtitle: "Episodic & semantic memory" },
+    { id: "about", label: "ABOUT", icon: Info, title: "About MYRAA", subtitle: "Architecture & version info" },
   ];
+  const activeMeta = tabs.find((t) => t.id === activeTab) || tabs[0];
+  const HeaderIcon = singleSectionMode ? activeMeta.icon : Settings;
 
   return (
     <AnimatePresence>
@@ -510,15 +515,15 @@ export function SettingsPanel({
             <div className="p-5 sm:p-6 border-b border-slate-200 dark:border-[#202938]/60 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className={`p-2.5 rounded-xl border ${getThemeBadgeGlow()}`}>
-                  <Settings size={22} className="animate-spin [animation-duration:6s]" />
+                  <HeaderIcon size={22} className={singleSectionMode ? "" : "animate-spin [animation-duration:6s]"} />
                 </div>
                 <div>
                   <h3 className="font-display font-medium text-lg tracking-tight text-slate-900 dark:text-[#F4F7FB] flex items-center gap-2">
-                    Myraa Configuration
+                    {singleSectionMode ? activeMeta.title : "Myraa Configuration"}
                     <Sparkles size={14} className="text-[#0284C7]" />
                   </h3>
                   <p className="text-[10px] font-mono uppercase tracking-widest text-slate-500 dark:text-[#8994A6] mt-0.5">
-                    System settings &amp; preferences
+                    {singleSectionMode ? activeMeta.subtitle : "System settings & preferences"}
                   </p>
                 </div>
               </div>
@@ -532,28 +537,30 @@ export function SettingsPanel({
               </button>
             </div>
 
-            {/* Navigation Tabs row */}
-            <div className="px-5 sm:px-6 py-3 border-b border-slate-200 dark:border-[#202938]/60 flex items-center gap-2 overflow-x-auto no-scrollbar">
-              {tabs.map((t) => {
-                const Icon = t.icon;
-                const active = activeTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    data-testid={`settings-tab-${t.id}`}
-                    onClick={() => setActiveTab(t.id)}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-mono tracking-wider transition shrink-0 cursor-pointer ${
-                      active
-                        ? "border-[#0284C7] bg-[#0284C7]/15 text-[#0284C7] font-semibold shadow-sm"
-                        : "border-slate-200 dark:border-[#202938]/60 bg-transparent text-slate-600 dark:text-[#8994A6] hover:bg-slate-100 dark:hover:bg-[#111722]/80 hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                  >
-                    <Icon size={13} className={active ? "text-[#0284C7]" : "text-slate-500 dark:text-[#8994A6]"} />
-                    <span>{t.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {/* Navigation Tabs row (hidden when opened for a single dedicated section) */}
+            {!singleSectionMode && (
+              <div className="px-5 sm:px-6 py-3 border-b border-slate-200 dark:border-[#202938]/60 flex items-center gap-2 overflow-x-auto no-scrollbar">
+                {tabs.map((t) => {
+                  const Icon = t.icon;
+                  const active = activeTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      data-testid={`settings-tab-${t.id}`}
+                      onClick={() => setActiveTab(t.id)}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-mono tracking-wider transition shrink-0 cursor-pointer ${
+                        active
+                          ? "border-[#0284C7] bg-[#0284C7]/15 text-[#0284C7] font-semibold shadow-sm"
+                          : "border-slate-200 dark:border-[#202938]/60 bg-transparent text-slate-600 dark:text-[#8994A6] hover:bg-slate-100 dark:hover:bg-[#111722]/80 hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                      }`}
+                    >
+                      <Icon size={13} className={active ? "text-[#0284C7]" : "text-slate-500 dark:text-[#8994A6]"} />
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Scrollable content area */}
             <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">

@@ -167,6 +167,7 @@ export interface RemoteBridgeStatusCardProps {
   onDisconnect?: () => void;
   onRequestPairPin?: () => void;
   onConfirmPairPin?: (pin: string) => void;
+  onOpenCloudPairing?: () => void;
   activePairPin?: string | null;
 }
 
@@ -176,6 +177,7 @@ export const RemoteBridgeStatusCard: React.FC<RemoteBridgeStatusCardProps> = ({
   onDisconnect,
   onRequestPairPin,
   onConfirmPairPin,
+  onOpenCloudPairing,
   activePairPin,
 }) => {
   const isConnected = remoteState.connectionStatus === "CONNECTED";
@@ -273,6 +275,16 @@ export const RemoteBridgeStatusCard: React.FC<RemoteBridgeStatusCardProps> = ({
                 className="rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100 dark:bg-indigo-600/20 dark:border-indigo-500/40 px-3 py-1.5 text-xs font-semibold dark:text-indigo-300 dark:hover:bg-indigo-600/30 cursor-pointer"
               >
                 Generate 6-Digit Pairing PIN
+              </button>
+            )}
+            {onOpenCloudPairing && (
+              <button
+                type="button"
+                data-testid="remote-bridge-open-cloud-pairing-btn"
+                onClick={() => onOpenCloudPairing()}
+                className="rounded-xl bg-purple-50 text-purple-800 border border-purple-200 hover:bg-purple-100 dark:bg-purple-600/20 dark:border-purple-500/40 px-3 py-1.5 text-xs font-semibold dark:text-purple-300 dark:hover:bg-purple-600/30 cursor-pointer"
+              >
+                Cloud Device Pairing
               </button>
             )}
           </>
@@ -919,6 +931,7 @@ export interface DesktopProductionUxSurfaceProps {
   }) => void;
   onRequestPairPin?: () => void;
   onConfirmPairPin?: (pin: string) => void;
+  onOpenCloudPairing?: () => void;
   activePairPin?: string | null;
 }
 
@@ -932,6 +945,7 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
   onUpdateContext,
   onRequestPairPin,
   onConfirmPairPin,
+  onOpenCloudPairing,
   activePairPin,
 }) => {
   const [commandInput, setCommandInput] = useState("");
@@ -1151,6 +1165,7 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
           onDisconnect={onDisconnectRemote}
           onRequestPairPin={onRequestPairPin}
           onConfirmPairPin={onConfirmPairPin}
+          onOpenCloudPairing={onOpenCloudPairing}
           activePairPin={activePairPin}
         />
       </div>
@@ -1163,6 +1178,7 @@ export interface ProductionControlHubModalProps {
   onClose: () => void;
   defaultSurface?: "desktop" | "mobile" | "handoff_security" | "memory_approval";
   getAuthHeaders?: () => Record<string, string>;
+  onOpenCloudPairing?: () => void;
 }
 
 export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps> = ({
@@ -1170,6 +1186,7 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   onClose,
   defaultSurface = "desktop",
   getAuthHeaders,
+  onOpenCloudPairing,
 }) => {
   const [surface, setSurface] = useState<"desktop" | "mobile" | "handoff_security" | "memory_approval">(defaultSurface);
   const [uxState, setUxState] = useState<{
@@ -1306,6 +1323,16 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
             >
               Memory Approvals
             </button>
+            {onOpenCloudPairing && (
+              <button
+                type="button"
+                data-testid="hub-open-cloud-pairing-btn"
+                onClick={onOpenCloudPairing}
+                className="rounded-xl border border-indigo-400/50 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/50 dark:bg-indigo-950/50 dark:text-indigo-200 px-3 py-1.5 text-xs font-mono uppercase cursor-pointer font-semibold"
+              >
+                Cloud Pairing
+              </button>
+            )}
             <button
               type="button"
               data-testid="hub-close-btn"
@@ -1359,6 +1386,7 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
                 onConfirmPairPin={(pin) =>
                   postUxAction("/api/ux/remote/pair-confirm", { pairingCode: pin })
                 }
+                onOpenCloudPairing={onOpenCloudPairing}
                 onConnectRemote={(targetDeviceId) =>
                   postUxAction("/api/ux/remote/connect", {
                     sourceDeviceId: uxState.desktop.deviceId,
@@ -1414,6 +1442,7 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
                 onConfirmPairPin={(pin) =>
                   postUxAction("/api/ux/remote/pair-confirm", { pairingCode: pin })
                 }
+                onOpenCloudPairing={onOpenCloudPairing}
                 onConnectDesktop={(desktopDeviceId) =>
                   postUxAction("/api/ux/remote/connect", {
                     sourceDeviceId: uxState.mobile.deviceId,

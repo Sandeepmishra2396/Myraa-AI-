@@ -46,6 +46,7 @@ import {
   Clock,
   BarChart2,
   Link2,
+  Cpu,
   Zap,
   History as HistoryIcon,
   Trash2,
@@ -130,12 +131,6 @@ export default function App() {
   const [operatorToken, setOperatorToken] = useState<string>(() => {
     return getAccessToken() || "";
   });
-
-  const ensureRemotePaired = (): boolean => {
-    if (!isRemoteHost || remoteSession) return true;
-    setShowCloudPairing(true);
-    return false;
-  };
 
   // Ensure valid desktop operator session or remote session
   useEffect(() => {
@@ -631,6 +626,7 @@ export default function App() {
   const [settings, setSettings] = useState<MyraaSettings>(() => loadSettings());
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [settingsRequestedTab, setSettingsRequestedTab] = useState<"general" | "voice" | "system" | "security" | "memory" | "about">("general");
+  const [settingsSingleSection, setSettingsSingleSection] = useState<boolean>(false);
   const showSettingsRef = useRef<boolean>(false);
   useEffect(() => { showSettingsRef.current = showSettings; }, [showSettings]);
 
@@ -958,9 +954,6 @@ export default function App() {
         clearSessionMetadata();
         setRemoteSession(null);
         setReconnectStatus(null);
-        if (isRemoteHost) {
-          setShowCloudPairing(true);
-        }
       },
       onStateChange: (newState) => {
         setState(newState);
@@ -1256,7 +1249,6 @@ export default function App() {
     if (!sessionRef.current) return;
 
     if (state === "disconnected") {
-      if (!ensureRemotePaired()) return;
       await sessionRef.current.connect();
     } else {
       sessionRef.current.disconnect();
@@ -2051,19 +2043,8 @@ export default function App() {
           </AnimatePresence>
         </div>
 
-        {/* Nav / Tools: Security Center, Settings */}
+        {/* Nav / Tools: Security Center, Context, Theme */}
         <div className="flex items-center gap-2 sm:gap-2.5">
-          {isRemoteHost && !remoteSession && (
-            <button
-              onClick={() => setShowCloudPairing(true)}
-              className="neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono border border-indigo-400/50 text-indigo-600 dark:text-indigo-300 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition cursor-pointer"
-              title="Pair Cloud Instance"
-              data-testid="open-cloud-pairing-btn"
-            >
-              <Globe size={13} />
-              <span className="hidden xs:inline">Pair Cloud</span>
-            </button>
-          )}
           <RuntimeStatusIndicator />
           {/* 8. Security Indicator & Security Center Popover */}
           <div className="relative">
@@ -2150,6 +2131,7 @@ export default function App() {
                       <button
                         onClick={() => {
                           setShowSecurityCenter(false);
+                          setSettingsSingleSection(true);
                           setSettingsRequestedTab("security");
                           setShowSettings(true);
                         }}
@@ -2228,22 +2210,6 @@ export default function App() {
             <span className="hidden xs:inline">Context</span>
           </button>
 
-          <button
-            onClick={() => {
-              if (ensureRemotePaired()) setShowSettings(!showSettings);
-            }}
-            className={`neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer ${
-              showSettings
-                ? "border-[#00F0FF]/60 text-[#00F0FF] bg-[#111722]"
-                : "text-[#8994A6] hover:text-[#F4F7FB]"
-            }`}
-            title="Myraa Configuration"
-            data-testid="toggle-settings-btn"
-          >
-            <SettingsIcon size={13} className={showSettings ? "animate-spin [animation-duration:6s] text-[#00F0FF]" : "text-[#8994A6]"} />
-            <span className="hidden xs:inline">Settings</span>
-          </button>
-
           {/* Theme Mode Toggle (Light Blue / Dark Fallback) */}
           <button
             onClick={() => setThemeMode(themeMode === "light" ? "dark" : "light")}
@@ -2269,12 +2235,12 @@ export default function App() {
       {/* 2. MAIN 3-COLUMN DASHBOARD STAGE */}
       <main className="relative z-20 flex-1 w-full max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-3 lg:gap-4 items-stretch py-1 sm:py-2 min-h-0 overflow-hidden">
         
-        {/* LEFT COLUMN: NAVIGATION (Item 17: HOME, CHAT, MEMORY, PROJECTS, RESEARCH, VISION, AGENTS, CONTROL, SETTINGS) */}
+        {/* LEFT COLUMN: SPLIT INTO NAVIGATION (TOP) & SETTINGS (BOTTOM) */}
         {showNavigation && (
-          <div
-            className="hidden md:flex md:col-span-3 h-full flex-col justify-between neural-glass-panel rounded-2xl p-4 overflow-y-auto transition-all duration-300"
-          >
-              <div className="space-y-3">
+          <div className="hidden md:flex md:col-span-3 h-full flex-col gap-3 min-h-0 overflow-hidden transition-all duration-300">
+            {/* TOP BOX: NAVIGATION */}
+            <div className="flex-[1.15] min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-3 overflow-y-auto">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
                   <div className="flex items-center gap-2">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_6px_#0284C7]" />
@@ -2286,7 +2252,7 @@ export default function App() {
                 </div>
 
                 {/* The Navigation Items */}
-                <div className="space-y-1 pt-0.5 text-xs">
+                <div className="space-y-0.5 text-xs">
                   {/* 1. HOME */}
                   <button
                     onClick={() => {
@@ -2300,9 +2266,9 @@ export default function App() {
                       setShowVisionModal(false);
                       setShowCodeDetails(false);
                     }}
-                    className="w-full px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB] text-left transition-all flex items-center justify-between group cursor-pointer"
+                    className="w-full px-2.5 py-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB] text-left transition-all flex items-center justify-between group cursor-pointer"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-[#0284C7] dark:text-[#00F0FF]">🏠</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">HOME</span>
                     </div>
@@ -2311,17 +2277,15 @@ export default function App() {
 
                   {/* 2. CHAT */}
                   <button
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowChat(!showChat);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowChat(!showChat)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showChat
                         ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/50 text-slate-900 dark:text-[#F4F7FB]"
                         : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                     data-testid="nav-chat-btn"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-[#0284C7] dark:text-[#3B82F6]">💬</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#3B82F6]">CHAT</span>
                     </div>
@@ -2330,15 +2294,13 @@ export default function App() {
 
                   {/* 3. MEMORY */}
                   <button
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowMemoryDashboard(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowMemoryDashboard(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showMemoryDashboard ? "bg-purple-50 dark:bg-[#111722] border border-purple-400/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                     data-testid="nav-memory-btn"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-[#8B5CF6]">🧠</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#8B5CF6]">MEMORY</span>
                     </div>
@@ -2347,15 +2309,13 @@ export default function App() {
 
                   {/* 4. PROJECTS */}
                   <button
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowProjectsDashboard(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowProjectsDashboard(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showProjectsDashboard ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                     data-testid="nav-projects-btn"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-blue-600 dark:text-blue-400">📁</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-blue-600 dark:group-hover:text-blue-400">PROJECTS</span>
                     </div>
@@ -2364,15 +2324,13 @@ export default function App() {
 
                   {/* 5. RESEARCH */}
                   <button
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowResearchWorkspace(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowResearchWorkspace(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showResearchWorkspace ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                     data-testid="nav-research-btn"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-[#0284C7] dark:text-[#00F0FF]">🔎</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">RESEARCH</span>
                     </div>
@@ -2382,16 +2340,14 @@ export default function App() {
                   {/* 6. VISION */}
                   <button
                     data-testid="nav-vision-btn"
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowVisionModal(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowVisionModal(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       continuousScreenEnabled || isScreenSharing
                         ? "bg-emerald-50 dark:bg-[#111722] border border-emerald-500/40 text-slate-900 dark:text-[#F4F7FB]"
                         : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className={`text-xs ${continuousScreenEnabled || isScreenSharing ? "text-emerald-500" : "text-slate-400 dark:text-[#8994A6]"}`}>👁</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-emerald-500">VISION</span>
                     </div>
@@ -2401,14 +2357,12 @@ export default function App() {
                   {/* 7. AGENTS */}
                   <button
                     data-testid="nav-agents-btn"
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowAgentWorkspace(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowAgentWorkspace(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showAgentWorkspace ? "bg-purple-50 dark:bg-[#111722] border border-[#8B5CF6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-[#8B5CF6]">🤖</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#8B5CF6]">AGENTS</span>
                     </div>
@@ -2418,44 +2372,144 @@ export default function App() {
                   {/* 8. CONTROL */}
                   <button
                     data-testid="nav-control-btn"
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowControlHub(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                    onClick={() => setShowControlHub(true)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showControlHub ? "bg-amber-50 dark:bg-[#111722] border border-amber-500/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <span className="text-xs text-amber-500">⚡</span>
                       <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-amber-500">CONTROL</span>
                     </div>
                     <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">HUB</span>
                   </button>
-
-                  {/* 9. SETTINGS */}
-                  <button
-                    onClick={() => {
-                      if (ensureRemotePaired()) setShowSettings(true);
-                    }}
-                    className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showSettings ? "bg-purple-50 dark:bg-[#111722] border border-[#8B5CF6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-xs text-slate-500 group-hover:text-slate-900 dark:text-[#8994A6] dark:group-hover:text-[#F4F7FB]">⚙</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-slate-900 dark:group-hover:text-[#F4F7FB]">SETTINGS</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">CONFIG</span>
-                  </button>
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
+              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
                 <span>SYSTEM</span>
-                <span className="text-[#0284C7] dark:text-[#00F0FF]/90 font-medium">9 MODULES ONLINE</span>
+                <span className="text-[#0284C7] dark:text-[#00F0FF]/90 font-medium">8 MODULES ONLINE</span>
               </div>
             </div>
-          )}
+
+            {/* BOTTOM BOX: SETTINGS (GENERAL, VOICE, SYSTEM, SECURITY, MEMORY, ABOUT) */}
+            <div
+              className="flex-1 min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-3 overflow-y-auto"
+              data-testid="sidebar-settings-panel"
+            >
+              <div className="space-y-2">
+                <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
+                  <div className="flex items-center gap-2">
+                    <SettingsIcon size={12} className="text-[#0284C7] dark:text-[#00F0FF]" />
+                    <span className="text-[11px] font-mono font-bold tracking-wider text-slate-500 dark:text-[#8994A6] uppercase">
+                      SETTINGS
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsSingleSection(false);
+                      setSettingsRequestedTab("general");
+                      setShowSettings(true);
+                    }}
+                    className="text-[10px] font-mono text-[#0284C7] dark:text-[#00F0FF] hover:underline cursor-pointer"
+                    data-testid="sidebar-settings-config-btn"
+                  >
+                    CONFIG
+                  </button>
+                </div>
+
+                <div className="space-y-0.5 text-xs">
+                  {(
+                    [
+                      {
+                        id: "general",
+                        label: "GENERAL",
+                        icon: Power,
+                        badge: themeMode === "light" ? "LIGHT" : "DARK",
+                        iconColor: "text-[#0284C7] dark:text-[#00F0FF]",
+                      },
+                      {
+                        id: "voice",
+                        label: "VOICE",
+                        icon: Mic,
+                        badge: settings.wakeWordEnabled ? "WAKE ON" : "READY",
+                        iconColor: "text-sky-500 dark:text-[#38BDF8]",
+                      },
+                      {
+                        id: "system",
+                        label: "SYSTEM",
+                        icon: Cpu,
+                        badge: isRemoteHost ? "CLOUD" : "LOCAL",
+                        iconColor: "text-indigo-500 dark:text-indigo-400",
+                      },
+                      {
+                        id: "security",
+                        label: "SECURITY",
+                        icon: ShieldCheck,
+                        badge: desktopGateInfo?.isConfigured
+                          ? desktopGateInfo.unlocked
+                            ? "UNLOCKED"
+                            : "LOCKED"
+                          : "PROTECTED",
+                        iconColor: "text-emerald-500 dark:text-emerald-400",
+                      },
+                      {
+                        id: "memory",
+                        label: "MEMORY",
+                        icon: Brain,
+                        badge: memories.length > 0 ? `${memories.length} REC` : "ACTIVE",
+                        iconColor: "text-[#8B5CF6]",
+                      },
+                      {
+                        id: "about",
+                        label: "ABOUT",
+                        icon: Info,
+                        badge: "v2.5",
+                        iconColor: "text-slate-500 dark:text-[#8994A6]",
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const Icon = item.icon;
+                    const isActive = showSettings && settingsRequestedTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`sidebar-settings-${item.id}-btn`}
+                        onClick={() => {
+                          setSettingsSingleSection(true);
+                          setSettingsRequestedTab(item.id);
+                          setShowSettings(true);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
+                          isActive
+                            ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]"
+                            : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Icon size={12} className={item.iconColor} />
+                          <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">
+                            {item.label}
+                          </span>
+                        </div>
+                        <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">
+                          {item.badge}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
+                <span>PREFERENCES</span>
+                <span className="text-[#0284C7] dark:text-[#00F0FF]/90 font-medium">6 SECTIONS</span>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* CENTER COLUMN: MYRAA AVATAR STAGE */}
         <div
@@ -2863,9 +2917,7 @@ export default function App() {
               </button>
 
               <button
-                onClick={() => {
-                  if (ensureRemotePaired()) syncLiveContext(true);
-                }}
+                onClick={() => syncLiveContext(true)}
                 disabled={isContextRefreshing}
                 className="flex-1 min-w-[92px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-[#0284C7]/40 dark:border-[#3B82F6]/50 bg-sky-50/80 dark:bg-[#0F2942]/80 text-[#0284C7] dark:text-[#60A5FA] hover:bg-sky-100 dark:hover:bg-[#173657] transition cursor-pointer disabled:opacity-60"
                 data-testid="refresh-context-btn"
@@ -3064,9 +3116,7 @@ export default function App() {
           {/* Left: Chat Prompt Toggle */}
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() => {
-                if (ensureRemotePaired()) setShowChat(!showChat);
-              }}
+              onClick={() => setShowChat(!showChat)}
               className={`p-2 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 showChat
                   ? "bg-[#0284C7]/15 border border-[#0284C7]/60 text-[#0284C7] dark:bg-[#111722] dark:border-[#00F0FF]/50 dark:text-[#00F0FF]"
@@ -3150,9 +3200,7 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 border-l border-slate-200 dark:border-[#202938] pl-2 sm:pl-3">
             {/* Vision Pill */}
             <button
-              onClick={() => {
-                if (ensureRemotePaired()) setShowVisionModal(true);
-              }}
+              onClick={() => setShowVisionModal(true)}
               className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 continuousScreenEnabled || isScreenSharing
                   ? "bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-semibold"
@@ -3166,13 +3214,7 @@ export default function App() {
 
             {/* Screen Pill */}
             <button
-              onClick={() => {
-                if (isScreenSharing) {
-                  stopScreenSharing();
-                } else if (ensureRemotePaired()) {
-                  startScreenSharing();
-                }
-              }}
+              onClick={isScreenSharing ? stopScreenSharing : startScreenSharing}
               className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 isScreenSharing
                   ? "bg-sky-50 dark:bg-[#00F0FF]/15 border border-sky-400 dark:border-[#00F0FF]/40 text-[#0284C7] dark:text-[#00F0FF] font-semibold"
@@ -3460,6 +3502,7 @@ export default function App() {
           isOpen={showSettings}
           onClose={() => setShowSettings(false)}
           requestedTab={settingsRequestedTab}
+          singleSectionMode={settingsSingleSection}
           settings={settings}
           onChange={handleSettingsChange}
           themeColor={themeColor}
@@ -3540,10 +3583,18 @@ export default function App() {
           onClose={() => setShowControlHub(false)}
           defaultSurface="desktop"
           getAuthHeaders={getAuthHeaders}
+          onOpenCloudPairing={
+            isRemoteHost && !remoteSession
+              ? () => {
+                  setShowControlHub(false);
+                  setShowCloudPairing(true);
+                }
+              : undefined
+          }
         />
       </ErrorBoundary>
 
-      {/* Cloud Remote Companion Authentication Modal for non-localhost hosts (opened on action click) */}
+      {/* Cloud Remote Companion Authentication Modal (opened only from Control Hub pairing) */}
       {isRemoteHost && (
         <CloudPairingModal
           isOpen={showCloudPairing && !remoteSession}
