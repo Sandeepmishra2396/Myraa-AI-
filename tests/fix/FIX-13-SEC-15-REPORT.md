@@ -1,4 +1,4 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-13 (SEC-15)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-13 (SEC-15)
 
 ## 1. TARGET VULNERABILITY SUMMARY
 
@@ -28,7 +28,7 @@ During the comprehensive audit of the logging, diagnostics, error-handling, and 
 1. **Weak Centralized Error Sanitizer:**
    `PermissionManager.ts:sanitizeError` contained only basic regex replacements for raw drive roots (`C:\`, `D:\`), Google API keys, and auth token directories. It failed to redact Myraa access and refresh tokens (`myraa_at_...`, `myraa_rf_...`), Bearer tokens, JWT signatures, PEM private keys, arbitrary Windows absolute paths, Unix paths, Node internal runtime paths (`node:internal`), cookies, or JSON credential fields (`"password": "..."`).
 2. **Unauthenticated Diagnostic Endpoints:**
-   `HttpGateway.ts` lines 4123–4189 exposed `/api/diagnostics/metrics`, `/api/diagnostics/health`, `/api/diagnostics/events`, and `/api/logs/:file` guarded only by `requireLocalhost`. Any local process, compromised local service, or DNS rebinding exploit could query deep system metrics, health internals, and server logs without an operator session token or admin authorization.
+   `HttpGateway.ts` lines 4123â€“4189 exposed `/api/diagnostics/metrics`, `/api/diagnostics/health`, `/api/diagnostics/events`, and `/api/logs/:file` guarded only by `requireLocalhost`. Any local process, compromised local service, or DNS rebinding exploit could query deep system metrics, health internals, and server logs without an operator session token or admin authorization.
 3. **Unsanitized Log Line Streaming:**
    The `/api/logs/:file` endpoint read log files (`commands.log`, `startup.log`, `errors.log`) directly from disk and sliced lines into the JSON response without filtering or redacting historical credentials or file paths.
 4. **Desktop Agent Argument & Error Disclosure:**
@@ -42,27 +42,27 @@ During the comprehensive audit of the logging, diagnostics, error-handling, and 
 
 ```
 [Incoming Request / Log / Error]
-               │
-               ▼
-   ┌─────────────────────────────────────────────────────────────┐
-   │                  Endpoint Access Control                    │
-   │   requireLocalhost + requireOperatorSessionMiddleware       │
-   │              Strict Admin Role Verification                 │
-   └──────────────────────────────┬──────────────────────────────┘
-                                  │ (Allowed only if Admin)
-                                  ▼
-   ┌─────────────────────────────────────────────────────────────┐
-   │             Multi-Layered Sanitizer Pipeline                │
-   │  1. Strip V8 Stack Frames & Node Internal Runtime Paths     │
-   │  2. Redact Windows & Unix Absolute Filesystem Paths         │
-   │  3. Redact Myraa Tokens (myraa_at_..., myraa_rf_...)        │
-   │  4. Redact API Keys (AIza..., sk-..., AQ..., ya29...)       │
-   │  5. Redact Bearer Headers, JWTs, & PEM Private Keys         │
-   │  6. Redact JSON Credential Fields & URL Query Parameters    │
-   │  7. Redact Cookie / Set-Cookie Header Values                │
-   └──────────────────────────────┬──────────────────────────────┘
-                                  │
-                                  ▼
+               â”‚
+               â–¼
+   â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+   â”‚                  Endpoint Access Control                    â”‚
+   â”‚   requireLocalhost + requireOperatorSessionMiddleware       â”‚
+   â”‚              Strict Admin Role Verification                 â”‚
+   â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                                  â”‚ (Allowed only if Admin)
+                                  â–¼
+   â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+   â”‚             Multi-Layered Sanitizer Pipeline                â”‚
+   â”‚  1. Strip V8 Stack Frames & Node Internal Runtime Paths     â”‚
+   â”‚  2. Redact Windows & Unix Absolute Filesystem Paths         â”‚
+   â”‚  3. Redact Myraa Tokens (myraa_at_..., myraa_rf_...)        â”‚
+   â”‚  4. Redact API Keys (AIza..., sk-..., AQ..., ya29...)       â”‚
+   â”‚  5. Redact Bearer Headers, JWTs, & PEM Private Keys         â”‚
+   â”‚  6. Redact JSON Credential Fields & URL Query Parameters    â”‚
+   â”‚  7. Redact Cookie / Set-Cookie Header Values                â”‚
+   â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                                  â”‚
+                                  â–¼
                 [Clean, Non-Sensitive Safe Response]
 ```
 
@@ -204,7 +204,7 @@ def _short_args(args: Dict[str, Any]) -> str:
         else:
             s = repr(v)
             if len(s) > 60:
-                s = s[:60] + "…"
+                s = s[:60] + "â€¦"
             s = sanitize_diagnostic(s)
         parts.append(f"{k}={s}")
     return "{" + ", ".join(parts) + "}"
@@ -248,7 +248,7 @@ def _short_args(args: Dict[str, Any]) -> str:
 
 ## 7. COMPREHENSIVE VERIFICATION & TEST SUITE
 
-### 7.1. TypeScript Integration Suite (`tests/integration/fix13_diagnostics_security.test.ts`)
+### 7.1. TypeScript Integration Suite (`tests/fix/fix13_diagnostics_security.test.ts`)
 - **Total Tests:** 13
 - **Status:** 100% Passed (13/13)
 - **Key Test Cases:**
@@ -266,7 +266,7 @@ def _short_args(args: Dict[str, Any]) -> str:
   - `rejects invalid log file requests with 400`: Verified whitelist enforcement.
   - `returns sanitized log lines with internal paths and tokens redacted`: Verified streaming log line sanitization.
 
-### 7.2. Python Desktop Agent Diagnostics Suite (`tests/test_fix13_desktop_diagnostics.py`)
+### 7.2. Python Desktop Agent Diagnostics Suite (`tests/fix/test_fix13_desktop_diagnostics.py`)
 - **Total Tests:** 3
 - **Status:** 100% Passed (3/3)
 - **Key Test Cases:**

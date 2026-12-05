@@ -1,6 +1,6 @@
-# FIX-06 — SEC-08 Security Remediation Report
+# FIX-06 â€” SEC-08 Security Remediation Report
 
-**Target Finding:** SEC-08 — Unauthenticated Loopback Auto-Admin / Privilege Escalation  
+**Target Finding:** SEC-08 â€” Unauthenticated Loopback Auto-Admin / Privilege Escalation  
 **Severity:** CRITICAL / HIGH  
 **Component:** `backend/gateway/HttpGateway.ts`, `backend/security/IdentityAuthManager.ts`, `backend/remote/PairingManager.ts`  
 **Status:** REMEDIATED & VERIFIED  
@@ -35,7 +35,7 @@ This implicit trust model allowed any local process, unprivileged script, malici
 ## 2. Root Cause Analysis
 
 ### Vulnerability Mechanism 1: Synthetic Admin Session in `requireAuthenticatedClient`
-In `backend/gateway/HttpGateway.ts` (lines 302–337):
+In `backend/gateway/HttpGateway.ts` (lines 302â€“337):
 ```typescript
 // BEFORE:
 if (isLocal) {
@@ -65,7 +65,7 @@ if (isLocal) {
 **Impact:** If an unauthenticated client on `127.0.0.1` sent a request with no `Authorization` header, `isLocal` was `true`, so `HttpGateway` fabricated an admin operator session with `isStepUpAuthenticated: true` and called `next()`.
 
 ### Vulnerability Mechanism 2: Unauthenticated Loopback Bypass in `requireLocalhostOrPairedDevice`
-In `backend/gateway/HttpGateway.ts` (lines 1521–1523):
+In `backend/gateway/HttpGateway.ts` (lines 1521â€“1523):
 ```typescript
 // BEFORE:
 if (isLocal) {
@@ -83,7 +83,7 @@ app.patch("/api/remote/devices/:id/role", requireLocalhost, async (req, res) => 
 Only socket-level loopback was checked. Any local process could promote any device to `role: "admin"`.
 
 ### Vulnerability Mechanism 4: Unauthenticated Pairing Code Generation
-In `backend/gateway/HttpGateway.ts` (lines 1558–1561):
+In `backend/gateway/HttpGateway.ts` (lines 1558â€“1561):
 ```typescript
 // BEFORE:
 if (isLocal) {
@@ -94,7 +94,7 @@ if (isLocal) {
 Any unauthenticated local script could generate 6-digit pairing codes and pair rogue devices.
 
 ### Vulnerability Mechanism 5: Unauthenticated Admin Session Generation
-In `backend/gateway/HttpGateway.ts` (lines 4961–4975):
+In `backend/gateway/HttpGateway.ts` (lines 4961â€“4975):
 `POST /api/security/session` accepted `{ role: "admin" }` without validating passcodes, returning signed admin access tokens.
 
 ---
@@ -148,22 +148,22 @@ In `backend/gateway/HttpGateway.ts` (lines 4961–4975):
 
 ## 4. Verification & Test Evidence
 
-### 1. Dedicated SEC-08 Test Suite: `tests/integration/fix06_loopback_auth_security.test.ts`
+### 1. Dedicated SEC-08 Test Suite: `tests/fix/fix06_loopback_auth_security.test.ts`
 All 14 tests passed:
-1. `Unauthenticated localhost request to /api/remote/session is rejected with 401 (never auto-grants admin)` — **PASSED**
-2. `Authenticated admin operator request to /api/remote/session returns authenticated session profile` — **PASSED**
-3. `Unauthenticated localhost request to /api/remote/devices is rejected with 401` — **PASSED**
-4. `Unauthenticated localhost request to /api/remote/devices/:id/role is rejected with 401` — **PASSED**
-5. `Non-admin operator attempting to update device role is rejected with 403` — **PASSED**
-6. `Unauthenticated localhost request to /api/remote/emergency-stop/reset is rejected with 401` — **PASSED**
-7. `Non-admin operator cannot reset emergency stop (rejected with 403)` — **PASSED**
-8. `Authenticated admin operator can reset emergency stop (200 OK)` — **PASSED**
-9. `Unauthenticated pair code generation is rejected with 401 once devices exist` — **PASSED**
-10. `Authenticated admin operator can generate pair codes even when devices exist` — **PASSED**
-11. `Preserves atomic first-device bootstrap when zero devices exist in database` — **PASSED**
-12. `Forged headers (X-Forwarded-For, Host, Origin) cannot bypass authentication` — **PASSED**
-13. `Unauthenticated session creation with role 'admin' is rejected with 401 when passcode is configured` — **PASSED**
-14. `Unauthenticated localhost request to /api/memories is rejected with 401` — **PASSED**
+1. `Unauthenticated localhost request to /api/remote/session is rejected with 401 (never auto-grants admin)` â€” **PASSED**
+2. `Authenticated admin operator request to /api/remote/session returns authenticated session profile` â€” **PASSED**
+3. `Unauthenticated localhost request to /api/remote/devices is rejected with 401` â€” **PASSED**
+4. `Unauthenticated localhost request to /api/remote/devices/:id/role is rejected with 401` â€” **PASSED**
+5. `Non-admin operator attempting to update device role is rejected with 403` â€” **PASSED**
+6. `Unauthenticated localhost request to /api/remote/emergency-stop/reset is rejected with 401` â€” **PASSED**
+7. `Non-admin operator cannot reset emergency stop (rejected with 403)` â€” **PASSED**
+8. `Authenticated admin operator can reset emergency stop (200 OK)` â€” **PASSED**
+9. `Unauthenticated pair code generation is rejected with 401 once devices exist` â€” **PASSED**
+10. `Authenticated admin operator can generate pair codes even when devices exist` â€” **PASSED**
+11. `Preserves atomic first-device bootstrap when zero devices exist in database` â€” **PASSED**
+12. `Forged headers (X-Forwarded-For, Host, Origin) cannot bypass authentication` â€” **PASSED**
+13. `Unauthenticated session creation with role 'admin' is rejected with 401 when passcode is configured` â€” **PASSED**
+14. `Unauthenticated localhost request to /api/memories is rejected with 401` â€” **PASSED**
 
 ### 2. Pre-existing Test Suite Regression Recovery
 In `tests/unit/stage10_1_10_2_security_remediation.test.ts`, two tests previously failed because of the loopback auto-admin vulnerability:

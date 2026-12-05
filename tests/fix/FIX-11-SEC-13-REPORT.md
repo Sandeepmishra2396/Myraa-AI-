@@ -1,6 +1,6 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-11 (SEC-13)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-11 (SEC-13)
 
-**Target Finding:** SEC-13 — Wildcard postMessage Origin and Message Validation Vulnerabilities  
+**Target Finding:** SEC-13 â€” Wildcard postMessage Origin and Message Validation Vulnerabilities  
 **Severity:** High  
 **Status:** **REMEDIATED & VERIFIED**  
 **Date:** November 27, 2026  
@@ -18,7 +18,7 @@ In this strictly scoped **FIX-11** remediation:
 3. **Payload Schema & Schema Validation:** Implemented strict schema parsing and validation for both proxy navigation events (`parseAndValidateNavigationMessage`) and embedded YouTube player error events (`parseAndValidateYouTubeErrorMessage`).
 4. **Dangerous Scheme & SSRF / Loopback Defense:** Guaranteed that navigation payloads must use `http:` or `https:`, rejecting dangerous protocols (`javascript:`, `data:`, `file:`, `blob:`, `vbscript:`) and blocking internal network, private IP, and loopback destinations (`localhost`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 5. **Backend Proxy Parent Origin Hardening:** In `backend/gateway/HttpGateway.ts`, prevented untrusted remote reflection of arbitrary `Origin` headers into the injected HTML proxy interceptor script. The parent origin is strictly validated against the request's actual host or loopback interface.
-6. **Comprehensive Test Suite & Verification:** Authored a dedicated 20-test integration test suite (`tests/integration/fix11_postmessage_security.test.ts`). All 20 tests passed, all 142 tests across FIX-01 through FIX-11 passed with 0 regressions, all 19 Pytest tests passed, TypeScript compilation passed with 0 errors (`npx tsc --noEmit`), `npm run build` succeeded, and `npm audit` confirmed 0 vulnerabilities.
+6. **Comprehensive Test Suite & Verification:** Authored a dedicated 20-test integration test suite (`tests/fix/fix11_postmessage_security.test.ts`). All 20 tests passed, all 142 tests across FIX-01 through FIX-11 passed with 0 regressions, all 19 Pytest tests passed, TypeScript compilation passed with 0 errors (`npx tsc --noEmit`), `npm run build` succeeded, and `npm audit` confirmed 0 vulnerabilities.
 
 ---
 
@@ -83,32 +83,32 @@ To remediate SEC-13 cleanly and prevent any future postMessage misconfigurations
 
 ```
        Incoming MessageEvent
-                 │
-                 ▼
-    ┌─────────────────────────┐
-    │ 1. Origin Verification  │ ── Mismatch ──► Drop (Log / Ignore)
-    │ (Strict Whitelist Check)│
-    └────────────┬────────────┘
-                 │ Match
-                 ▼
-    ┌─────────────────────────┐
-    │ 2. Source Verification  │ ── Mismatch / Null ──► Drop (Fail-Closed)
-    │(event.source === iframe)│
-    └────────────┬────────────┘
-                 │ Match
-                 ▼
-    ┌─────────────────────────┐
-    │ 3. Payload Schema Check │ ── Invalid / Malformed ──► Drop
-    │ (Type & Structure Check)│
-    └────────────┬────────────┘
-                 │ Valid
-                 ▼
-    ┌─────────────────────────┐
-    │ 4. URL / Code Validation│ ── Loopback / Scheme / Code ──► Drop
-    │(No loopback / dangerous)│
-    └────────────┬────────────┘
-                 │ Clean
-                 ▼
+                 â”‚
+                 â–¼
+    â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+    â”‚ 1. Origin Verification  â”‚ â”€â”€ Mismatch â”€â”€â–º Drop (Log / Ignore)
+    â”‚ (Strict Whitelist Check)â”‚
+    â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                 â”‚ Match
+                 â–¼
+    â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+    â”‚ 2. Source Verification  â”‚ â”€â”€ Mismatch / Null â”€â”€â–º Drop (Fail-Closed)
+    â”‚(event.source === iframe)â”‚
+    â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                 â”‚ Match
+                 â–¼
+    â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+    â”‚ 3. Payload Schema Check â”‚ â”€â”€ Invalid / Malformed â”€â”€â–º Drop
+    â”‚ (Type & Structure Check)â”‚
+    â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                 â”‚ Valid
+                 â–¼
+    â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+    â”‚ 4. URL / Code Validationâ”‚ â”€â”€ Loopback / Scheme / Code â”€â”€â–º Drop
+    â”‚(No loopback / dangerous)â”‚
+    â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                 â”‚ Clean
+                 â–¼
         Safe Execution Path
 ```
 
@@ -208,7 +208,7 @@ Reflecting arbitrary foreign origins is strictly blocked.
 
 ## 5. Verification & Test Strategy
 
-### 5.1 Dedicated Test Suite: `tests/integration/fix11_postmessage_security.test.ts`
+### 5.1 Dedicated Test Suite: `tests/fix/fix11_postmessage_security.test.ts`
 The test suite covers 20 specific security test cases:
 1. `safePostMessage`: strictly rejects wildcard `"*"` target origin.
 2. `safePostMessage`: strictly rejects empty or whitespace target origin.
@@ -233,7 +233,7 @@ The test suite covers 20 specific security test cases:
 
 **Execution Result:**
 ```
-✓ tests/integration/fix11_postmessage_security.test.ts (20 tests) 13ms
+âœ“ tests/fix/fix11_postmessage_security.test.ts (20 tests) 13ms
 Test Files: 1 passed (1)
 Tests: 20 passed (20)
 ```
@@ -246,17 +246,17 @@ To ensure that FIX-11 introduced zero regressions into the existing security pos
 
 | Fix ID | Target Finding | Test Suite | Tests | Result |
 |---|---|---|---|---|
-| **FIX-01** | SEC-01 & SEC-02: Desktop-Agent Bearer Token Auth | `tests/integration/fix01_taskmanager_auth.test.ts` | 2 | **PASSED** |
-| **FIX-02** | SEC-06 & SEC-07: Passcode Protection & Hardcoded Fallback | `tests/integration/fix02_settings_security.test.ts` | 15 | **PASSED** |
-| **FIX-03** | SEC-04: Electron IPC Desktop Security Gate Enforcement | `tests/integration/fix03_electron_ipc_security.test.ts` | 20 | **PASSED** |
-| **FIX-04** | SEC-03: Filesystem Scope & Path Traversal Prevention | `tests/integration/fix04_filesystem_policy.test.ts` | 12 | **PASSED** |
-| **FIX-05** | SEC-05: Web Proxy Security & CSP Isolation | `tests/integration/fix05_web_proxy_security.test.ts` | 14 | **PASSED** |
-| **FIX-06** | SEC-08: Loopback Privilege Escalation & Auth Bypass | `tests/integration/fix06_loopback_auth_security.test.ts` | 14 | **PASSED** |
-| **FIX-07** | SEC-09: Hardcoded User Approval Bypass in Coding Apply | `tests/integration/fix07_coding_approval_security.test.ts` | 13 | **PASSED** |
-| **FIX-08** | SEC-10: Account Registration & Admin Abuse Defense | `tests/integration/fix08_account_auth_security.test.ts` | 19 | **PASSED** |
-| **FIX-09** | SEC-11: Token Storage in localStorage Remediation | `tests/integration/fix09_token_storage_security.test.ts` | 13 | **PASSED** |
+| **FIX-01** | SEC-01 & SEC-02: Desktop-Agent Bearer Token Auth | `tests/fix/fix01_taskmanager_auth.test.ts` | 2 | **PASSED** |
+| **FIX-02** | SEC-06 & SEC-07: Passcode Protection & Hardcoded Fallback | `tests/fix/fix02_settings_security.test.ts` | 15 | **PASSED** |
+| **FIX-03** | SEC-04: Electron IPC Desktop Security Gate Enforcement | `tests/fix/fix03_electron_ipc_security.test.ts` | 20 | **PASSED** |
+| **FIX-04** | SEC-03: Filesystem Scope & Path Traversal Prevention | `tests/fix/fix04_filesystem_policy.test.ts` | 12 | **PASSED** |
+| **FIX-05** | SEC-05: Web Proxy Security & CSP Isolation | `tests/fix/fix05_web_proxy_security.test.ts` | 14 | **PASSED** |
+| **FIX-06** | SEC-08: Loopback Privilege Escalation & Auth Bypass | `tests/fix/fix06_loopback_auth_security.test.ts` | 14 | **PASSED** |
+| **FIX-07** | SEC-09: Hardcoded User Approval Bypass in Coding Apply | `tests/fix/fix07_coding_approval_security.test.ts` | 13 | **PASSED** |
+| **FIX-08** | SEC-10: Account Registration & Admin Abuse Defense | `tests/fix/fix08_account_auth_security.test.ts` | 19 | **PASSED** |
+| **FIX-09** | SEC-11: Token Storage in localStorage Remediation | `tests/fix/fix09_token_storage_security.test.ts` | 13 | **PASSED** |
 | **FIX-10** | SEC-12: Vulnerable npm Dependencies & Supply Chain | `npm audit` (clean 0 vulnerabilities) | N/A | **PASSED** |
-| **FIX-11** | SEC-13: Wildcard postMessage Origin & Message Validation | `tests/integration/fix11_postmessage_security.test.ts` | 20 | **PASSED** |
+| **FIX-11** | SEC-13: Wildcard postMessage Origin & Message Validation | `tests/fix/fix11_postmessage_security.test.ts` | 20 | **PASSED** |
 
 **Consolidated Vitest Results:**
 - **Test Files:** 10 passed out of 10
@@ -264,7 +264,7 @@ To ensure that FIX-11 introduced zero regressions into the existing security pos
 - **Duration:** 8.52s
 
 **Python Security Regression Suite:**
-- `python -m pytest tests/test_fix01_desktop_security.py tests/test_fix04_filesystem_security.py`
+- `python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py`
 - **Result:** 19 passed out of 19
 
 **Full App Build & TypeScript Check:**

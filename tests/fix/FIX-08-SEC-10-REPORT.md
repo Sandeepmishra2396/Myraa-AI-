@@ -1,5 +1,5 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-08 (SEC-10)
-**Target Finding:** SEC-10 — Unauthenticated Account/Authentication Endpoint Mutation, Registration or Administrative Privilege Abuse  
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-08 (SEC-10)
+**Target Finding:** SEC-10 â€” Unauthenticated Account/Authentication Endpoint Mutation, Registration or Administrative Privilege Abuse  
 **Date:** November 27, 2026  
 **Auditor / Engineer:** Antigravity / Senior Application Security Engineer  
 **Status:** COMPLETE & VERIFIED (Pass)  
@@ -73,41 +73,41 @@ In this remediation (**FIX-08**), all identity, registration, session creation, 
 | :--- | :--- |
 | `backend/device/SharedAccountMemoryManager.ts` | Changed default role to `"standard"`; added `actorRole` and `actorIdentityId` governance; blocked unauthorized role escalation (`UNAUTHORIZED_ROLE_ESCALATION`) and cross-account mutations (`FORBIDDEN_ACCOUNT_MUTATION`); clamped device roles to account roles. |
 | `backend/gateway/HttpGateway.ts` | Secured `POST /api/security/session` against ambient unlock bypass and first-run race conditions; protected `POST /api/security/revoke` with `requireAuthenticatedClient` and ownership validation; hardened `POST /api/ux/account/auth` against unauthenticated takeovers, unauthorized device mutations, and privilege escalation; demoted `POST /api/ux/handoff` auto-provisioning to `"standard"`. |
-| `tests/integration/fix08_account_auth_security.test.ts` | Authored 19 comprehensive security tests covering admin enrollment, ambient unlock immunity, first-run atomic setup, session revocation ownership, account takeover protection, privilege escalation prevention, in-process invariants, and header spoofing immunity. |
+| `tests/fix/fix08_account_auth_security.test.ts` | Authored 19 comprehensive security tests covering admin enrollment, ambient unlock immunity, first-run atomic setup, session revocation ownership, account takeover protection, privilege escalation prevention, in-process invariants, and header spoofing immunity. |
 
 ---
 
 ## 5. Verification & Test Evidence
 
-### 5.1 FIX-08 Security Test Suite (`tests/integration/fix08_account_auth_security.test.ts`)
+### 5.1 FIX-08 Security Test Suite (`tests/fix/fix08_account_auth_security.test.ts`)
 ```
  RUN  v5.0.1 D:/SORA AI/Sora AI
 
- ✓ tests/integration/fix08_account_auth_security.test.ts (19 tests) 1864ms
-   ✓ 1. Admin Enrollment & Privilege Escalation Defenses (6)
-     ✓ 1.1 Reject admin session creation without passcode when gate is configured
-     ✓ 1.2 Reject admin session creation with incorrect passcode
-     ✓ 1.3 Ambient gate unlock state does NOT bypass passcode requirement for new admin session
-     ✓ 1.4 First-run setup: reject admin session creation without setting passcode
-     ✓ 1.5 First-run setup: atomic owner enrollment succeeds with initial passcode
-     ✓ 1.6 Standard user session creation does not require passcode
-   ✓ 2. Session & Device Revocation Security (4)
-     ✓ 2.1 Unauthenticated session revocation is rejected with 401
-     ✓ 2.2 Standard operator cannot revoke another user's session (rejected with 403)
-     ✓ 2.3 Standard operator can revoke their own session
-     ✓ 2.4 Admin operator can revoke any session or device
-   ✓ 3. UX Account Registration & Mutation Protection (5)
-     ✓ 3.1 Unauthenticated caller cannot take over an existing account (rejected with 403)
-     ✓ 3.2 Authenticated standard user cannot mutate another user's account (rejected with 403)
-     ✓ 3.3 Unauthenticated new account creation defaults to 'standard' role (never admin)
-     ✓ 3.4 Unauthenticated callers cannot revoke devices or mark them lost (rejected with 401)
-     ✓ 3.5 Authenticated admin operator can manage account and devices
-   ✓ 4. SharedAccountMemoryManager In-Process Invariants (3)
-     ✓ 4.1 Rejects unauthorized role escalation from standard operator
-     ✓ 4.2 Rejects mutation of another account by standard operator
-     ✓ 4.3 Clamps device role to account role for non-admin callers
-   ✓ 5. Header Spoofing & Loopback Immunity (1)
-     ✓ 5.1 Forged headers (X-Forwarded-For, Host, Origin) cannot bypass admin session requirements
+ âœ“ tests/fix/fix08_account_auth_security.test.ts (19 tests) 1864ms
+   âœ“ 1. Admin Enrollment & Privilege Escalation Defenses (6)
+     âœ“ 1.1 Reject admin session creation without passcode when gate is configured
+     âœ“ 1.2 Reject admin session creation with incorrect passcode
+     âœ“ 1.3 Ambient gate unlock state does NOT bypass passcode requirement for new admin session
+     âœ“ 1.4 First-run setup: reject admin session creation without setting passcode
+     âœ“ 1.5 First-run setup: atomic owner enrollment succeeds with initial passcode
+     âœ“ 1.6 Standard user session creation does not require passcode
+   âœ“ 2. Session & Device Revocation Security (4)
+     âœ“ 2.1 Unauthenticated session revocation is rejected with 401
+     âœ“ 2.2 Standard operator cannot revoke another user's session (rejected with 403)
+     âœ“ 2.3 Standard operator can revoke their own session
+     âœ“ 2.4 Admin operator can revoke any session or device
+   âœ“ 3. UX Account Registration & Mutation Protection (5)
+     âœ“ 3.1 Unauthenticated caller cannot take over an existing account (rejected with 403)
+     âœ“ 3.2 Authenticated standard user cannot mutate another user's account (rejected with 403)
+     âœ“ 3.3 Unauthenticated new account creation defaults to 'standard' role (never admin)
+     âœ“ 3.4 Unauthenticated callers cannot revoke devices or mark them lost (rejected with 401)
+     âœ“ 3.5 Authenticated admin operator can manage account and devices
+   âœ“ 4. SharedAccountMemoryManager In-Process Invariants (3)
+     âœ“ 4.1 Rejects unauthorized role escalation from standard operator
+     âœ“ 4.2 Rejects mutation of another account by standard operator
+     âœ“ 4.3 Clamps device role to account role for non-admin callers
+   âœ“ 5. Header Spoofing & Loopback Immunity (1)
+     âœ“ 5.1 Forged headers (X-Forwarded-For, Host, Origin) cannot bypass admin session requirements
 ```
 **Result:** 19/19 passed (100%).
 
@@ -117,14 +117,14 @@ In this remediation (**FIX-08**), all identity, registration, session creation, 
       Tests  143 passed (143)
    Duration  11.38s
 ```
-- `tests/integration/fix01_taskmanager_auth.test.ts` (2 tests passed)
-- `tests/integration/fix02_settings_security.test.ts` (15 tests passed)
-- `tests/integration/fix03_electron_ipc_security.test.ts` (20 tests passed)
-- `tests/integration/fix04_filesystem_policy.test.ts` (12 tests passed)
-- `tests/integration/fix05_web_proxy_security.test.ts` (14 tests passed)
-- `tests/integration/fix06_loopback_auth_security.test.ts` (14 tests passed)
-- `tests/integration/fix07_coding_approval_security.test.ts` (13 tests passed)
-- `tests/integration/fix08_account_auth_security.test.ts` (19 tests passed)
+- `tests/fix/fix01_taskmanager_auth.test.ts` (2 tests passed)
+- `tests/fix/fix02_settings_security.test.ts` (15 tests passed)
+- `tests/fix/fix03_electron_ipc_security.test.ts` (20 tests passed)
+- `tests/fix/fix04_filesystem_policy.test.ts` (12 tests passed)
+- `tests/fix/fix05_web_proxy_security.test.ts` (14 tests passed)
+- `tests/fix/fix06_loopback_auth_security.test.ts` (14 tests passed)
+- `tests/fix/fix07_coding_approval_security.test.ts` (13 tests passed)
+- `tests/fix/fix08_account_auth_security.test.ts` (19 tests passed)
 - `tests/integration/phase23_autonomous_coding_engineer.test.ts` (34 tests passed)
 
 ### 5.3 Python Desktop Agent Test Suite (`pytest`)
@@ -132,8 +132,8 @@ In this remediation (**FIX-08**), all identity, registration, session creation, 
 ====================== 23 passed, 1097 warnings in 4.59s ======================
 tests\python\test_desktop_agent_app_resolution.py ..                     [  8%]
 tests\test_desktop_agent_app_resolution.py ..                            [ 17%]
-tests\test_fix01_desktop_security.py ..........                          [ 60%]
-tests\test_fix04_filesystem_security.py .........                        [100%]
+tests\fix\test_fix01_desktop_security.py ..........                          [ 60%]
+tests\fix\test_fix04_filesystem_security.py .........                        [100%]
 ```
 **Result:** 23/23 passed (100%).
 

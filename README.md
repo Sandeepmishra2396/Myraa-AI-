@@ -198,7 +198,7 @@ MYRAA/
 ├── platform/           # Hardware capability abstraction layer
 ├── config/             # Configuration templates (env, build, testing)
 ├── docs/               # Architecture designs & Phase 12/13 verification/benchmark reports (`docs/reports/`)
-├── tests/              # Automated Vitest (unit/integration/e2e) & pytest security suites
+├── tests/              # Automated Vitest (unit/integration/e2e), pytest & organized security suites (`tests/fix/`)
 ├── assets/             # Branding icons, 3D avatar assets, audio fixtures
 └── public/             # Static web assets and audio worklet processors
 ```
@@ -211,7 +211,7 @@ All local validation gates are verified post-edit (Phase 12.10.1 closure):
 
 - **TypeScript (`npm run lint`)**: `tsc --noEmit` exits `0` (`0` errors) and preserves `129` unique `LIVE_TOOLS` declarations.
 - **Vitest Regression & Memory Benchmarks (`npm test` / sequential suites)**: `44/44` local regression, benchmark, governance, KG, and security suites (`798/798` tests) pass with `0` failures (`Top-1 = 1.0000`, `Recall@3 = 1.0000`, `MRR = 1.0000`, `nDCG@3 = 1.0000`, `Conflict F1 = 0.8889`, `Dedup F1 = 1.0000`, `Freshness F1 = 1.0000`, `Security Enforcement = 100%`, `0` cross-scope leaks in offline deterministic mode).
-- **Python Desktop Agent Security**: `python -m pytest tests/test_fix01_desktop_security.py tests/test_fix04_filesystem_security.py -q` (`19/19` passed).
+- **Python Desktop Agent Security**: `python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py -q` (`22/22` passed).
 - **Android Companion JVM Suite**: `gradle testDebugUnitTest --offline` (`24/24` passed).
 - Detailed audit and benchmark evidence is documented in [`docs/reports/phase12/`](docs/reports/phase12/) and [`docs/reports/phase13/`](docs/reports/phase13/).
 

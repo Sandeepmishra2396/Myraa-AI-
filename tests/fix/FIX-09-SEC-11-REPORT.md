@@ -1,6 +1,6 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-09 (SEC-11)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-09 (SEC-11)
 
-**Target Finding:** SEC-11 — Authentication Tokens Stored in `localStorage`  
+**Target Finding:** SEC-11 â€” Authentication Tokens Stored in `localStorage`  
 **Severity:** High  
 **Status:** **REMEDIATED & VERIFIED**  
 **Date:** November 27, 2026  
@@ -10,7 +10,7 @@
 
 ## 1. Executive Summary
 
-Finding **SEC-11** from the Myraa security audit identified that sensitive, high-privilege authentication and session tokens—including operator access tokens (`myraa_at_...`), refresh tokens (`myraa_rf_...`), and durable companion device credentials (`sora_dev_...`)—were stored in browser `localStorage`. Storing sensitive bearer credentials in persistent JavaScript-accessible storage exposes them directly to Cross-Site Scripting (XSS), malicious extensions, or compromised frontend dependencies, enabling immediate session hijacking and complete administrative takeover without requiring physical workstation access.
+Finding **SEC-11** from the Myraa security audit identified that sensitive, high-privilege authentication and session tokensâ€”including operator access tokens (`myraa_at_...`), refresh tokens (`myraa_rf_...`), and durable companion device credentials (`sora_dev_...`)â€”were stored in browser `localStorage`. Storing sensitive bearer credentials in persistent JavaScript-accessible storage exposes them directly to Cross-Site Scripting (XSS), malicious extensions, or compromised frontend dependencies, enabling immediate session hijacking and complete administrative takeover without requiring physical workstation access.
 
 In this strictly scoped **FIX-09** remediation:
 1. **Eliminated Persistent Token Storage:** Removed all code paths writing raw access tokens, refresh tokens, or device tokens to `localStorage`, `sessionStorage`, or `IndexedDB`.
@@ -19,7 +19,7 @@ In this strictly scoped **FIX-09** remediation:
 4. **In-Memory Frontend Token Store (`secureTokenStore.ts`):** Established an isolated, in-memory credential manager where active secret tokens reside only in JavaScript memory and are never serialized to persistent storage.
 5. **Metadata vs. Credential Separation:** Separated non-sensitive session metadata (`deviceId`, `deviceName`, `role`, `pairedAt`) into `myraa_session_meta`, with automatic sanitization that strictly strips any token or secret properties.
 6. **Active Legacy Storage Purge (`purgeUnsafeStorage`):** Added proactive startup scrubbing that identifies and eliminates legacy session payloads (`myraa_operator_session`, `sora_remote_session`) and stray token strings from existing client browser storage.
-7. **Comprehensive Verification:** Authored a dedicated 13-test integration suite (`tests/integration/fix09_token_storage_security.test.ts`). All 13 tests passed, all 122 tests across FIX-01 through FIX-09 passed with 0 regressions, all 23 Pytest tests passed, and TypeScript compilation passed with 0 errors (`npx tsc --noEmit`).
+7. **Comprehensive Verification:** Authored a dedicated 13-test integration suite (`tests/fix/fix09_token_storage_security.test.ts`). All 13 tests passed, all 122 tests across FIX-01 through FIX-09 passed with 0 regressions, all 23 Pytest tests passed, and TypeScript compilation passed with 0 errors (`npx tsc --noEmit`).
 
 ---
 
@@ -129,7 +129,7 @@ Created a new dedicated frontend module `frontend/lib/secureTokenStore.ts`:
 
 ## 4. Verification & Automated Test Evidence
 
-### A. Dedicated FIX-09 Test Suite (`tests/integration/fix09_token_storage_security.test.ts`)
+### A. Dedicated FIX-09 Test Suite (`tests/fix/fix09_token_storage_security.test.ts`)
 13 objective test cases executed via Vitest:
 
 | Test ID | Description | Result |
@@ -154,15 +154,15 @@ Created a new dedicated frontend module `frontend/lib/secureTokenStore.ts`:
 
 ### B. Full Remediation Regression Suite (FIX-01 through FIX-09)
 Executed all 9 remediation suites in Vitest:
-- `tests/integration/fix01_taskmanager_auth.test.ts` (2 passed)
-- `tests/integration/fix02_settings_security.test.ts` (15 passed)
-- `tests/integration/fix03_electron_ipc_security.test.ts` (20 passed)
-- `tests/integration/fix04_filesystem_policy.test.ts` (12 passed)
-- `tests/integration/fix05_web_proxy_security.test.ts` (14 passed)
-- `tests/integration/fix06_loopback_auth_security.test.ts` (14 passed)
-- `tests/integration/fix07_coding_approval_security.test.ts` (13 passed)
-- `tests/integration/fix08_account_auth_security.test.ts` (19 passed)
-- `tests/integration/fix09_token_storage_security.test.ts` (13 passed)
+- `tests/fix/fix01_taskmanager_auth.test.ts` (2 passed)
+- `tests/fix/fix02_settings_security.test.ts` (15 passed)
+- `tests/fix/fix03_electron_ipc_security.test.ts` (20 passed)
+- `tests/fix/fix04_filesystem_policy.test.ts` (12 passed)
+- `tests/fix/fix05_web_proxy_security.test.ts` (14 passed)
+- `tests/fix/fix06_loopback_auth_security.test.ts` (14 passed)
+- `tests/fix/fix07_coding_approval_security.test.ts` (13 passed)
+- `tests/fix/fix08_account_auth_security.test.ts` (19 passed)
+- `tests/fix/fix09_token_storage_security.test.ts` (13 passed)
 
 **Vitest Total:** `122/122 passed (0 failed, 9 test files, exit code 0)`
 
@@ -171,8 +171,8 @@ Executed all 9 remediation suites in Vitest:
 ### C. Python Desktop Agent Tests (Pytest)
 - `tests/python/test_desktop_agent_app_resolution.py` (2 passed)
 - `tests/test_desktop_agent_app_resolution.py` (2 passed)
-- `tests/test_fix01_desktop_security.py` (10 passed)
-- `tests/test_fix04_filesystem_security.py` (9 passed)
+- `tests/fix/test_fix01_desktop_security.py` (10 passed)
+- `tests/fix/test_fix04_filesystem_security.py` (9 passed)
 
 **Pytest Total:** `23/23 passed (exit code 0)`
 
@@ -204,5 +204,5 @@ Executed all 9 remediation suites in Vitest:
 | `frontend/components/remote/CloudPairingModal.tsx` | Replaced `localStorage.setItem(STORAGE_KEY, ...)` with `setAuthTokens` + `saveSessionMetadata`. |
 | `frontend/components/remote/RemoteMobileApp.tsx` | Replaced `localStorage.setItem(STORAGE_KEY, ...)` with `setAuthTokens` + `saveSessionMetadata`; updated unpair logic. |
 | `frontend/components/SettingsPanel.tsx` | Replaced `localStorage.setItem(STORAGE_KEY, ...)` with `saveSessionMetadata(updated)`. |
-| `tests/integration/fix09_token_storage_security.test.ts` | **NEW FILE**: Comprehensive 13-test integration suite verifying all SEC-11 requirements. |
+| `tests/fix/fix09_token_storage_security.test.ts` | **NEW FILE**: Comprehensive 13-test integration suite verifying all SEC-11 requirements. |
 | `FIX-09-SEC-11-REPORT.md` | **NEW FILE**: Detailed remediation audit report. |

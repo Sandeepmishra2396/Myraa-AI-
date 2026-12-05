@@ -1,5 +1,5 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-07 (SEC-09)
-**Target Finding:** SEC-09 — Hardcoded User Approval Bypass in `/api/coding/apply`  
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-07 (SEC-09)
+**Target Finding:** SEC-09 â€” Hardcoded User Approval Bypass in `/api/coding/apply`  
 **Date:** November 27, 2026  
 **Auditor / Engineer:** Antigravity / Senior Application Security Engineer  
 **Status:** COMPLETE & VERIFIED (Pass)  
@@ -20,7 +20,7 @@ In this remediation (**FIX-07**), the hardcoded bypass has been completely elimi
 Prior to this remediation, `backend/gateway/HttpGateway.ts` exposed the following implementation:
 
 ```typescript
-// VULNERABLE CODE (Lines 7064–7077 before FIX-07):
+// VULNERABLE CODE (Lines 7064â€“7077 before FIX-07):
 app.post("/api/coding/apply", async (req, res) => {
   try {
     const { changeSetId } = req.body || {};
@@ -87,30 +87,30 @@ app.post("/api/coding/apply", async (req, res) => {
 | `backend/coding/AutonomousCodingEngineer.ts` | Removed acceptance of standalone boolean approvals; bound conversational confirmations to active pending plan tokens; enforced `verifyAndConsumeApprovalToken` before execution; populated tokens in `executionPlan`. |
 | `backend/gateway/HttpGateway.ts` | Removed hardcoded `userApprovalGranted: true` from `/api/coding/apply`; enforced `requireAuthenticatedClient` across all `/api/coding/*` routes; required `approvalToken` parameter; sanitized `userApprovalGranted` in `/api/coding/process`. |
 | `tests/integration/phase23_autonomous_coding_engineer.test.ts` | Updated REST endpoint test section to supply authenticated operator Bearer tokens in compliance with `requireAuthenticatedClient`. |
-| `tests/integration/fix07_coding_approval_security.test.ts` | Authoring 13 comprehensive security tests validating unauthenticated rejection, missing parameter checks, forged tokens, cross-changeset attacks, replay prevention, token expiry, tampering detection, and protected path safety. |
+| `tests/fix/fix07_coding_approval_security.test.ts` | Authoring 13 comprehensive security tests validating unauthenticated rejection, missing parameter checks, forged tokens, cross-changeset attacks, replay prevention, token expiry, tampering detection, and protected path safety. |
 
 ---
 
 ## 5. Verification & Test Evidence
 
-### 5.1 FIX-07 Security Test Suite (`tests/integration/fix07_coding_approval_security.test.ts`)
+### 5.1 FIX-07 Security Test Suite (`tests/fix/fix07_coding_approval_security.test.ts`)
 ```
  RUN  v5.0.1 D:/SORA AI/Sora AI
 
- ✓ tests/integration/fix07_coding_approval_security.test.ts (13 tests) 367ms
-   ✓ 1. Unauthenticated request to /api/coding/apply is rejected with 401
-   ✓ 2. Request to /api/coding/apply without approvalToken is rejected with 400
-   ✓ 3. Request to /api/coding/apply without changeSetId is rejected with 400
-   ✓ 4. Passing userApprovalGranted: true without approvalToken over HTTP is rejected with 400
-   ✓ 5. In /api/coding/process, passing userApprovalGranted: true without token is stripped and does not execute
-   ✓ 6. Request to /api/coding/apply with forged or invalid approvalToken is rejected with 403
-   ✓ 7. Approval token for ChangeSet A cannot authorize ChangeSet B
-   ✓ 8. Reusing an already-consumed approvalToken is rejected (replay attack prevention)
-   ✓ 9. Expired approvalToken is rejected with 403
-   ✓ 10. Patch alteration after token issuance triggers integrity failure and invalidates approval
-   ✓ 11. Invalidation via invalidateApproval burns token and blocks execution
-   ✓ 12. Legitimate workflow: plan -> token issued -> POST /api/coding/apply succeeds and verifies
-   ✓ 13. Protected path enforcement remains strict even with valid cryptographic approval token
+ âœ“ tests/fix/fix07_coding_approval_security.test.ts (13 tests) 367ms
+   âœ“ 1. Unauthenticated request to /api/coding/apply is rejected with 401
+   âœ“ 2. Request to /api/coding/apply without approvalToken is rejected with 400
+   âœ“ 3. Request to /api/coding/apply without changeSetId is rejected with 400
+   âœ“ 4. Passing userApprovalGranted: true without approvalToken over HTTP is rejected with 400
+   âœ“ 5. In /api/coding/process, passing userApprovalGranted: true without token is stripped and does not execute
+   âœ“ 6. Request to /api/coding/apply with forged or invalid approvalToken is rejected with 403
+   âœ“ 7. Approval token for ChangeSet A cannot authorize ChangeSet B
+   âœ“ 8. Reusing an already-consumed approvalToken is rejected (replay attack prevention)
+   âœ“ 9. Expired approvalToken is rejected with 403
+   âœ“ 10. Patch alteration after token issuance triggers integrity failure and invalidates approval
+   âœ“ 11. Invalidation via invalidateApproval burns token and blocks execution
+   âœ“ 12. Legitimate workflow: plan -> token issued -> POST /api/coding/apply succeeds and verifies
+   âœ“ 13. Protected path enforcement remains strict even with valid cryptographic approval token
 ```
 **Result:** 13/13 passed (100%).
 
@@ -120,13 +120,13 @@ app.post("/api/coding/apply", async (req, res) => {
       Tests  124 passed (124)
    Duration  12.31s
 ```
-- `tests/integration/fix01_taskmanager_auth.test.ts` (2 tests passed)
-- `tests/integration/fix02_settings_security.test.ts` (15 tests passed)
-- `tests/integration/fix03_electron_ipc_security.test.ts` (20 tests passed)
-- `tests/integration/fix04_filesystem_policy.test.ts` (12 tests passed)
-- `tests/integration/fix05_web_proxy_security.test.ts` (14 tests passed)
-- `tests/integration/fix06_loopback_auth_security.test.ts` (14 tests passed)
-- `tests/integration/fix07_coding_approval_security.test.ts` (13 tests passed)
+- `tests/fix/fix01_taskmanager_auth.test.ts` (2 tests passed)
+- `tests/fix/fix02_settings_security.test.ts` (15 tests passed)
+- `tests/fix/fix03_electron_ipc_security.test.ts` (20 tests passed)
+- `tests/fix/fix04_filesystem_policy.test.ts` (12 tests passed)
+- `tests/fix/fix05_web_proxy_security.test.ts` (14 tests passed)
+- `tests/fix/fix06_loopback_auth_security.test.ts` (14 tests passed)
+- `tests/fix/fix07_coding_approval_security.test.ts` (13 tests passed)
 - `tests/integration/phase23_autonomous_coding_engineer.test.ts` (34 tests passed)
 
 ### 5.3 Python Desktop Agent Security Suite (`pytest`)
@@ -134,8 +134,8 @@ app.post("/api/coding/apply", async (req, res) => {
 ====================== 23 passed in 5.18s ======================
 tests\python\test_desktop_agent_app_resolution.py ..                     [  8%]
 tests\test_desktop_agent_app_resolution.py ..                            [ 17%]
-tests\test_fix01_desktop_security.py ..........                          [ 60%]
-tests\test_fix04_filesystem_security.py .........                        [100%]
+tests\fix\test_fix01_desktop_security.py ..........                          [ 60%]
+tests\fix\test_fix04_filesystem_security.py .........                        [100%]
 ```
 **Result:** 23/23 passed (100%).
 

@@ -1,4 +1,4 @@
-# MYRAA FIX-15 — WINDOWS PACKAGING & RELEASE REMEDIATION REPORT
+# MYRAA FIX-15 â€” WINDOWS PACKAGING & RELEASE REMEDIATION REPORT
 
 **Date:** 2026-11-27  
 **Version:** `1.0.0` (`package.json`)  
@@ -50,12 +50,12 @@ FIX-15 resolved all three confirmed Windows packaging and release defects uncove
 
 ## 5. FILES MODIFIED / CREATED
 
-- **Modified:** `electron-builder.yml` — Added `- electron/IpcSecurityGate.cjs` to `files:`.
-- **Modified:** `frontend/components/BrowserAgent.tsx` — Removed `"http://localhost:3000"` fallback; uses `window.location.origin` in browser and skips `safePostMessage` when `targetOrigin` is empty in SSR.
-- **Modified:** `run_agent.py` — Added `if sys.stderr is None or sys.stdout is None: uvicorn_kwargs["log_config"] = None` so frozen `console=False` `myraa-agent.exe` runs cleanly without `isatty()` crash.
+- **Modified:** `electron-builder.yml` â€” Added `- electron/IpcSecurityGate.cjs` to `files:`.
+- **Modified:** `frontend/components/BrowserAgent.tsx` â€” Removed `"http://localhost:3000"` fallback; uses `window.location.origin` in browser and skips `safePostMessage` when `targetOrigin` is empty in SSR.
+- **Modified:** `run_agent.py` â€” Added `if sys.stderr is None or sys.stdout is None: uvicorn_kwargs["log_config"] = None` so frozen `console=False` `myraa-agent.exe` runs cleanly without `isatty()` crash.
 - **Rebuilt:** `agent_dist/myraa-agent/myraa-agent.exe` (and bundled `release/win-unpacked/resources/agent/myraa-agent.exe`).
-- **Created:** `tests/integration/fix15_packaging_release_security.test.ts` — Targeted packaging & hardening regression test suite.
-- **Created:** `FIX-15-PACKAGING-RELEASE-REMEDIATION-REPORT.md` — This report.
+- **Created:** `tests/fix/fix15_packaging_release_security.test.ts` â€” Targeted packaging & hardening regression test suite.
+- **Created:** `FIX-15-PACKAGING-RELEASE-REMEDIATION-REPORT.md` â€” This report.
 
 ---
 
@@ -89,7 +89,7 @@ FIX-15 resolved all three confirmed Windows packaging and release defects uncove
 
 ## 9. RENDERER LOCALHOST FALLBACK CORRECTION
 
-- Updated `frontend/components/BrowserAgent.tsx` lines 1040–1059:
+- Updated `frontend/components/BrowserAgent.tsx` lines 1040â€“1059:
   ```ts
   const isYouTube = Boolean(activeTab?.url && (activeTab.url.includes("youtube.com") || activeTab.url.includes("youtu.be")));
   const targetOrigin = isYouTube
@@ -108,7 +108,7 @@ FIX-15 resolved all three confirmed Windows packaging and release defects uncove
 
 ## 10. TARGETED TEST RESULTS
 
-- **Suite:** `tests/integration/fix15_packaging_release_security.test.ts`
+- **Suite:** `tests/fix/fix15_packaging_release_security.test.ts`
 - **Status:** **PASS** (**3 / 3 passed**)
 - Verified `electron-builder.yml` manifest inclusion, absence of `http://localhost:3000` in `BrowserAgent.tsx`, and fresh `agent_dist/myraa-agent/myraa-agent.exe` timestamp/size.
 
@@ -184,7 +184,7 @@ FIX-15 resolved all three confirmed Windows packaging and release defects uncove
 
 ## 18. ACTUAL WINDOWS RUNTIME TEST RESULTS
 
-### 18.1. Packaged Desktop Agent (`release\win-unpacked\resources\agent\myraa-agent.exe`) — **PASS**
+### 18.1. Packaged Desktop Agent (`release\win-unpacked\resources\agent\myraa-agent.exe`) â€” **PASS**
 Executed directly on Windows 11 x64 (`127.0.0.1:18765`, `MYRAA_AGENT_AUTH_TOKEN` set):
 - `GET /health` -> `200 OK` (`MYRAA Desktop Control Agent v1.0.0`, `62` tools registered).
 - `POST /execute` (unauthenticated) -> **`401 Unauthorized`** (FIX-01).
@@ -195,14 +195,14 @@ Executed directly on Windows 11 x64 (`127.0.0.1:18765`, `MYRAA_AGENT_AUTH_TOKEN`
 - `POST /execute` (authenticated `runShellCommand` `powershell -c whoami`) -> **Rejected (`ok: false`)**: `"Command 'powershell' blocked: Unrestricted shell execution is disabled..."` (FIX-01).
 - `POST /execute` (authenticated `systemInfo`) -> **`ok: true`** (`VALID_AUTH_OK=True`).
 
-### 18.2. Packaged Backend (`release\win-unpacked\resources\app\dist\server.cjs` via `MYRAA.exe` `ELECTRON_RUN_AS_NODE=1`) — **PASS**
+### 18.2. Packaged Backend (`release\win-unpacked\resources\app\dist\server.cjs` via `MYRAA.exe` `ELECTRON_RUN_AS_NODE=1`) â€” **PASS**
 Executed on Windows 11 x64 (`127.0.0.1:13000`, `NODE_ENV=production`):
 - `GET /api/health` -> **`200 OK`** (`service: "myraa-backend"`, `environment: "production"`).
 - `GET /api/diagnostics/metrics` (unauthenticated) -> **`401`** (FIX-13 / FIX-06).
 - `GET /api/logs/errors` (unauthenticated) -> **`401`** (FIX-13 / FIX-06).
 - `GET /api/remote/session` (unauthenticated) -> **`401`** (FIX-06).
 
-### 18.3. Full Electron GUI App & Interactive NSIS Install/Uninstall — **NOT VERIFIED**
+### 18.3. Full Electron GUI App & Interactive NSIS Install/Uninstall â€” **NOT VERIFIED**
 - When launching `release\win-unpacked\MYRAA.exe` in non-interactive headless agent automation (`Start-Process`), the process created `lockfile` in `MYRAA_USER_DATA_DIR` but `app.whenReady()` did not progress to `bootstrap()` within the headless timeout. Therefore, interactive Chromium GUI rendering, interactive NSIS installer wizard (`MYRAA-Setup-1.0.0.exe`) / uninstaller execution, and live UI BrowserWindow IPC/BrowserAgent clicks remain **NOT VERIFIED** pending interactive desktop sign-off.
 
 ---

@@ -1,6 +1,6 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-05 (SEC-05)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-05 (SEC-05)
 
-**Vulnerability Target:** SEC-05 — Web Proxy / Remote HTML Execution / CSP & X-Frame-Options Stripping  
+**Vulnerability Target:** SEC-05 â€” Web Proxy / Remote HTML Execution / CSP & X-Frame-Options Stripping  
 **Component:** Web Proxy Subsystem (`backend/gateway/HttpGateway.ts`), UI Browser Component (`frontend/components/BrowserAgent.tsx`), Holographic Projector (`frontend/components/HolographicProjector.tsx`), Electron Main (`electron/main.cjs`)  
 **Remediation Date:** 2026-11-27  
 **Remediation Status:** **IMPLEMENTED & VERIFIED** (Automated Test Suites Passed; Packaged Production Electron Verification Pending User Manual Test)
@@ -11,7 +11,7 @@
 
 ### Root Cause Analysis
 The original Strix security audit identified that `/api/web-proxy` fetched arbitrary external websites and returned their raw HTML and JavaScript directly under Myraa's local backend origin (`http://127.0.0.1:<PORT>`). Specifically:
-1. **Security Header Stripping:** In `backend/gateway/HttpGateway.ts` (lines 4156–4159), the server explicitly executed `res.removeHeader("Content-Security-Policy")` and `res.removeHeader("X-Frame-Options")`, completely removing remote websites' security policies.
+1. **Security Header Stripping:** In `backend/gateway/HttpGateway.ts` (lines 4156â€“4159), the server explicitly executed `res.removeHeader("Content-Security-Policy")` and `res.removeHeader("X-Frame-Options")`, completely removing remote websites' security policies.
 2. **Missing Isolating CSP:** The proxy returned remote HTML without setting an isolating Content-Security-Policy `sandbox` directive, allowing remote scripts to execute with same-origin privileges under Myraa's origin.
 3. **Unsandboxed Iframe:** In `frontend/components/BrowserAgent.tsx` (line 1858), the `<iframe src="/api/web-proxy?url=...">` element lacked a `sandbox` attribute. As a consequence, remote JavaScript had full synchronous DOM access to `window.parent` (accessing parent `document`, `localStorage`, `sessionStorage`, cookies, React states, and the `window.myraa` Electron bridge).
 4. **PostMessage Target Origin Wildcard:** Injected navigation script dispatched click events to the parent window with a wildcard target origin: `window.parent.postMessage({ type: 'NAVIGATE', url: resolvedUrl }, '*')`, and the parent listener failed to verify `event.source` or validate URLs against loopback/internal hosts.
@@ -28,7 +28,7 @@ The original Strix security audit identified that `/api/web-proxy` fetched arbit
 | [frontend/components/BrowserAgent.tsx](file:///d:/SORA%20AI/Sora%20AI/frontend/components/BrowserAgent.tsx) | Added `sandbox="allow-scripts allow-forms allow-popups"` to the viewer iframe (strictly omitting `allow-same-origin` and `allow-top-navigation`). Hardened `handleNavigationMessage` to verify `event.source === iframeRef.current.contentWindow`, require `http:`/`https:`, and reject loopback/private hosts. |
 | [frontend/components/HolographicProjector.tsx](file:///d:/SORA%20AI/Sora%20AI/frontend/components/HolographicProjector.tsx) | Removed `allow-same-origin` from iframe sandbox to eliminate origin privilege escalation in preview frames. |
 | [electron/main.cjs](file:///d:/SORA%20AI/Sora%20AI/electron/main.cjs) | Added `will-navigate` guard preventing top-level application redirection, `will-frame-navigate` guard blocking unauthorized `file:` scheme escapes, and updated `setWindowOpenHandler` to deny popups targeting internal `/api/` endpoints. |
-| [tests/integration/fix05_web_proxy_security.test.ts](file:///d:/SORA%20AI/Sora%20AI/tests/integration/fix05_web_proxy_security.test.ts) | **NEW:** 14 automated integration tests for URL validation, SSRF/loopback rejection, remote CSP preservation, sandbox CSP enforcement, asset serving, cookie isolation, and postMessage target origin verification. |
+| [tests/fix/fix05_web_proxy_security.test.ts](file:///d:/SORA%20AI/Sora%20AI/tests/fix/fix05_web_proxy_security.test.ts) | **NEW:** 14 automated integration tests for URL validation, SSRF/loopback rejection, remote CSP preservation, sandbox CSP enforcement, asset serving, cookie isolation, and postMessage target origin verification. |
 
 ---
 
@@ -61,7 +61,7 @@ The original Strix security audit identified that `/api/web-proxy` fetched arbit
 
 ## 5. Tests Added
 
-A comprehensive automated test suite was added in [tests/integration/fix05_web_proxy_security.test.ts](file:///d:/SORA%20AI/Sora%20AI/tests/integration/fix05_web_proxy_security.test.ts):
+A comprehensive automated test suite was added in [tests/fix/fix05_web_proxy_security.test.ts](file:///d:/SORA%20AI/Sora%20AI/tests/fix/fix05_web_proxy_security.test.ts):
 1. `rejects missing url parameter with 400 Bad Request`
 2. `rejects javascript: scheme with 400 Bad Request`
 3. `rejects data: scheme with 400 Bad Request`
@@ -83,7 +83,7 @@ A comprehensive automated test suite was added in [tests/integration/fix05_web_p
 
 ### Vitest Test Suite Execution
 ```powershell
-npx vitest run tests/integration/fix05_web_proxy_security.test.ts
+npx vitest run tests/fix/fix05_web_proxy_security.test.ts
 ```
 **Exit Code:** `0`  
 **Result:** **14 passed, 0 failed** (100% pass rate)
@@ -103,11 +103,11 @@ All previous security fixes and core application regression suites were executed
 ### Vitest Suites (FIX-01 to FIX-05 + Core Integration)
 ```powershell
 npx vitest run \
-  tests/integration/fix01_taskmanager_auth.test.ts \
-  tests/integration/fix02_settings_security.test.ts \
-  tests/integration/fix03_electron_ipc_security.test.ts \
-  tests/integration/fix04_filesystem_policy.test.ts \
-  tests/integration/fix05_web_proxy_security.test.ts \
+  tests/fix/fix01_taskmanager_auth.test.ts \
+  tests/fix/fix02_settings_security.test.ts \
+  tests/fix/fix03_electron_ipc_security.test.ts \
+  tests/fix/fix04_filesystem_policy.test.ts \
+  tests/fix/fix05_web_proxy_security.test.ts \
   tests/integration/app_launch_and_speech_completeness.test.ts \
   tests/integration/code_modification_permission_verification.test.ts
 ```
@@ -124,8 +124,8 @@ npx vitest run \
 ### Pytest Suites (Python Desktop Agent)
 ```powershell
 python -m pytest \
-  tests/test_fix01_desktop_security.py \
-  tests/test_fix04_filesystem_security.py \
+  tests/fix/test_fix01_desktop_security.py \
+  tests/fix/test_fix04_filesystem_security.py \
   tests/test_desktop_agent_app_resolution.py -v
 ```
 **Exit Code:** `0`  

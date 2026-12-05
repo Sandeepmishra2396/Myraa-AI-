@@ -1,6 +1,6 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-12 (SEC-14)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-12 (SEC-14)
 
-**Target Finding:** SEC-14 — In-Memory-Only Session Management and Session Lifecycle Security  
+**Target Finding:** SEC-14 â€” In-Memory-Only Session Management and Session Lifecycle Security  
 **Severity:** High  
 **Status:** **REMEDIATED & VERIFIED**  
 **Date:** November 27, 2026  
@@ -74,7 +74,7 @@ During the audit and remediation phase, the following core session and authentic
    - Updated UX `action === "logout"` to revoke server-side session in `IdentityAuthManager`.
 5. **`backend/security/AndroidSecurityManager.ts`**
    - Updated `terminateSession` to check and revoke sessions directly in `IdentityAuthManager` even if WebSocket is disconnected.
-6. **`tests/integration/fix12_session_lifecycle_security.test.ts`**
+6. **`tests/fix/fix12_session_lifecycle_security.test.ts`**
    - Created dedicated 15-test integration suite verifying all SEC-14 requirements.
 
 ---
@@ -154,29 +154,29 @@ Added `POST /api/auth/logout` and `POST /api/remote/logout` in `HttpGateway.ts`:
 
 ```
 BEFORE FIX-12:
-  Create Session ──► Stored in memory Map
-                           │
-  Operator Revokes ──► Marked revoked in memory only
-                           │
-  Server Restarts ──► Memory cleared; tombstone lost
-                           │
-  Client sends token ─► Re-hydrated as revoked: false (VULNERABILITY: RESURRECTION)
+  Create Session â”€â”€â–º Stored in memory Map
+                           â”‚
+  Operator Revokes â”€â”€â–º Marked revoked in memory only
+                           â”‚
+  Server Restarts â”€â”€â–º Memory cleared; tombstone lost
+                           â”‚
+  Client sends token â”€â–º Re-hydrated as revoked: false (VULNERABILITY: RESURRECTION)
 
 AFTER FIX-12:
-  Create Session ──► Stored in memory with idle/max-lifetime boundaries
-                           │
-  Operator Revokes ──► Marked revoked + Tombstone written to disk (auth_revocations.json)
-                           │
-  Server Restarts ──► Memory cleared; persistent tombstones reloaded from disk
-                           │
-  Client sends token ─► Checked against tombstones ──► REJECTED (SESSION_REVOKED)
+  Create Session â”€â”€â–º Stored in memory with idle/max-lifetime boundaries
+                           â”‚
+  Operator Revokes â”€â”€â–º Marked revoked + Tombstone written to disk (auth_revocations.json)
+                           â”‚
+  Server Restarts â”€â”€â–º Memory cleared; persistent tombstones reloaded from disk
+                           â”‚
+  Client sends token â”€â–º Checked against tombstones â”€â”€â–º REJECTED (SESSION_REVOKED)
 ```
 
 ---
 
 ## 8. Dedicated Test Cases & Actual Results
 
-Test Suite: `tests/integration/fix12_session_lifecycle_security.test.ts`
+Test Suite: `tests/fix/fix12_session_lifecycle_security.test.ts`
 
 | Test # | Test Case Description | Result |
 |---|---|---|
@@ -198,7 +198,7 @@ Test Suite: `tests/integration/fix12_session_lifecycle_security.test.ts`
 
 **Vitest Execution Result:**
 ```
-✓ tests/integration/fix12_session_lifecycle_security.test.ts (15 tests) 494ms
+âœ“ tests/fix/fix12_session_lifecycle_security.test.ts (15 tests) 494ms
 Test Files: 1 passed (1)
 Tests: 15 passed (15)
 ```
@@ -230,7 +230,7 @@ To verify complete backward compatibility and zero regressions across all securi
 - **Duration:** 12.37s
 
 **Python Desktop Agent Security Suite:**
-- `python -m pytest tests/test_fix01_desktop_security.py tests/test_fix04_filesystem_security.py`: **19/19 tests passed**.
+- `python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py`: **19/19 tests passed**.
 
 **TypeScript & Production Build Verification:**
 - `npx tsc --noEmit`: **0 errors**.

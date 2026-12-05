@@ -1,4 +1,4 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-14 (SEC-16)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-14 (SEC-16)
 
 ## 1. FINDING AND SEVERITY
 
@@ -34,12 +34,12 @@ LLM-backed tool invocations and agent execution routes lacked centralized server
 
 ## 4. FILES MODIFIED / CREATED
 
-- **Created:** `backend/security/LlmToolRateLimiter.ts` — Centralized sliding-window, burst, concurrency, and rapid-retry loop rate limiter.
-- **Modified:** `backend/security/index.ts` — Exported `LlmToolRateLimiter.ts`.
-- **Modified:** `backend/tools/ToolOrchestrator.ts` — Enforced `llmToolRateLimiter.acquire(...)` and `try/finally` lease release in `dispatch(...)`.
-- **Modified:** `backend/gateway/HttpGateway.ts` — Added `requireLlmRateLimit` middleware and applied it to all 14 LLM-backed and tool-execution REST routes.
-- **Created:** `tests/integration/fix14_llm_tool_rate_limit_security.test.ts` — Dedicated 11-test integration suite for SEC-16.
-- **Created:** `FIX-14-SEC-16-REPORT.md` — Remediation report.
+- **Created:** `backend/security/LlmToolRateLimiter.ts` â€” Centralized sliding-window, burst, concurrency, and rapid-retry loop rate limiter.
+- **Modified:** `backend/security/index.ts` â€” Exported `LlmToolRateLimiter.ts`.
+- **Modified:** `backend/tools/ToolOrchestrator.ts` â€” Enforced `llmToolRateLimiter.acquire(...)` and `try/finally` lease release in `dispatch(...)`.
+- **Modified:** `backend/gateway/HttpGateway.ts` â€” Added `requireLlmRateLimit` middleware and applied it to all 14 LLM-backed and tool-execution REST routes.
+- **Created:** `tests/fix/fix14_llm_tool_rate_limit_security.test.ts` â€” Dedicated 11-test integration suite for SEC-16.
+- **Created:** `FIX-14-SEC-16-REPORT.md` â€” Remediation report.
 
 ---
 
@@ -101,7 +101,7 @@ Before FIX-14:
 
 ## 8. DEDICATED TESTS AND RESULTS
 
-- **Test File:** `tests/integration/fix14_llm_tool_rate_limit_security.test.ts`
+- **Test File:** `tests/fix/fix14_llm_tool_rate_limit_security.test.ts`
 - **Result:** **11 / 11 Passed (100%)**
 - **Verified Behaviors:**
   - Legitimate requests within quota succeed and decrement remaining allowance.

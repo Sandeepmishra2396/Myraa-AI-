@@ -1,6 +1,6 @@
-# MYRAA SECURITY REMEDIATION REPORT — FIX-10 (SEC-12)
+# MYRAA SECURITY REMEDIATION REPORT â€” FIX-10 (SEC-12)
 
-**Target Finding:** SEC-12 — Vulnerable npm Dependencies and Supply-Chain Risk  
+**Target Finding:** SEC-12 â€” Vulnerable npm Dependencies and Supply-Chain Risk  
 **Severity:** Critical / High / Moderate / Low  
 **Status:** **REMEDIATED & VERIFIED (0 Vulnerabilities Remaining)**  
 **Date:** November 27, 2026  
@@ -185,11 +185,11 @@ $ npm run build
 > vite build && esbuild backend/server.ts --bundle --platform=node --format=cjs --external:vite --outfile=dist/server.cjs
 
 vite v6.4.6 building for production...
-✓ 2116 modules transformed.
-dist/index.html                     0.51 kB │ gzip:   0.31 kB
-dist/assets/index-BHLc_t4B.css    243.93 kB │ gzip:  27.51 kB
-dist/assets/index-UA8Xckff.js   1,680.46 kB │ gzip: 429.99 kB
-✓ built in 7.33s
+âœ“ 2116 modules transformed.
+dist/index.html                     0.51 kB â”‚ gzip:   0.31 kB
+dist/assets/index-BHLc_t4B.css    243.93 kB â”‚ gzip:  27.51 kB
+dist/assets/index-UA8Xckff.js   1,680.46 kB â”‚ gzip: 429.99 kB
+âœ“ built in 7.33s
 dist\server.cjs  6.1mb
 Done in 1340ms
 Exit code: 0
@@ -200,15 +200,15 @@ Executed all 9 Vitest integration test suites to confirm zero regressions:
 
 | Test File | Target | Tests Passed | Status |
 |---|---|---|---|
-| `tests/integration/fix01_taskmanager_auth.test.ts` | FIX-01 (SEC-01) Desktop Agent Bearer Auth | 2 / 2 | **PASS** |
-| `tests/integration/fix02_settings_security.test.ts` | FIX-02 (SEC-06/07) Settings Redaction & Passcode | 15 / 15 | **PASS** |
-| `tests/integration/fix03_electron_ipc_security.test.ts` | FIX-03 (SEC-04) Privileged Electron IPC Gate | 20 / 20 | **PASS** |
-| `tests/integration/fix04_filesystem_policy.test.ts` | FIX-04 (SEC-03) Filesystem Safe Roots & Traversal | 12 / 12 | **PASS** |
-| `tests/integration/fix05_web_proxy_security.test.ts` | FIX-05 (SEC-05) Web Proxy CSP & Anti-Framing | 14 / 14 | **PASS** |
-| `tests/integration/fix06_loopback_auth_security.test.ts` | FIX-06 (SEC-08) Loopback Privilege Escalation | 14 / 14 | **PASS** |
-| `tests/integration/fix07_coding_approval_security.test.ts`| FIX-07 (SEC-09) Coding Apply Cryptographic Token | 13 / 13 | **PASS** |
-| `tests/integration/fix08_account_auth_security.test.ts` | FIX-08 (SEC-10) Account Mutation & Admin Abuse | 19 / 19 | **PASS** |
-| `tests/integration/fix09_token_storage_security.test.ts` | FIX-09 (SEC-11) HttpOnly Cookies & Memory Store | 13 / 13 | **PASS** |
+| `tests/fix/fix01_taskmanager_auth.test.ts` | FIX-01 (SEC-01) Desktop Agent Bearer Auth | 2 / 2 | **PASS** |
+| `tests/fix/fix02_settings_security.test.ts` | FIX-02 (SEC-06/07) Settings Redaction & Passcode | 15 / 15 | **PASS** |
+| `tests/fix/fix03_electron_ipc_security.test.ts` | FIX-03 (SEC-04) Privileged Electron IPC Gate | 20 / 20 | **PASS** |
+| `tests/fix/fix04_filesystem_policy.test.ts` | FIX-04 (SEC-03) Filesystem Safe Roots & Traversal | 12 / 12 | **PASS** |
+| `tests/fix/fix05_web_proxy_security.test.ts` | FIX-05 (SEC-05) Web Proxy CSP & Anti-Framing | 14 / 14 | **PASS** |
+| `tests/fix/fix06_loopback_auth_security.test.ts` | FIX-06 (SEC-08) Loopback Privilege Escalation | 14 / 14 | **PASS** |
+| `tests/fix/fix07_coding_approval_security.test.ts`| FIX-07 (SEC-09) Coding Apply Cryptographic Token | 13 / 13 | **PASS** |
+| `tests/fix/fix08_account_auth_security.test.ts` | FIX-08 (SEC-10) Account Mutation & Admin Abuse | 19 / 19 | **PASS** |
+| `tests/fix/fix09_token_storage_security.test.ts` | FIX-09 (SEC-11) HttpOnly Cookies & Memory Store | 13 / 13 | **PASS** |
 
 **Vitest Total:** **122 / 122 tests passed (100%, 0 failed, exit code 0)**.
 

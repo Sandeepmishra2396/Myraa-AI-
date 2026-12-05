@@ -12,9 +12,9 @@ This report documents the final security verification of **MYRAA (`v1.0.0`)** fo
 
 While **all source-code security regression suites** (181/181 Vitest tests, 22/22 Python pytest tests), TypeScript compilation, Vite/esbuild production bundling, and `npm audit` (0 vulnerabilities) **PASSED**, the **packaged Windows application verification FAILED** with two critical packaging defects and one release-audit failure:
 
-1. **Packaged Startup Failure (`FAIL` — High):** `electron-builder.yml` does not include `electron/IpcSecurityGate.cjs` in its `files:` manifest. As a result, `release/win-unpacked/resources/app/electron/main.cjs` crashes on startup with `Error: Cannot find module './IpcSecurityGate.cjs'`.
-2. **Stale Pre-Remediation Desktop Agent Binary (`FAIL` — High):** The bundled PyInstaller binary `agent_dist/myraa-agent/myraa-agent.exe` (`LastWriteTime: 28-09-2026 09:47:41`) predates FIX-01, FIX-04, and FIX-13, meaning the packaged Windows release does not contain the Python desktop agent security controls. `PyInstaller` is not currently installed in the Python 3.14 environment to rebuild it.
-3. **Release Hardening Audit Failure (`FAIL` — Medium):** `npm run build:windows` exited with code `1` during `verifyWindowsRelease.cjs` because `frontend/components/BrowserAgent.tsx:1045` includes a `"http://localhost:3000"` SSR fallback string that was compiled into `dist/assets/index-CdGeHUJq.js`.
+1. **Packaged Startup Failure (`FAIL` â€” High):** `electron-builder.yml` does not include `electron/IpcSecurityGate.cjs` in its `files:` manifest. As a result, `release/win-unpacked/resources/app/electron/main.cjs` crashes on startup with `Error: Cannot find module './IpcSecurityGate.cjs'`.
+2. **Stale Pre-Remediation Desktop Agent Binary (`FAIL` â€” High):** The bundled PyInstaller binary `agent_dist/myraa-agent/myraa-agent.exe` (`LastWriteTime: 28-09-2026 09:47:41`) predates FIX-01, FIX-04, and FIX-13, meaning the packaged Windows release does not contain the Python desktop agent security controls. `PyInstaller` is not currently installed in the Python 3.14 environment to rebuild it.
+3. **Release Hardening Audit Failure (`FAIL` â€” Medium):** `npm run build:windows` exited with code `1` during `verifyWindowsRelease.cjs` because `frontend/components/BrowserAgent.tsx:1045` includes a `"http://localhost:3000"` SSR fallback string that was compiled into `dist/assets/index-CdGeHUJq.js`.
 4. **Automated Strix CLI Re-Audit (`NOT VERIFIED`):** Strix CLI `1.7.1` in WSL2 Ubuntu was invoked against the workspace, but could not complete a scan due to Groq API provider constraints (`model_not_found` for `llama-3.3-70b-versatile`, `400 invalid JSON schema for tool list_mcps` on `openai/gpt-oss-120b`, and `413 ITPM 7000 limit` on `qwen/qwen3.8-27b`).
 
 Per verification rules, **no source or packaging files were modified during this verification**.
@@ -52,7 +52,7 @@ Per verification rules, **no source or packaging files were modified during this
   1. `groq/llama-3.3-70b-versatile`: Failed with `litellm.NotFoundError: GroqException - model_not_found`.
   2. `groq/openai/gpt-oss-120b`: Failed with `litellm.BadRequestError: invalid JSON schema for tool list_mcps, tools[33].function.parameters: 'required' present but 'properties' is missing`.
   3. `groq/qwen/qwen3.8-27b`: Failed with `litellm.RateLimitError: 413 Request Entity Too Large (ITPM Limit 7000, Requested 62699)`.
-- **Note:** `0 Vulnerabilities` printed by Strix's terminal summary on the aborted `qwen/qwen3.8-27b` run (`Cost $0.0000 · Tokens 0`) is **not** a valid scan pass and is explicitly recorded as **NOT VERIFIED**.
+- **Note:** `0 Vulnerabilities` printed by Strix's terminal summary on the aborted `qwen/qwen3.8-27b` run (`Cost $0.0000 Â· Tokens 0`) is **not** a valid scan pass and is explicitly recorded as **NOT VERIFIED**.
 
 ---
 
@@ -81,17 +81,17 @@ Per verification rules, **no source or packaging files were modified during this
 
 ## 6. NEW FINDINGS (DISCOVERED DURING VERIFICATION)
 
-### Finding 1: `electron-builder.yml` Omits `electron/IpcSecurityGate.cjs` (CRITICAL / HIGH — Packaging Regression from FIX-03)
-- **Affected File:** `electron-builder.yml` (lines 16–38), `electron/main.cjs:29`
+### Finding 1: `electron-builder.yml` Omits `electron/IpcSecurityGate.cjs` (CRITICAL / HIGH â€” Packaging Regression from FIX-03)
+- **Affected File:** `electron-builder.yml` (lines 16â€“38), `electron/main.cjs:29`
 - **Evidence:** `Test-Path "release/win-unpacked/resources/app/electron/IpcSecurityGate.cjs"` returned `False`. Running `node -e "require('./release/win-unpacked/resources/app/electron/main.cjs')"` threw `Error: Cannot find module './IpcSecurityGate.cjs'`.
 - **Realistic Impact:** The packaged Windows application (`MYRAA.exe`, `MYRAA-Setup-1.0.0.exe`, `MYRAA-Portable-1.0.0.exe`) cannot start at all.
 
 ### Finding 2: Packaged Desktop Agent Binary (`myraa-agent.exe`) Is Stale & Pre-Remediation (HIGH)
-- **Affected Files:** `agent_dist/myraa-agent/myraa-agent.exe`, `electron-builder.yml` (lines 41–48)
+- **Affected Files:** `agent_dist/myraa-agent/myraa-agent.exe`, `electron-builder.yml` (lines 41â€“48)
 - **Evidence:** `agent_dist/myraa-agent/myraa-agent.exe` has `LastWriteTime: 28-09-2026 09:47:41` (predating FIX-01, FIX-04, and FIX-13). `python -m PyInstaller --version` failed with `No module named PyInstaller`.
 - **Realistic Impact:** Packaged Windows builds ship an unauthenticated desktop agent binary missing `SORA_AGENT_TOKEN` enforcement (FIX-01), filesystem root restrictions (FIX-04), and diagnostic sanitization (FIX-13).
 
-### Finding 3: Production Renderer Bundle Contains `http://localhost:3000` Fallback (MEDIUM — Release Audit Failure from FIX-11)
+### Finding 3: Production Renderer Bundle Contains `http://localhost:3000` Fallback (MEDIUM â€” Release Audit Failure from FIX-11)
 - **Affected File:** `frontend/components/BrowserAgent.tsx:1045`, `electron/scripts/verifyWindowsRelease.cjs:374`
 - **Evidence:** `npm run build:windows` failed with exit code `1`: `Development localhost:3000 URL found in renderer bundle: dist/assets/index-CdGeHUJq.js`.
 - **Realistic Impact:** Fails the automated Windows release hardening gate (`verifyWindowsRelease.cjs`).
@@ -102,11 +102,11 @@ Per verification rules, **no source or packaging files were modified during this
 
 - **Status:** **PASS**
 - **Vitest Consolidated Security Suite:**
-  - Command: `npx vitest run tests/integration/fix01_taskmanager_auth.test.ts tests/integration/fix02_settings_security.test.ts tests/integration/fix03_electron_ipc_security.test.ts tests/integration/fix04_filesystem_policy.test.ts tests/integration/fix05_web_proxy_security.test.ts tests/integration/fix06_loopback_auth_security.test.ts tests/integration/fix07_coding_approval_security.test.ts tests/integration/fix08_account_auth_security.test.ts tests/integration/fix09_token_storage_security.test.ts tests/integration/fix11_postmessage_security.test.ts tests/integration/fix12_session_lifecycle_security.test.ts tests/integration/fix13_diagnostics_security.test.ts tests/integration/fix14_llm_tool_rate_limit_security.test.ts`
+  - Command: `npx vitest run tests/fix/fix01_taskmanager_auth.test.ts tests/fix/fix02_settings_security.test.ts tests/fix/fix03_electron_ipc_security.test.ts tests/fix/fix04_filesystem_policy.test.ts tests/fix/fix05_web_proxy_security.test.ts tests/fix/fix06_loopback_auth_security.test.ts tests/fix/fix07_coding_approval_security.test.ts tests/fix/fix08_account_auth_security.test.ts tests/fix/fix09_token_storage_security.test.ts tests/fix/fix11_postmessage_security.test.ts tests/fix/fix12_session_lifecycle_security.test.ts tests/fix/fix13_diagnostics_security.test.ts tests/fix/fix14_llm_tool_rate_limit_security.test.ts`
   - Exit Code: `0`
   - Result: **13 / 13 test files passed, 181 / 181 tests passed, 0 failed, 0 skipped**.
 - **Python Desktop-Agent Security Suite:**
-  - Command: `$env:PYTHONPATH="."; python -m pytest tests/test_fix01_desktop_security.py tests/test_fix04_filesystem_security.py tests/test_fix13_desktop_diagnostics.py`
+  - Command: `$env:PYTHONPATH="."; python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py`
   - Exit Code: `0`
   - Result: **22 / 22 tests passed, 0 failed, 0 skipped**.
 
@@ -143,7 +143,7 @@ Per verification rules, **no source or packaging files were modified during this
 - **Build Command:** `npm run build:windows` (`npm run dist` -> `electron-builder --win nsis portable`)
 - **Exit Code:** `1` *(failed in `afterAllArtifactBuild` / `verifyWindowsRelease.cjs`)*
 - **Windows Environment:** Windows (`os=10.0.26300`, x64)
-- **Build Timestamp:** `2026-11-27 15:33–15:37`
+- **Build Timestamp:** `2026-11-27 15:33â€“15:37`
 - **Code Signing Status:** **NOT CONFIGURED** (`MYRAA_REQUIRE_WINDOWS_SIGNING=false` -> `UNSIGNED DEVELOPMENT BUILD`)
 
 ---
@@ -159,8 +159,8 @@ Per verification rules, **no source or packaging files were modified during this
 | `release\win-unpacked\MYRAA.exe` | Unpacked Electron EXE | `239,036,928` | `A4E90AB6730B01B8EB9C7F3D7DD76ADB58F230EA530E5904DC661A05670BC4BD` | Electron `43.8.13`, missing `IpcSecurityGate.cjs` |
 | `release\win-unpacked\resources\agent\myraa-agent.exe` | PyInstaller Frozen EXE | `14,515,534` | `50DC9BC2691B3E881B9C405C24F6F6576775BDCAFA4E2D4D1C95F4DA1BD232DA` | Copied from stale `28-09-2026` `agent_dist` |
 
-- **Bloat / Secrets Scan (`release/win-unpacked/resources/app`):** `PASS` — Zero `.map`, `.env`, `*secret*`, or `*backup*` files found.
-- **Electron `BrowserWindow` Security (`electron/main.cjs`):** `PASS` — `contextIsolation: true`, `nodeIntegration: false`, explicit `preload.cjs`.
+- **Bloat / Secrets Scan (`release/win-unpacked/resources/app`):** `PASS` â€” Zero `.map`, `.env`, `*secret*`, or `*backup*` files found.
+- **Electron `BrowserWindow` Security (`electron/main.cjs`):** `PASS` â€” `contextIsolation: true`, `nodeIntegration: false`, explicit `preload.cjs`.
 
 ---
 
@@ -169,11 +169,11 @@ Per verification rules, **no source or packaging files were modified during this
 - **Startup / Launch:** **FAIL** (`release/win-unpacked/resources/app/electron/main.cjs` fails to resolve `./IpcSecurityGate.cjs`).
 - **Installation & Uninstall:** **NOT VERIFIED** (blocked by failed release audit & broken `IpcSecurityGate.cjs` packaging).
 
-## 14–19. PACKAGED RUNTIME SUBSYSTEM VERIFICATION
+## 14â€“19. PACKAGED RUNTIME SUBSYSTEM VERIFICATION
 
 - **14. Authentication and Authorization (Packaged):** **NOT VERIFIED** *(blocked by Finding 1)*
 - **15. Desktop-Agent and IPC Verification (Packaged):** **FAIL** *(blocked by Finding 1 & Finding 2)*
-- **16. Filesystem and Shell Security (Packaged):** **FAIL** *(blocked by Finding 2 — stale `myraa-agent.exe`)*
+- **16. Filesystem and Shell Security (Packaged):** **FAIL** *(blocked by Finding 2 â€” stale `myraa-agent.exe`)*
 - **17. Proxy and Browser Security (Packaged):** **NOT VERIFIED** *(blocked by Finding 1 & Finding 3)*
 - **18. Session and Revocation (Packaged):** **NOT VERIFIED** *(blocked by Finding 1)*
 - **19. Rate-Limiting Verification (Packaged):** **NOT VERIFIED** *(blocked by Finding 1)*
@@ -203,4 +203,4 @@ Per verification rules, **no source or packaging files were modified during this
 **FINAL VERDICT: FAIL (Packaged Release Not Ready)**
 
 - **Source-Code Security Baseline (FIX-01..FIX-14):** **PASS** (181/181 Vitest + 22/22 Pytest + 0 TS errors + 0 `npm audit` vulnerabilities).
-- **Packaged Windows Application Baseline:** **FAIL** — Must resolve Findings 1, 2, and 3 (authorized as a follow-up packaging fix) and re-verify the installed Windows package before declaring the security baseline complete.
+- **Packaged Windows Application Baseline:** **FAIL** â€” Must resolve Findings 1, 2, and 3 (authorized as a follow-up packaging fix) and re-verify the installed Windows package before declaring the security baseline complete.
