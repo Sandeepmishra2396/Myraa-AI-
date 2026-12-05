@@ -99,6 +99,7 @@ function getStoredRemoteAuthHeaders(): Record<string, string> {
 export default function App() {
   const [state, setState] = useState<LiveState>("disconnected");
   const [showControlHub, setShowControlHub] = useState<boolean>(false);
+  const [showCloudPairing, setShowCloudPairing] = useState<boolean>(false);
 
   const isRemoteHost =
     typeof window !== "undefined" &&
@@ -129,6 +130,12 @@ export default function App() {
   const [operatorToken, setOperatorToken] = useState<string>(() => {
     return getAccessToken() || "";
   });
+
+  const ensureRemotePaired = (): boolean => {
+    if (!isRemoteHost || remoteSession) return true;
+    setShowCloudPairing(true);
+    return false;
+  };
 
   // Ensure valid desktop operator session or remote session
   useEffect(() => {
@@ -951,6 +958,9 @@ export default function App() {
         clearSessionMetadata();
         setRemoteSession(null);
         setReconnectStatus(null);
+        if (isRemoteHost) {
+          setShowCloudPairing(true);
+        }
       },
       onStateChange: (newState) => {
         setState(newState);
@@ -1246,6 +1256,7 @@ export default function App() {
     if (!sessionRef.current) return;
 
     if (state === "disconnected") {
+      if (!ensureRemotePaired()) return;
       await sessionRef.current.connect();
     } else {
       sessionRef.current.disconnect();
@@ -2042,6 +2053,17 @@ export default function App() {
 
         {/* Nav / Tools: Security Center, Settings */}
         <div className="flex items-center gap-2 sm:gap-2.5">
+          {isRemoteHost && !remoteSession && (
+            <button
+              onClick={() => setShowCloudPairing(true)}
+              className="neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono border border-indigo-400/50 text-indigo-600 dark:text-indigo-300 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition cursor-pointer"
+              title="Pair Cloud Instance"
+              data-testid="open-cloud-pairing-btn"
+            >
+              <Globe size={13} />
+              <span className="hidden xs:inline">Pair Cloud</span>
+            </button>
+          )}
           <RuntimeStatusIndicator />
           {/* 8. Security Indicator & Security Center Popover */}
           <div className="relative">
@@ -2207,7 +2229,9 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setShowSettings(!showSettings)}
+            onClick={() => {
+              if (ensureRemotePaired()) setShowSettings(!showSettings);
+            }}
             className={`neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer ${
               showSettings
                 ? "border-[#00F0FF]/60 text-[#00F0FF] bg-[#111722]"
@@ -2287,7 +2311,9 @@ export default function App() {
 
                   {/* 2. CHAT */}
                   <button
-                    onClick={() => setShowChat(!showChat)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowChat(!showChat);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showChat
                         ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/50 text-slate-900 dark:text-[#F4F7FB]"
@@ -2304,7 +2330,9 @@ export default function App() {
 
                   {/* 3. MEMORY */}
                   <button
-                    onClick={() => setShowMemoryDashboard(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowMemoryDashboard(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showMemoryDashboard ? "bg-purple-50 dark:bg-[#111722] border border-purple-400/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2319,7 +2347,9 @@ export default function App() {
 
                   {/* 4. PROJECTS */}
                   <button
-                    onClick={() => setShowProjectsDashboard(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowProjectsDashboard(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showProjectsDashboard ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2334,7 +2364,9 @@ export default function App() {
 
                   {/* 5. RESEARCH */}
                   <button
-                    onClick={() => setShowResearchWorkspace(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowResearchWorkspace(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showResearchWorkspace ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2350,7 +2382,9 @@ export default function App() {
                   {/* 6. VISION */}
                   <button
                     data-testid="nav-vision-btn"
-                    onClick={() => setShowVisionModal(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowVisionModal(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       continuousScreenEnabled || isScreenSharing
                         ? "bg-emerald-50 dark:bg-[#111722] border border-emerald-500/40 text-slate-900 dark:text-[#F4F7FB]"
@@ -2367,7 +2401,9 @@ export default function App() {
                   {/* 7. AGENTS */}
                   <button
                     data-testid="nav-agents-btn"
-                    onClick={() => setShowAgentWorkspace(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowAgentWorkspace(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showAgentWorkspace ? "bg-purple-50 dark:bg-[#111722] border border-[#8B5CF6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2382,7 +2418,9 @@ export default function App() {
                   {/* 8. CONTROL */}
                   <button
                     data-testid="nav-control-btn"
-                    onClick={() => setShowControlHub(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowControlHub(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showControlHub ? "bg-amber-50 dark:bg-[#111722] border border-amber-500/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2396,7 +2434,9 @@ export default function App() {
 
                   {/* 9. SETTINGS */}
                   <button
-                    onClick={() => setShowSettings(true)}
+                    onClick={() => {
+                      if (ensureRemotePaired()) setShowSettings(true);
+                    }}
                     className={`w-full px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
                       showSettings ? "bg-purple-50 dark:bg-[#111722] border border-[#8B5CF6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
                     }`}
@@ -2823,7 +2863,9 @@ export default function App() {
               </button>
 
               <button
-                onClick={() => syncLiveContext(true)}
+                onClick={() => {
+                  if (ensureRemotePaired()) syncLiveContext(true);
+                }}
                 disabled={isContextRefreshing}
                 className="flex-1 min-w-[92px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-[#0284C7]/40 dark:border-[#3B82F6]/50 bg-sky-50/80 dark:bg-[#0F2942]/80 text-[#0284C7] dark:text-[#60A5FA] hover:bg-sky-100 dark:hover:bg-[#173657] transition cursor-pointer disabled:opacity-60"
                 data-testid="refresh-context-btn"
@@ -3022,7 +3064,9 @@ export default function App() {
           {/* Left: Chat Prompt Toggle */}
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setShowChat(!showChat)}
+              onClick={() => {
+                if (ensureRemotePaired()) setShowChat(!showChat);
+              }}
               className={`p-2 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 showChat
                   ? "bg-[#0284C7]/15 border border-[#0284C7]/60 text-[#0284C7] dark:bg-[#111722] dark:border-[#00F0FF]/50 dark:text-[#00F0FF]"
@@ -3106,7 +3150,9 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 border-l border-slate-200 dark:border-[#202938] pl-2 sm:pl-3">
             {/* Vision Pill */}
             <button
-              onClick={() => setShowVisionModal(true)}
+              onClick={() => {
+                if (ensureRemotePaired()) setShowVisionModal(true);
+              }}
               className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 continuousScreenEnabled || isScreenSharing
                   ? "bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-semibold"
@@ -3120,7 +3166,13 @@ export default function App() {
 
             {/* Screen Pill */}
             <button
-              onClick={isScreenSharing ? stopScreenSharing : startScreenSharing}
+              onClick={() => {
+                if (isScreenSharing) {
+                  stopScreenSharing();
+                } else if (ensureRemotePaired()) {
+                  startScreenSharing();
+                }
+              }}
               className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 isScreenSharing
                   ? "bg-sky-50 dark:bg-[#00F0FF]/15 border border-sky-400 dark:border-[#00F0FF]/40 text-[#0284C7] dark:text-[#00F0FF] font-semibold"
@@ -3491,12 +3543,14 @@ export default function App() {
         />
       </ErrorBoundary>
 
-      {/* Cloud Remote Companion Authentication Modal for non-localhost hosts */}
+      {/* Cloud Remote Companion Authentication Modal for non-localhost hosts (opened on action click) */}
       {isRemoteHost && (
         <CloudPairingModal
-          isOpen={!remoteSession}
+          isOpen={showCloudPairing && !remoteSession}
+          onClose={() => setShowCloudPairing(false)}
           onPairSuccess={(sess) => {
             setRemoteSession(sess);
+            setShowCloudPairing(false);
             if (sessionRef.current) {
               sessionRef.current.setToken(sess.token || sess.accessToken || "");
             }

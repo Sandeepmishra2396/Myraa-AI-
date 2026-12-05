@@ -9,6 +9,7 @@ import {
   Shield,
   Smartphone,
   Laptop,
+  X,
 } from "lucide-react";
 import { setAuthTokens, saveSessionMetadata } from "../../lib/secureTokenStore";
 
@@ -162,12 +163,30 @@ export const CloudPairingModal: React.FC<CloudPairingModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 dark:bg-black/80 backdrop-blur-xl p-4 font-sans text-slate-900 dark:text-slate-100">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 dark:bg-black/80 backdrop-blur-xl p-4 font-sans text-slate-900 dark:text-slate-100"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && onClose) {
+          onClose();
+        }
+      }}
+    >
       {/* Ambient background glows */}
       <div className="pointer-events-none absolute -left-32 -top-32 h-96 w-96 rounded-full bg-indigo-500/10 dark:bg-indigo-600/15 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-32 -right-32 h-96 w-96 rounded-full bg-purple-500/10 dark:bg-purple-600/15 blur-3xl" />
 
       <div className="relative z-10 w-full max-w-md rounded-3xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-slate-900/90 p-6 md:p-8 shadow-2xl">
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close setup modal"
+            data-testid="cloud-pairing-close-btn"
+            className="absolute right-4 top-4 rounded-xl p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white transition cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
         {/* Header Icon */}
         <div className="mb-6 flex flex-col items-center text-center">
           <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-tr from-indigo-500 to-purple-600 shadow-lg shadow-indigo-500/25">
