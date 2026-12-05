@@ -3269,18 +3269,35 @@ export default function App() {
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 10 }}
-              className="neural-glass-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-300 text-xs font-mono max-w-lg w-full"
+              className="neural-glass-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-300 text-xs font-mono max-w-xl w-full"
             >
               <div className="flex items-center gap-2 overflow-hidden">
                 <CircleAlert size={14} className="text-rose-400 shrink-0" />
-                <span className="truncate">{errorText}</span>
+                <span className="truncate">
+                  {errorText.startsWith("REMOTE_AUTH_REQUIRED")
+                    ? "Voice streaming on deployed URL requires authorizing this browser once via Control Hub → Cloud Pairing."
+                    : errorText}
+                </span>
               </div>
-              <button
-                onClick={() => setErrorText(null)}
-                className="text-rose-400 hover:text-white transition cursor-pointer"
-              >
-                Dismiss
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {errorText.startsWith("REMOTE_AUTH_REQUIRED") && isRemoteHost && (
+                  <button
+                    onClick={() => {
+                      setErrorText(null);
+                      setShowControlHub(true);
+                    }}
+                    className="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 hover:bg-indigo-500/30 transition cursor-pointer"
+                  >
+                    Open Control Hub
+                  </button>
+                )}
+                <button
+                  onClick={() => setErrorText(null)}
+                  className="text-rose-400 hover:text-white transition cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </motion.div>
           )}
         </AnimatePresence>

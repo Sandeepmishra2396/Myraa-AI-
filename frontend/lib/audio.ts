@@ -478,7 +478,6 @@ export class MyraAudioSession {
         const forceRefresh = isReconnect && this.lastCloseCode === 1006;
         const validToken = await getValidRemoteWsToken(this.onSessionUpdate, {
           forceRefresh,
-          allowCookieFallback: true,
         });
         if (validToken) {
           this.token = validToken;
