@@ -662,13 +662,23 @@ describe("PHASE 10 — Final Production Verification, Hardening & Release", () =
         expect(pairReq.status).toBe(200);
         expect(pairReq.body.pairingCode).toMatch(/^\d{6}$/);
 
+        const badPairConfirm = await postJson("/api/ux/remote/pair-confirm", {
+          pairingId: pairReq.body.pairingId,
+          pairingCode: "000000",
+          connectAfterPair: true,
+        });
+        expect(badPairConfirm.status).toBe(400);
+        expect(badPairConfirm.body.ok).toBe(false);
+
         const pairConfirm = await postJson("/api/ux/remote/pair-confirm", {
           pairingId: pairReq.body.pairingId,
           pairingCode: pairReq.body.pairingCode,
           connectAfterPair: true,
         });
         expect(pairConfirm.status).toBe(200);
+        expect(pairConfirm.body.ok).toBe(true);
         expect(pairConfirm.body.mobile.desktopConnectionScreen.connectionStatus).toBe("CONNECTED");
+        expect(pairConfirm.body.desktop.remoteConnectionPanel.connectionStatus).toBe("CONNECTED");
 
         // 6. Trigger Cross-Device Handoff via HTTP
         const handoffRes = await postJson("/api/ux/handoff", {
@@ -678,10 +688,13 @@ describe("PHASE 10 — Final Production Verification, Hardening & Release", () =
         expect(handoffRes.status).toBe(200);
         expect(handoffRes.body.activeWorkflows.length).toBeGreaterThan(0);
 
-        // 7. Disconnect Remote Bridge via HTTP
-        const discRes = await postJson("/api/ux/remote/disconnect", {});
+        // 7. Disconnect Remote Bridge from Desktop via HTTP -> resets both sides symmetrically
+        const discRes = await postJson("/api/ux/remote/disconnect", {
+          deviceId: "myraa-desktop-primary",
+        });
         expect(discRes.status).toBe(200);
         expect(discRes.body.mobile.desktopConnectionScreen.connectionStatus).toBe("DISCONNECTED");
+        expect(discRes.body.desktop.remoteConnectionPanel.connectionStatus).toBe("DISCONNECTED");
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }

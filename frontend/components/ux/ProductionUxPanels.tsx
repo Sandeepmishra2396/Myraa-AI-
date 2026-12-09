@@ -163,10 +163,10 @@ export async function executeProductionUxPost(
 
 export interface RemoteBridgeStatusCardProps {
   remoteState: RemoteControlCenterView;
-  onConnect?: (targetDeviceId: string) => void;
-  onDisconnect?: () => void;
-  onRequestPairPin?: () => void;
-  onConfirmPairPin?: (pin: string) => void;
+  onConnect?: (targetDeviceId: string) => void | Promise<any>;
+  onDisconnect?: () => void | Promise<any>;
+  onRequestPairPin?: () => void | Promise<any>;
+  onConfirmPairPin?: (pin: string) => void | Promise<any>;
   onOpenCloudPairing?: () => void;
   activePairPin?: string | null;
 }
@@ -182,10 +182,13 @@ export const RemoteBridgeStatusCard: React.FC<RemoteBridgeStatusCardProps> = ({
 }) => {
   const isConnected = remoteState.connectionStatus === "CONNECTED";
   const [pinInput, setPinInput] = useState("");
+  const [confirmingPin, setConfirmingPin] = useState(false);
+  const [localPinError, setLocalPinError] = useState<string | null>(null);
 
   useEffect(() => {
     if (activePairPin) {
       setPinInput(activePairPin);
+      setLocalPinError(null);
     }
   }, [activePairPin]);
 
@@ -293,36 +296,58 @@ export const RemoteBridgeStatusCard: React.FC<RemoteBridgeStatusCardProps> = ({
 
       {/* Explicit 6-Digit Pairing Confirmation Box */}
       {!isConnected && onConfirmPairPin && (
-        <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-2 text-xs">
-          <input
-            id="remote-bridge-pin-input"
-            name="remoteBridgePin"
-            aria-label="6-digit pairing PIN"
-            type="text"
-            data-testid="remote-bridge-pin-input"
-            value={pinInput}
-            onChange={(e) => setPinInput(e.target.value)}
-            placeholder="6-digit PIN"
-            maxLength={6}
-            className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-900 dark:text-white placeholder-slate-400"
-          />
-          <button
-            type="button"
-            data-testid="remote-bridge-confirm-pin-btn"
-            onClick={() => {
-              if (pinInput.trim()) onConfirmPairPin(pinInput.trim());
-            }}
-            className="rounded-lg bg-emerald-600 text-white dark:bg-emerald-600/30 dark:border dark:border-emerald-500/40 px-2.5 py-1 text-xs font-semibold dark:text-emerald-200 hover:bg-emerald-700 dark:hover:bg-emerald-600/40 cursor-pointer shadow-xs"
-          >
-            Confirm Pairing & Connect
-          </button>
-          {activePairPin && (
-            <span
-              data-testid="remote-bridge-active-pin"
-              className="ml-auto font-mono text-[11px] text-amber-700 dark:text-amber-300 font-bold"
+        <div className="mt-2.5 space-y-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              id="remote-bridge-pin-input"
+              name="remoteBridgePin"
+              aria-label="6-digit pairing PIN"
+              type="text"
+              data-testid="remote-bridge-pin-input"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value);
+                if (localPinError) setLocalPinError(null);
+              }}
+              placeholder="6-digit PIN"
+              maxLength={6}
+              className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-900 dark:text-white placeholder-slate-400"
+            />
+            <button
+              type="button"
+              data-testid="remote-bridge-confirm-pin-btn"
+              disabled={confirmingPin}
+              onClick={async () => {
+                const cleaned = pinInput.trim();
+                if (!/^\d{6}$/.test(cleaned)) {
+                  setLocalPinError("Please enter or generate a valid 6-digit pairing PIN.");
+                  return;
+                }
+                setLocalPinError(null);
+                setConfirmingPin(true);
+                try {
+                  await onConfirmPairPin(cleaned);
+                } finally {
+                  setConfirmingPin(false);
+                }
+              }}
+              className="rounded-lg bg-emerald-600 text-white dark:bg-emerald-600/30 dark:border dark:border-emerald-500/40 px-2.5 py-1 text-xs font-semibold dark:text-emerald-200 hover:bg-emerald-700 dark:hover:bg-emerald-600/40 cursor-pointer shadow-xs disabled:opacity-60 disabled:cursor-wait"
             >
-              PIN: <strong>{activePairPin}</strong>
-            </span>
+              {confirmingPin ? "Connecting..." : "Confirm Pairing & Connect"}
+            </button>
+            {activePairPin && (
+              <span
+                data-testid="remote-bridge-active-pin"
+                className="ml-auto font-mono text-[11px] text-amber-700 dark:text-amber-300 font-bold"
+              >
+                PIN: <strong>{activePairPin}</strong>
+              </span>
+            )}
+          </div>
+          {localPinError && (
+            <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+              {localPinError}
+            </div>
           )}
         </div>
       )}
@@ -400,8 +425,8 @@ export interface MobileProductionUxSurfaceProps {
     wakePhrase?: string;
     theme?: "dark_cyber" | "midnight_slate" | "high_contrast";
   }) => void;
-  onRequestPairPin?: () => void;
-  onConfirmPairPin?: (pin: string) => void;
+  onRequestPairPin?: () => void | Promise<any>;
+  onConfirmPairPin?: (pin: string) => void | Promise<any>;
   activePairPin?: string | null;
 }
 
@@ -929,8 +954,8 @@ export interface DesktopProductionUxSurfaceProps {
     activeFile?: string;
     privacyShieldActive?: boolean;
   }) => void;
-  onRequestPairPin?: () => void;
-  onConfirmPairPin?: (pin: string) => void;
+  onRequestPairPin?: () => void | Promise<any>;
+  onConfirmPairPin?: (pin: string) => void | Promise<any>;
   onOpenCloudPairing?: () => void;
   activePairPin?: string | null;
 }
@@ -1201,6 +1226,7 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<UxActionableError | null>(null);
   const [activePairPin, setActivePairPin] = useState<string | null>(null);
+  const [activePairingId, setActivePairingId] = useState<string | null>(null);
   const [handoffUtterance, setHandoffUtterance] = useState(
     "Desktop par mera project kholo",
   );
@@ -1241,10 +1267,18 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
     const data = result.data || {};
     if (data.actionableError) {
       setErrorBanner(data.actionableError);
-    } else if (!result.ok || data.ok === false || data.handoffOutcome?.ok === false) {
+    } else if (
+      !result.ok ||
+      data.ok === false ||
+      data.pairingResult?.success === false ||
+      data.connectOutcome?.connected === false ||
+      data.handoffOutcome?.ok === false
+    ) {
       setStatusBanner(
         result.error ||
           data.error ||
+          data.pairingResult?.message ||
+          data.connectOutcome?.message ||
           data.errorCode ||
           data.handoffOutcome?.message ||
           data.handoffOutcome?.errorCode ||
@@ -1382,10 +1416,22 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
                 onRequestPairPin={async () => {
                   const res = await postUxAction("/api/ux/remote/pair-request", {});
                   if (res?.pairingCode) setActivePairPin(res.pairingCode);
+                  if (res?.pairingId) setActivePairingId(res.pairingId);
                 }}
-                onConfirmPairPin={(pin) =>
-                  postUxAction("/api/ux/remote/pair-confirm", { pairingCode: pin })
-                }
+                onConfirmPairPin={async (pin) => {
+                  const res = await postUxAction("/api/ux/remote/pair-confirm", {
+                    ...(activePairingId ? { pairingId: activePairingId } : {}),
+                    pairingCode: pin,
+                    connectAfterPair: true,
+                  });
+                  if (
+                    res?.desktop?.remoteConnectionPanel?.connectionStatus === "CONNECTED" ||
+                    res?.mobile?.desktopConnectionScreen?.connectionStatus === "CONNECTED"
+                  ) {
+                    setActivePairPin(null);
+                    setActivePairingId(null);
+                  }
+                }}
                 onOpenCloudPairing={onOpenCloudPairing}
                 onConnectRemote={(targetDeviceId) =>
                   postUxAction("/api/ux/remote/connect", {
@@ -1438,10 +1484,22 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
                 onRequestPairPin={async () => {
                   const res = await postUxAction("/api/ux/remote/pair-request", {});
                   if (res?.pairingCode) setActivePairPin(res.pairingCode);
+                  if (res?.pairingId) setActivePairingId(res.pairingId);
                 }}
-                onConfirmPairPin={(pin) =>
-                  postUxAction("/api/ux/remote/pair-confirm", { pairingCode: pin })
-                }
+                onConfirmPairPin={async (pin) => {
+                  const res = await postUxAction("/api/ux/remote/pair-confirm", {
+                    ...(activePairingId ? { pairingId: activePairingId } : {}),
+                    pairingCode: pin,
+                    connectAfterPair: true,
+                  });
+                  if (
+                    res?.desktop?.remoteConnectionPanel?.connectionStatus === "CONNECTED" ||
+                    res?.mobile?.desktopConnectionScreen?.connectionStatus === "CONNECTED"
+                  ) {
+                    setActivePairPin(null);
+                    setActivePairingId(null);
+                  }
+                }}
                 onOpenCloudPairing={onOpenCloudPairing}
                 onConnectDesktop={(desktopDeviceId) =>
                   postUxAction("/api/ux/remote/connect", {

@@ -447,7 +447,18 @@ export class RemoteBridge {
     errorCode?: string;
     message: string;
   } {
-    const challenge = this._challenges.get(params.pairingId);
+    const challenge =
+      this._challenges.get(params.pairingId) ??
+      (!params.pairingId && params.pairingCode
+        ? Array.from(this._challenges.values())
+            .reverse()
+            .find(
+              (c) =>
+                c.status === "PENDING" &&
+                c.pairingCode === params.pairingCode.trim() &&
+                Date.now() <= c.expiresAt,
+            )
+        : undefined);
     if (!challenge) {
       return {
         success: false,
@@ -520,6 +531,7 @@ export class RemoteBridge {
     });
 
     const pairKey = this._pairKey(challenge.sourceDeviceId, challenge.targetDeviceId);
+    const reversePairKey = this._pairKey(challenge.targetDeviceId, challenge.sourceDeviceId);
     const now = Date.now();
     const pairingRecord: RemoteBridgePairingRecord = {
       pairKey,
@@ -537,6 +549,14 @@ export class RemoteBridge {
     };
 
     this._pairings.set(pairKey, pairingRecord);
+    if (challenge.targetDeviceId !== challenge.sourceDeviceId) {
+      this._pairings.set(reversePairKey, {
+        ...pairingRecord,
+        pairKey: reversePairKey,
+        sourceDeviceId: challenge.targetDeviceId,
+        targetDeviceId: challenge.sourceDeviceId,
+      });
+    }
     this._lostDevices.delete(challenge.sourceDeviceId);
     this._lostDevices.delete(challenge.targetDeviceId);
 
@@ -755,10 +775,12 @@ export class RemoteBridge {
     // 3. Negotiate capabilities
     const manifest = this.negotiateCapabilities(params.sourceDeviceId, params.targetDeviceId);
 
-    // 4. Activate bridge in DeviceRegistry
+    // 4. Activate bridge in DeviceRegistry (symmetrically for both devices)
     deviceRegistry.activateBridge(params.sourceDeviceId, params.targetDeviceId);
     this._lastActivityMap.set(params.sourceDeviceId, Date.now());
+    this._lastActivityMap.set(params.targetDeviceId, Date.now());
     this._lastDisconnectReasons.delete(params.sourceDeviceId);
+    this._lastDisconnectReasons.delete(params.targetDeviceId);
 
     // Update DeviceIdentity bridge flags if registered
     const srcIdentity = deviceRegistry.getDevice(params.sourceDeviceId);
@@ -767,6 +789,14 @@ export class RemoteBridge {
         ...srcIdentity,
         bridgeConnected: true,
         bridgeTargetDeviceId: params.targetDeviceId,
+      });
+    }
+    const tgtIdentity = deviceRegistry.getDevice(params.targetDeviceId);
+    if (tgtIdentity && params.targetDeviceId !== params.sourceDeviceId) {
+      deviceRegistry.registerDevice({
+        ...tgtIdentity,
+        bridgeConnected: true,
+        bridgeTargetDeviceId: params.sourceDeviceId,
       });
     }
 
@@ -888,6 +918,8 @@ export class RemoteBridge {
     sourceDeviceId: string,
     reason: AutoDisconnectReason = "USER_DISCONNECTED",
   ): { disconnected: boolean; reason: AutoDisconnectReason; message: string } {
+    const prevStatus = deviceRegistry.getBridgeStatus(sourceDeviceId);
+    const peerDeviceId = prevStatus.targetDeviceId;
     deviceRegistry.deactivateBridge(sourceDeviceId);
     this._lastActivityMap.delete(sourceDeviceId);
     this._lastDisconnectReasons.set(sourceDeviceId, reason);
@@ -899,6 +931,18 @@ export class RemoteBridge {
         bridgeConnected: false,
         bridgeTargetDeviceId: null,
       });
+    }
+    if (peerDeviceId && peerDeviceId !== sourceDeviceId) {
+      this._lastActivityMap.delete(peerDeviceId);
+      this._lastDisconnectReasons.set(peerDeviceId, reason);
+      const peerIdentity = deviceRegistry.getDevice(peerDeviceId);
+      if (peerIdentity && peerIdentity.bridgeTargetDeviceId === sourceDeviceId) {
+        deviceRegistry.registerDevice({
+          ...peerIdentity,
+          bridgeConnected: false,
+          bridgeTargetDeviceId: null,
+        });
+      }
     }
 
     securityAuditLogger.logEvent({

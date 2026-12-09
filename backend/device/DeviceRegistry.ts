@@ -289,29 +289,42 @@ export class DeviceRegistry {
 
   /**
    * Activate the remote bridge between source and target devices.
+   * Marks both endpoints as ACTIVE so both Mobile and Desktop control centers
+   * reflect the live connection symmetrically.
    * MUST only be called when the user explicitly requests cross-device connection.
    *
    * This does NOT auto-trigger on login, session start, or account match.
    */
   activateBridge(sourceDeviceId: string, targetDeviceId: string): void {
+    const activatedAt = new Date().toISOString();
     this._bridgeStatus.set(sourceDeviceId, {
       state: "ACTIVE",
       sourceDeviceId,
       targetDeviceId,
-      activatedAt: new Date().toISOString(),
+      activatedAt,
       lastError: null,
     });
+    if (targetDeviceId && targetDeviceId !== sourceDeviceId) {
+      this._bridgeStatus.set(targetDeviceId, {
+        state: "ACTIVE",
+        sourceDeviceId: targetDeviceId,
+        targetDeviceId: sourceDeviceId,
+        activatedAt,
+        lastError: null,
+      });
+    }
     console.log(
-      `[DeviceRegistry] Remote bridge ACTIVATED: ${sourceDeviceId} → ${targetDeviceId}`
+      `[DeviceRegistry] Remote bridge ACTIVATED: ${sourceDeviceId} ↔ ${targetDeviceId}`
     );
   }
 
   /**
-   * Deactivate the remote bridge for a device.
+   * Deactivate the remote bridge for a device and its connected peer.
    * Returns to INACTIVE state — default.
    */
   deactivateBridge(sourceDeviceId: string): void {
     const existing = this._bridgeStatus.get(sourceDeviceId);
+    const peerId = existing?.targetDeviceId;
     if (existing) {
       this._bridgeStatus.set(sourceDeviceId, {
         ...existing,
@@ -319,6 +332,17 @@ export class DeviceRegistry {
         targetDeviceId: null,
         activatedAt: null,
       });
+    }
+    if (peerId && peerId !== sourceDeviceId) {
+      const peerStatus = this._bridgeStatus.get(peerId);
+      if (peerStatus && peerStatus.targetDeviceId === sourceDeviceId) {
+        this._bridgeStatus.set(peerId, {
+          ...peerStatus,
+          state: "INACTIVE",
+          targetDeviceId: null,
+          activatedAt: null,
+        });
+      }
     }
     console.log(`[DeviceRegistry] Remote bridge DEACTIVATED: ${sourceDeviceId}`);
   }

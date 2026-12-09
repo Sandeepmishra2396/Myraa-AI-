@@ -6855,22 +6855,62 @@ export function createHttpApp(): express.Application {
     try {
       const { pairingId, pairingCode, connectAfterPair = true } = req.body || {};
       const { remoteBridge, productionUxController } = await import("../device/index.ts");
-      const effectivePairingId = pairingId || lastUxPairingId || "";
+      const trimmedCode = String(pairingCode || "").trim();
+      const effectivePairingId = String(pairingId || lastUxPairingId || "").trim();
       const confirmed = remoteBridge.confirmPairing({
-        pairingId: String(effectivePairingId),
-        pairingCode: String(pairingCode || ""),
+        pairingId: effectivePairingId,
+        pairingCode: trimmedCode,
         approvedByTargetUser: true,
       });
-      if (confirmed.success && connectAfterPair && confirmed.pairing) {
-        await productionUxController.connectRemoteBridgeFromUx({
+
+      if (!confirmed.success) {
+        const snap = await buildUxSnapshot(DEFAULT_MOBILE_UX_ID, DEFAULT_DESKTOP_UX_ID);
+        res.status(400).json({
+          ...snap,
+          ok: false,
+          success: false,
+          errorCode: confirmed.errorCode || "PAIRING_CONFIRM_FAILED",
+          error: confirmed.message || "Pairing confirmation failed.",
+          pairingResult: confirmed,
+        });
+        return;
+      }
+
+      if (connectAfterPair && confirmed.pairing) {
+        const center = await productionUxController.connectRemoteBridgeFromUx({
           sourceDeviceId: confirmed.pairing.sourceDeviceId,
           targetDeviceId: confirmed.pairing.targetDeviceId,
         });
+        if (center.connectionStatus !== "CONNECTED") {
+          const snap = await buildUxSnapshot(DEFAULT_MOBILE_UX_ID, DEFAULT_DESKTOP_UX_ID);
+          res.status(400).json({
+            ...snap,
+            ok: false,
+            success: false,
+            errorCode: "REMOTE_CONNECT_FAILED",
+            error: "Pairing confirmed, but Remote Bridge connection could not be activated.",
+            pairingResult: confirmed,
+          });
+          return;
+        }
       }
+
+      lastUxPairingId = "";
       const snap = await buildUxSnapshot(DEFAULT_MOBILE_UX_ID, DEFAULT_DESKTOP_UX_ID);
-      res.status(200).json({ ...snap, pairingResult: confirmed });
+      res.status(200).json({
+        ...snap,
+        ok: true,
+        message: connectAfterPair
+          ? "Devices paired and Remote Bridge connected!"
+          : "Devices paired successfully.",
+        pairingResult: confirmed,
+      });
     } catch (err: any) {
-      res.status(400).json({ error: sanitizeError(err?.message || "Pairing confirmation failed.") });
+      res.status(400).json({
+        ok: false,
+        success: false,
+        error: sanitizeError(err?.message || "Pairing confirmation failed."),
+      });
     }
   });
 
