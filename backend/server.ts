@@ -1419,14 +1419,23 @@ async function startServer() {
     const distAssetsPath = path.join(distPath, "assets");
     const rootAssetsPath = path.join(process.cwd(), "assets");
 
-    // Primary: serve compiled production frontend assets with immutable caching
+    // Primary: serve compiled production frontend assets.
+    // Only Vite content-hashed bundle files (e.g. index-AbCd1234.js) are truly immutable;
+    // unhashed public/assets media files (like idle.mp4, thinking.mp4, speaking.mp4) keep the
+    // same filename across deploys and must revalidate instead of being pinned for 1 year.
+    const hashedAssetPattern = /-[A-Za-z0-9_-]{8,}\.(js|mjs|css|woff2?|ttf|eot|svg|wasm)$/i;
     if (fs.existsSync(distAssetsPath)) {
       app.use(
         "/assets",
         express.static(distAssetsPath, {
-          maxAge: "1y",
-          immutable: true,
           fallthrough: true,
+          setHeaders: (res, filePath) => {
+            if (hashedAssetPattern.test(path.basename(filePath))) {
+              res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            } else {
+              res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+            }
+          },
         }),
       );
     }
@@ -1437,6 +1446,9 @@ async function startServer() {
         "/assets",
         express.static(rootAssetsPath, {
           fallthrough: true,
+          setHeaders: (res) => {
+            res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+          },
         }),
       );
     }
@@ -1445,6 +1457,11 @@ async function startServer() {
     app.use(
       express.static(distPath, {
         fallthrough: true,
+        setHeaders: (res, filePath) => {
+          if (path.basename(filePath).toLowerCase() === "index.html") {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
       }),
     );
 
@@ -1454,6 +1471,7 @@ async function startServer() {
         res.status(404).type("text/plain").send("Not Found");
         return;
       }
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

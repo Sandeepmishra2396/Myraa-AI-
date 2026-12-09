@@ -5,6 +5,7 @@ import { VRMCapabilities } from "./avatar3d/VRMLoader";
 import { MyraAudioSession, LiveState } from "../lib/audio";
 import {
   AVATAR_VIDEO_SOURCES,
+  getAvatarVideoUrl,
   resolveAvatarAnimationState,
   type AvatarAnimationState,
 } from "../lib/avatarState";
@@ -450,7 +451,7 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
           {/* IDLE VIDEO */}
           <video
             ref={idleVideoRef}
-            src={AVATAR_VIDEO_SOURCES.idle}
+            src={getAvatarVideoUrl("idle")}
             loop
             muted
             playsInline
@@ -471,7 +472,7 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
           {/* THINKING VIDEO */}
           <video
             ref={thinkingVideoRef}
-            src={AVATAR_VIDEO_SOURCES.thinking}
+            src={getAvatarVideoUrl("thinking")}
             loop
             muted
             playsInline
@@ -491,7 +492,7 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
           {/* SPEAKING VIDEO */}
           <video
             ref={speakingVideoRef}
-            src={AVATAR_VIDEO_SOURCES.speaking}
+            src={getAvatarVideoUrl("speaking")}
             loop
             muted
             playsInline

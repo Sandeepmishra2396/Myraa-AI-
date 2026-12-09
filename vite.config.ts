@@ -1,11 +1,37 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+/**
+ * Compute a deterministic content hash across the unhashed avatar MP4 files in
+ * `public/assets` so production deployments automatically bust browser caches
+ * whenever any avatar video is replaced.
+ */
+function computeAvatarAssetVersion(): string {
+  const hash = crypto.createHash('sha256');
+  const assetNames = ['idle.mp4', 'thinking.mp4', 'speaking.mp4'];
+  let foundAny = false;
+  for (const name of assetNames) {
+    const filePath = path.resolve(__dirname, 'public', 'assets', name);
+    if (fs.existsSync(filePath)) {
+      foundAny = true;
+      hash.update(name);
+      hash.update(fs.readFileSync(filePath));
+    }
+  }
+  return foundAny ? hash.digest('hex').slice(0, 12) : 'dev';
+}
+
 export default defineConfig(() => {
+  const avatarAssetVersion = computeAvatarAssetVersion();
   return {
     plugins: [react(), tailwindcss()],
+    define: {
+      __MYRAA_AVATAR_VERSION__: JSON.stringify(avatarAssetVersion),
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

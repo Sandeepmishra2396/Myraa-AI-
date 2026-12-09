@@ -193,6 +193,47 @@ export const MOBILE_SUPPORTED_APPS: ReadonlySet<string> = new Set([
 // 2. Canonical Capability Metadata Definitions
 // ---------------------------------------------------------------------------
 
+export const CLOUD_IN_PROCESS_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "saveCustomMemory",
+  "researchWeb",
+  "fetchOfficialDocs",
+  "readUrl",
+  "ingestKnowledge",
+  "queryKnowledgeBase",
+  "checkFreshness",
+  "scheduleTask",
+  "listBackgroundTasks",
+  "cancelBackgroundTask",
+  "getCompanionNotifications",
+  "updateCompanionPreferences",
+  "generateDevicePairCode",
+  "listRemoteDevices",
+  "revokeRemoteDevice",
+  "triggerEmergencyStop",
+  "researchStudyTopic",
+  "discoverStudyVideos",
+  "analyzePreviousQuestions",
+  "generatePersonalizedStudyPlan",
+  "getStudyRecommendations",
+  "manageDailyStudySession",
+  "getAcademicProgress",
+  "configureCourseProfile",
+  "manageSyllabus",
+  "getStudyProgress",
+  "getStudySessionStatus",
+  "toggleTeachingMode",
+  "setInteractiveTutorMode",
+  "submitStudentAnswer",
+  "startRevisionSession",
+  "navigateToStudyItem",
+  "explainRelevantDiagram",
+  "loadStudyDocument",
+  "trackStudyPage",
+  "detectStudyQuestions",
+  "analyzeStudyDiagram",
+  "explainStudySection",
+]);
+
 export const CAPABILITY_DEFINITIONS: Readonly<Record<string, CapabilityMetadata>> = {
   "desktop.openApplication": {
     capability: "desktop.openApplication",
@@ -385,9 +426,9 @@ export const CAPABILITY_DEFINITIONS: Readonly<Record<string, CapabilityMetadata>
   },
   "code.research": {
     capability: "code.research",
-    toolNames: ["researchWeb", "fetchOfficialDocs", "queryKnowledgeBase", "readUrl"],
-    target: "DESKTOP",
-    supportedTargets: ["DESKTOP", "BROWSER", "REMOTE_DESKTOP", "PHONE"],
+    toolNames: ["researchWeb", "fetchOfficialDocs", "queryKnowledgeBase", "readUrl", "checkFreshness"],
+    target: "BROWSER",
+    supportedTargets: ["BROWSER", "CURRENT_DEVICE", "DESKTOP", "REMOTE_DESKTOP", "PHONE"],
     riskLevel: "LOW",
     permissionRequired: "read_only",
     confirmationRequired: false,
@@ -446,11 +487,12 @@ export class CapabilityRegistry {
         return meta;
       }
     }
+    const isCloudInProcessTool = CLOUD_IN_PROCESS_TOOL_NAMES.has(capabilityOrTool);
     const isMod = MODIFYING_TOOLS.has(capabilityOrTool);
     return {
       capability: `tool.${capabilityOrTool}`,
       toolNames: [capabilityOrTool],
-      target: "DESKTOP",
+      target: isCloudInProcessTool ? "CURRENT_DEVICE" : "DESKTOP",
       supportedTargets: ["DESKTOP", "BROWSER", "PHONE", "REMOTE_DESKTOP", "CURRENT_DEVICE"],
       riskLevel: isMod ? "MEDIUM" : "LOW",
       permissionRequired: isMod ? "standard" : "read_only",

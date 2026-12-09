@@ -626,10 +626,23 @@ export class ToolOrchestrator {
     );
 
     // 1. Explicit Target Device Availability Check (no silent fallback)
+    // Cloud/in-process server tools (research, study, companion, remote, memory) execute
+    // directly on the backend server and do NOT require a local desktop companion unless
+    // explicitly targeted at REMOTE_DESKTOP or via an explicit targetDevice argument.
+    const isServerSideInProcessTool =
+      fc.name === "saveCustomMemory" ||
+      RESEARCH_TOOLS.has(fc.name) ||
+      STUDY_TOOLS.has(fc.name) ||
+      COMPANION_TOOLS.has(fc.name) ||
+      REMOTE_TOOLS.has(fc.name);
+
     if (
       fc.args?.targetDevice ||
       canonicalIntent.targetDevice === "REMOTE_DESKTOP" ||
-      (!secContext.isLocal && canonicalIntent.targetDevice === "DESKTOP" && Boolean(process.env.RENDER))
+      (!isServerSideInProcessTool &&
+        !secContext.isLocal &&
+        canonicalIntent.targetDevice === "DESKTOP" &&
+        Boolean(process.env.RENDER))
     ) {
       const deviceCheck = capabilityRegistry.verifyTargetDeviceAvailability(
         canonicalIntent.targetDevice,

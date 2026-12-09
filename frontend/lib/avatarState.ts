@@ -1,5 +1,7 @@
 import type { LiveState } from "./audio";
 
+declare const __MYRAA_AVATAR_VERSION__: string | undefined;
+
 export type AvatarAnimationState = "idle" | "thinking" | "speaking";
 export type LegacyCharacterState = "idle" | "thinking" | "talking" | "sitting" | "walking";
 
@@ -8,6 +10,22 @@ export const AVATAR_VIDEO_SOURCES: Record<AvatarAnimationState, string> = {
   thinking: "/assets/thinking.mp4",
   speaking: "/assets/speaking.mp4",
 };
+
+/**
+ * Resolve the browser-facing URL for an avatar state video, appending a
+ * build-time content hash query parameter when available so updated MP4s
+ * immediately bypass any previously cached immutable responses on Render/CDNs.
+ */
+export function getAvatarVideoUrl(
+  state: AvatarAnimationState,
+  versionOverride?: string,
+): string {
+  const baseUrl = AVATAR_VIDEO_SOURCES[state];
+  const version =
+    versionOverride ??
+    (typeof __MYRAA_AVATAR_VERSION__ !== "undefined" ? __MYRAA_AVATAR_VERSION__ : "");
+  return version ? `${baseUrl}?v=${encodeURIComponent(version)}` : baseUrl;
+}
 
 export interface AvatarStateInputs {
   isSpeaking?: boolean;

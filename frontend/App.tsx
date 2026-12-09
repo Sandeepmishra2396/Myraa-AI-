@@ -1244,6 +1244,53 @@ export default function App() {
               callback({ error: err?.message || `Desktop execution failed for ${name}` });
             });
           } else if (isRemoteHost) {
+            // In cloud web browser mode, web search tools (searchWeb / searchGoogle / searchGitHub)
+            // should query the cloud knowledge research endpoint rather than claiming Desktop Companion is offline.
+            if (name === "searchWeb" || name === "searchGoogle" || name === "searchGitHub") {
+              const rawQuery = String(args?.query || "").trim();
+              const scopedQuery =
+                name === "searchGitHub" && rawQuery && !/\bgithub\b/i.test(rawQuery)
+                  ? `${rawQuery} github`
+                  : rawQuery;
+              fetch("/api/knowledge/research/web", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {
+                  "Content-Type": "application/json",
+                  ...getAuthHeaders(),
+                },
+                body: JSON.stringify({
+                  query: scopedQuery,
+                  maxResults: 5,
+                  fetchTopContent: false,
+                }),
+              })
+                .then(async (res) => {
+                  const data = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    callback({
+                      ok: false,
+                      error: data?.error || `Cloud web search failed (${res.status}).`,
+                    });
+                    return;
+                  }
+                  callback({
+                    ok: true,
+                    summary: data?.summary || "No web results found.",
+                    citations: data?.citations || [],
+                    resultCount: Array.isArray(data?.results) ? data.results.length : 0,
+                    timestamp: data?.timestamp,
+                  });
+                })
+                .catch((err: any) => {
+                  callback({
+                    ok: false,
+                    error: err?.message || "Cloud web search request failed.",
+                  });
+                });
+              return;
+            }
+
             // Running in the Render-hosted web client — localhost:8765 is unreachable
             // due to Chrome's Private Network Access policy.
             //

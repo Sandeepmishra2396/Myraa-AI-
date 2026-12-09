@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AVATAR_VIDEO_SOURCES,
+  getAvatarVideoUrl,
   resolveAvatarAnimationState,
   toLegacyCharacterState,
 } from "../../frontend/lib/avatarState";
@@ -128,5 +129,12 @@ describe("Avatar Video Assets & State-Based Animation Integration", () => {
     expect(resolveAvatarAnimationState({ characterState: "thinking" })).toBe("thinking");
     expect(resolveAvatarAnimationState({ characterState: "sitting" })).toBe("idle");
     expect(resolveAvatarAnimationState({ characterState: "walking" })).toBe("idle");
+  });
+
+  it("appends cache-busting version query parameters to avatar video URLs when supplied", () => {
+    expect(getAvatarVideoUrl("idle", "")).toBe("/assets/idle.mp4");
+    expect(getAvatarVideoUrl("idle", "abc123def456")).toBe("/assets/idle.mp4?v=abc123def456");
+    expect(getAvatarVideoUrl("thinking", "abc123def456")).toBe("/assets/thinking.mp4?v=abc123def456");
+    expect(getAvatarVideoUrl("speaking", "abc123def456")).toBe("/assets/speaking.mp4?v=abc123def456");
   });
 });

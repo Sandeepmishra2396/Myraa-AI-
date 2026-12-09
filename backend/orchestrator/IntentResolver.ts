@@ -923,9 +923,15 @@ export class IntentResolver {
       };
     }
 
-    if (toolName === "researchWeb" || toolName === "fetchOfficialDocs") {
-      const query = String(args.query || args.topic || args.technology || "").trim();
-      const targetDevice = this.resolveTargetDevice(query, "DESKTOP", secContext, explicitDevice);
+    if (
+      toolName === "researchWeb" ||
+      toolName === "fetchOfficialDocs" ||
+      toolName === "readUrl" ||
+      toolName === "queryKnowledgeBase" ||
+      toolName === "checkFreshness"
+    ) {
+      const query = String(args.query || args.topic || args.technology || args.url || "").trim();
+      const targetDevice = this.resolveTargetDevice(query, "BROWSER", secContext, explicitDevice);
       return {
         intent: "WEB_RESEARCH",
         targetDevice,

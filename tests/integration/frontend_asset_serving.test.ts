@@ -20,14 +20,20 @@ describe("Frontend Static Asset Serving & CORS Verification", () => {
     const app = createHttpApp();
     const { default: express } = await import("express");
 
-    // Primary: serve compiled production frontend assets
+    // Primary: serve compiled production frontend assets (immutable only for hashed bundles)
+    const hashedAssetPattern = /-[A-Za-z0-9_-]{8,}\.(js|mjs|css|woff2?|ttf|eot|svg|wasm)$/i;
     if (fs.existsSync(distAssetsPath)) {
       app.use(
         "/assets",
         express.static(distAssetsPath, {
-          maxAge: "1y",
-          immutable: true,
           fallthrough: true,
+          setHeaders: (res, filePath) => {
+            if (hashedAssetPattern.test(path.basename(filePath))) {
+              res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            } else {
+              res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+            }
+          },
         }),
       );
     }
@@ -100,7 +106,7 @@ describe("Frontend Static Asset Serving & CORS Verification", () => {
     expect(contentType).toMatch(/text\/css/i);
   });
 
-  it("4. hashed production assets use immutable caching headers", async () => {
+  it("4. hashed production assets use immutable caching while unhashed avatar videos revalidate", async () => {
     const files = fs.readdirSync(distAssetsPath);
     const jsFile = files.find((f) => f.startsWith("index-") && f.endsWith(".js"))!;
 
@@ -109,6 +115,13 @@ describe("Frontend Static Asset Serving & CORS Verification", () => {
     const cacheControl = res.headers.get("cache-control") || "";
     expect(cacheControl).toContain("immutable");
     expect(cacheControl).toContain("max-age=31536000");
+
+    const videoRes = await fetch(`${baseUrl}/assets/idle.mp4`);
+    expect(videoRes.status).toBe(200);
+    const videoCacheControl = videoRes.headers.get("cache-control") || "";
+    expect(videoCacheControl).not.toContain("immutable");
+    expect(videoCacheControl).toContain("max-age=0");
+    expect(videoCacheControl).toContain("must-revalidate");
   });
 
   it("5. permits browser same-origin request with Origin header to load assets without 403", async () => {
