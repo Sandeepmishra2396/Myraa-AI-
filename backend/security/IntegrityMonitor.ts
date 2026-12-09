@@ -50,6 +50,7 @@ export const DEFAULT_MONITORED_PATHS: string[] = [
   "backend/security/AndroidSecurityTypes.ts",
   "backend/security/AndroidSecurityManager.ts",
   "backend/security/DesktopSecurityGate.ts",
+  "backend/security/EncryptedJsonStore.ts",
   "backend/security/index.ts",
   "backend/security/separation/index.ts",
   "backend/security/separation/SecurityAuthority.ts",

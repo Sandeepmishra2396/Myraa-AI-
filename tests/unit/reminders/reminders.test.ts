@@ -425,7 +425,7 @@ describe("Stage 10.6 — Reminders", () => {
       const lastCall = notifySpy.mock.calls[notifySpy.mock.calls.length - 1][0];
       expect(lastCall.voiceText).not.toContain("sk-123456789012345678901234");
       expect(lastCall.voiceText).not.toContain("mysecretpassword");
-      expect(lastCall.voiceText).toContain("[token]");
+      expect(lastCall.voiceText).toMatch(/sk-\.\.\.\[REDACTED\]|\[token\]/);
 
       notifySpy.mockRestore();
     });

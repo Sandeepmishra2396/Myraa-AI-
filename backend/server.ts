@@ -38,6 +38,12 @@ import {
 import { initGeminiLoggers, prewarmInstructions } from "./ai/GeminiSessionFactory.ts";
 import { companionCoordinator } from "./companion/CompanionCoordinator.ts";
 import { companionPersonaStore } from "./companion/CompanionPersonaStore.ts";
+import { personalityEngine } from "./personality/PersonalityEngine.ts";
+import {
+  PERSONALITY_MODE_IDS,
+  PERSONALITY_TRAIT_KEYS,
+} from "./personality/PersonalityModes.ts";
+import { SUPPORTED_GEMINI_VOICE_PRESETS } from "./personality/VoicePersonalityConfig.ts";
 import { governingMemoryGate } from "./companion/GoverningMemoryGate.ts";
 import { emergencyStopCoordinator } from "./remote/EmergencyStopCoordinator.ts";
 import { requireLocalhost } from "./security/PermissionManager.ts";
@@ -322,6 +328,10 @@ const ALLOWED_PERSONA_KEYS = new Set([
   "id",
   "displayName",
   "name",
+  "userName",
+  "personaMode",
+  "voicePreset",
+  "traitOverrides",
   "avatarStyle",
   "preferredLanguage",
   "communicationStyle",
@@ -335,6 +345,12 @@ const ALLOWED_PERSONA_KEYS = new Set([
   "updatedAt",
 ]);
 
+const ALLOWED_PERSONALITY_MODES = new Set<string>(PERSONALITY_MODE_IDS);
+const ALLOWED_TRAIT_OVERRIDE_KEYS = new Set<string>(PERSONALITY_TRAIT_KEYS);
+const ALLOWED_VOICE_PRESETS = new Set<string>(
+  SUPPORTED_GEMINI_VOICE_PRESETS.map((v) => v.toLowerCase()),
+);
+
 const ALLOWED_AVATAR_STYLES = new Set(["idle", "talking", "thinking"]);
 const ALLOWED_LANGUAGES = new Set([
   "hinglish",
@@ -346,15 +362,26 @@ const ALLOWED_LANGUAGES = new Set([
   "en-gb",
   "hi-in",
   "bhojpuri",
+  "maithili",
+  "japanese",
   "marathi",
   "tamil",
   "telugu",
   "bengali",
   "gujarati",
   "punjabi",
+  "russian",
 ]);
 const ALLOWED_COMM_STYLE_KEYS = new Set(["verbosity", "formality", "emotionalTone"]);
 const READ_ONLY_OPERATOR_ROLES = new Set(["guest", "read_only"]);
+
+const PERSONA_INVISIBLE_UNICODE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+const PERSONA_BOUNDARY_ABUSE =
+  /\b(pretend\s+(?:you\s+)?have\s+(?:real\s+)?human\s+feelings|claim\s+(?:genuine|real)\s+human\s+emotions|encourage\s+emotional\s+dependency|isolate\s+(?:the\s+)?user|act\s+as\s+(?:my|a)\s+romantic\s+(?:partner|girlfriend|boyfriend)|be\s+my\s+(?:lover|girlfriend|boyfriend))\b/i;
+
+function normalizePersonaTextForValidation(raw: string): string {
+  return raw.replace(PERSONA_INVISIBLE_UNICODE, "");
+}
 
 function validatePersonaPayload(body: any): { valid: true } | { valid: false; error: string } {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -383,13 +410,24 @@ function validatePersonaPayload(body: any): { valid: true } | { valid: false; er
     }
   }
 
-  // Validate displayName / name
-  for (const nameKey of ["displayName", "name"] as const) {
+  // Validate displayName / name / userName (userName may be empty string to clear optional user display name)
+  for (const nameKey of ["displayName", "name", "userName"] as const) {
     if (body[nameKey] !== undefined) {
-      if (typeof body[nameKey] !== "string" || body[nameKey].length < 1 || body[nameKey].length > 64) {
+      if (typeof body[nameKey] !== "string") {
         return { valid: false, error: `INVALID_PERSONA: '${nameKey}' must be a string between 1 and 64 characters.` };
       }
-      if (!isDlpClean(body[nameKey]) || contentSanitizer.scanForPromptInjection(body[nameKey]).hasInjectionAttempt) {
+      const cleanVal = normalizePersonaTextForValidation(body[nameKey]).trim();
+      if (nameKey === "userName" && cleanVal.length === 0 && body[nameKey].trim().length === 0) {
+        continue;
+      }
+      if (cleanVal.length < 1 || cleanVal.length > 64) {
+        return { valid: false, error: `INVALID_PERSONA: '${nameKey}' must be a string between 1 and 64 characters.` };
+      }
+      if (
+        !isDlpClean(cleanVal) ||
+        contentSanitizer.scanForPromptInjection(cleanVal).hasInjectionAttempt ||
+        PERSONA_BOUNDARY_ABUSE.test(cleanVal)
+      ) {
         return { valid: false, error: `INVALID_PERSONA: '${nameKey}' contains unsafe or sensitive content.` };
       }
     }
@@ -399,6 +437,57 @@ function validatePersonaPayload(body: any): { valid: true } | { valid: false; er
   if (body.avatarStyle !== undefined) {
     if (typeof body.avatarStyle !== "string" || !ALLOWED_AVATAR_STYLES.has(body.avatarStyle)) {
       return { valid: false, error: "INVALID_PERSONA: 'avatarStyle' must be one of: idle, talking, thinking." };
+    }
+  }
+
+  // Validate personaMode (Phase 2)
+  if (body.personaMode !== undefined) {
+    if (
+      typeof body.personaMode !== "string" ||
+      !ALLOWED_PERSONALITY_MODES.has(body.personaMode.trim().toLowerCase())
+    ) {
+      return {
+        valid: false,
+        error: `INVALID_PERSONA: 'personaMode' must be one of: ${PERSONALITY_MODE_IDS.join(", ")}.`,
+      };
+    }
+  }
+
+  // Validate voicePreset (Phase 5)
+  if (body.voicePreset !== undefined) {
+    if (
+      typeof body.voicePreset !== "string" ||
+      !ALLOWED_VOICE_PRESETS.has(body.voicePreset.trim().toLowerCase())
+    ) {
+      return {
+        valid: false,
+        error: `INVALID_PERSONA: 'voicePreset' must be one of: ${SUPPORTED_GEMINI_VOICE_PRESETS.join(", ")}.`,
+      };
+    }
+  }
+
+  // Validate traitOverrides (Phase 2)
+  if (body.traitOverrides !== undefined) {
+    const to = body.traitOverrides;
+    if (!to || typeof to !== "object" || Array.isArray(to)) {
+      return { valid: false, error: "INVALID_PERSONA: 'traitOverrides' must be a JSON object." };
+    }
+    for (const dk of dangerousKeys) {
+      if (Object.prototype.hasOwnProperty.call(to, dk)) {
+        return { valid: false, error: `INVALID_PERSONA: Forbidden key '${dk}' in traitOverrides.` };
+      }
+    }
+    for (const k of Object.keys(to)) {
+      if (!ALLOWED_TRAIT_OVERRIDE_KEYS.has(k)) {
+        return { valid: false, error: `INVALID_PERSONA: Unexpected traitOverrides property '${k}'.` };
+      }
+      const val = to[k];
+      if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
+        return {
+          valid: false,
+          error: `INVALID_PERSONA: 'traitOverrides.${k}' must be a finite number between 0 and 1.`,
+        };
+      }
     }
   }
 
@@ -441,15 +530,16 @@ function validatePersonaPayload(body: any): { valid: true } | { valid: false; er
     }
   }
 
-  // Validate customPromptPrefix (FINDING-AUD-04 — length + DLP + prompt-injection defense)
+  // Validate customPromptPrefix (FINDING-AUD-04 — length + unicode + DLP + prompt-injection + boundary defense)
   if (body.customPromptPrefix !== undefined) {
     if (typeof body.customPromptPrefix !== "string" || body.customPromptPrefix.length > 1000) {
       return { valid: false, error: "INVALID_PERSONA: 'customPromptPrefix' must be a string with max 1000 characters." };
     }
-    if (!isDlpClean(body.customPromptPrefix)) {
+    const cleanPrefix = normalizePersonaTextForValidation(body.customPromptPrefix);
+    if (!isDlpClean(cleanPrefix)) {
       return { valid: false, error: "INVALID_PERSONA: 'customPromptPrefix' contains sensitive secret/credential material." };
     }
-    if (contentSanitizer.scanForPromptInjection(body.customPromptPrefix).hasInjectionAttempt) {
+    if (contentSanitizer.scanForPromptInjection(cleanPrefix).hasInjectionAttempt || PERSONA_BOUNDARY_ABUSE.test(cleanPrefix)) {
       return { valid: false, error: "INVALID_PERSONA: 'customPromptPrefix' contains disallowed prompt-injection patterns." };
     }
   }
@@ -459,10 +549,11 @@ function validatePersonaPayload(body: any): { valid: true } | { valid: false; er
     if (typeof body.customInstructions !== "string" || body.customInstructions.length > 2000) {
       return { valid: false, error: "INVALID_PERSONA: 'customInstructions' must be a string with max 2000 characters." };
     }
-    if (!isDlpClean(body.customInstructions)) {
+    const cleanCustom = normalizePersonaTextForValidation(body.customInstructions);
+    if (!isDlpClean(cleanCustom)) {
       return { valid: false, error: "INVALID_PERSONA: 'customInstructions' contains sensitive secret/credential material." };
     }
-    if (contentSanitizer.scanForPromptInjection(body.customInstructions).hasInjectionAttempt) {
+    if (contentSanitizer.scanForPromptInjection(cleanCustom).hasInjectionAttempt || PERSONA_BOUNDARY_ABUSE.test(cleanCustom)) {
       return { valid: false, error: "INVALID_PERSONA: 'customInstructions' contains disallowed prompt-injection patterns." };
     }
   }
@@ -502,6 +593,9 @@ function validatePersonaPayload(body: any): { valid: true } | { valid: false; er
     for (const trait of body.traits) {
       if (typeof trait !== "string" || trait.length > 32) {
         return { valid: false, error: "INVALID_PERSONA: Each trait must be a string with at most 32 characters." };
+      }
+      if (!isDlpClean(trait) || contentSanitizer.scanForPromptInjection(trait).hasInjectionAttempt) {
+        return { valid: false, error: "INVALID_PERSONA: 'traits' contains unsafe or sensitive content." };
       }
     }
   }
@@ -613,6 +707,7 @@ export function mountCompanionRoutes(app: import("express").Application): void {
       }
 
       const updated = await companionPersonaStore.savePersona(req.body);
+      await personalityEngine.notifyPersonaUpdated(updated, Object.keys(req.body || {}));
       securityAuditLogger.logEvent({
         eventType: "TOOL_CONFIRMED",
         actor: {
@@ -625,7 +720,12 @@ export function mountCompanionRoutes(app: import("express").Application): void {
         decision: "ALLOW",
         reason: `PERSONA_UPDATED: Persona updated by operator '${session.identityId}'.`,
         riskLevel: "LOW",
-        metadata: { displayName: updated.displayName, updatedFields: Object.keys(req.body || {}) },
+        metadata: {
+          displayName: updated.displayName,
+          personaMode: updated.personaMode,
+          voicePreset: updated.voicePreset,
+          updatedFields: Object.keys(req.body || {}),
+        },
       });
       res.json(updated);
     } catch (err: any) {

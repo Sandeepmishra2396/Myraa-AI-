@@ -556,19 +556,31 @@ export default function App() {
   const [userCaption, setUserCaption] = useState<string>("");
   const [characterState, setCharacterState] = useState<"idle" | "thinking" | "talking">("idle");
 
-  const detectEmotionFromText = (text: string): MyraaEmotion => {
-    const lower = text.toLowerCase();
-    if (lower.includes("haha") || lower.includes("lol") || lower.includes("funny") || lower.includes("joke") || lower.includes("hehe") || lower.includes("wink")) return "playful";
-    if (lower.includes("happy") || lower.includes("harmony") || lower.includes("glad") || lower.includes("joy") || lower.includes("wonderful") || lower.includes("love") || lower.includes("smile")) return "happy";
-    if (lower.includes("wow") || lower.includes("awesome") || lower.includes("excited") || lower.includes("amazing") || lower.includes("yay") || lower.includes("incredible") || lower.includes("hype")) return "excited";
-    if (lower.includes("really?") || lower.includes("curious") || lower.includes("interest") || lower.includes("tell me more") || lower.includes("why") || lower.includes("how") || lower.includes("wonder")) return "curious";
-    if (lower.includes("think") || lower.includes("calculat") || lower.includes("analyz") || lower.includes("hmmm") || lower.includes("process") || lower.includes("let me see") || lower.includes("conclude")) return "thinking";
-    if (lower.includes("proud") || lower.includes("achieved") || lower.includes("expert") || lower.includes("skill") || lower.includes("confidence") || lower.includes("succeed")) return "proud";
-    if (lower.includes("sad") || lower.includes("sorry") || lower.includes("unfortunate") || lower.includes("grief") || lower.includes("bad") || lower.includes("regret") || lower.includes("alas") || lower.includes("cry")) return "sad";
-    if (lower.includes("shock") || lower.includes("surprise") || lower.includes("gasp") || lower.includes("unexpected") || lower.includes("seriously") || lower.includes("oh my")) return "surprised";
-    if (lower.includes("blush") || lower.includes("shy") || lower.includes("embarrass") || lower.includes("nervous") || lower.includes("oops") || lower.includes("sorry about")) return "embarrassed";
-    if (lower.includes("what?") || lower.includes("confus") || lower.includes("puzzled") || lower.includes("dont know") || lower.includes("not sure") || lower.includes("wait")) return "confused";
-    return "idle";
+  // Unified Phase 3 canonical backend -> frontend avatar emotion mapper (no duplicate text heuristics)
+  const ALLOWED_AVATAR_EMOTIONS = new Set<MyraaEmotion>([
+    "idle",
+    "happy",
+    "excited",
+    "curious",
+    "thinking",
+    "proud",
+    "sad",
+    "confused",
+    "surprised",
+    "embarrassed",
+    "playful",
+  ]);
+  const BACKEND_TO_AVATAR_EMOTION: Record<string, MyraaEmotion> = {
+    happy: "happy",
+    excited: "excited",
+    curious: "curious",
+    humorous: "playful",
+    playful: "playful",
+    confused: "confused",
+    frustrated: "confused",
+    concerned: "confused",
+    calm: "idle",
+    neutral: "idle",
   };
   const [modelCaption, setModelCaption] = useState<string>("");
   const [showChat, setShowChat] = useState<boolean>(false);
@@ -589,6 +601,34 @@ export default function App() {
   const [errorText, setErrorText] = useState<string | null>(null);
   // Reconnect status — shown as a soft indicator, not the alarming error banner.
   const [reconnectStatus, setReconnectStatus] = useState<string | null>(null);
+
+  // Real-time personality & prosody voice state synchronized with backend
+  const [voiceProsody, setVoiceProsody] = useState<{
+    mode?: string;
+    voicePreset?: string;
+    rate?: number;
+    pitch?: number;
+    warmth?: string;
+    locale?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    fetch("/api/voice/personality")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.ok && data?.voice) {
+          setVoiceProsody({
+            mode: data.voice.mode,
+            voicePreset: data.voice.voicePreset,
+            rate: data.voice.rateMultiplier,
+            pitch: data.voice.pitchMultiplier,
+            warmth: data.voice.warmth,
+            locale: data.voice.locale,
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Real-time code change tracking for line-by-line visual feedback
   const [lastCodeChange, setLastCodeChange] = useState<{
@@ -625,7 +665,7 @@ export default function App() {
   // V2: Settings + wake word state
   const [settings, setSettings] = useState<MyraaSettings>(() => loadSettings());
   const [showSettings, setShowSettings] = useState<boolean>(false);
-  const [settingsRequestedTab, setSettingsRequestedTab] = useState<"general" | "voice" | "system" | "security" | "memory" | "about">("general");
+  const [settingsRequestedTab, setSettingsRequestedTab] = useState<"general" | "personality" | "voice" | "system" | "security" | "memory" | "about">("general");
   const [settingsSingleSection, setSettingsSingleSection] = useState<boolean>(false);
   const showSettingsRef = useRef<boolean>(false);
   useEffect(() => { showSettingsRef.current = showSettings; }, [showSettings]);
@@ -994,12 +1034,7 @@ export default function App() {
             ];
           });
         } else if (role === "model") {
-          setModelCaption((prev) => {
-            const next = prev + text;
-            const newEmotion = detectEmotionFromText(next);
-            setActiveEmotion(newEmotion);
-            return next;
-          });
+          setModelCaption((prev) => prev + text);
           // Clear user caption when model replies
           setUserCaption("");
           setChatMessages((prev) => {
@@ -1021,18 +1056,76 @@ export default function App() {
         }
       },
       onProsodyChange: (prosody: any) => {
-        if (prosody?.emotion) {
-          const map: Record<string, MyraaEmotion> = {
-            happy: "happy",
-            excited: "excited",
-            curious: "curious",
-            concerned: "confused",
-            calm: "idle",
-            neutral: "idle",
-          };
-          const mapped = map[prosody.emotion];
-          if (mapped) setActiveEmotion(mapped);
+        if (prosody) {
+          setVoiceProsody((prev) => ({
+            mode: prosody.personalityMode ?? prev?.mode,
+            voicePreset: prosody.voicePreset ?? prev?.voicePreset,
+            rate: typeof prosody.rate === "number" ? prosody.rate : prev?.rate,
+            pitch: typeof prosody.pitch === "number" ? prosody.pitch : prev?.pitch,
+            warmth: prosody.warmth ?? prev?.warmth,
+            locale: prosody.locale ?? prev?.locale,
+          }));
         }
+        if (prosody?.avatarEmotion && ALLOWED_AVATAR_EMOTIONS.has(prosody.avatarEmotion)) {
+          setActiveEmotion(prosody.avatarEmotion);
+          return;
+        }
+        const key = prosody?.moodCategory || prosody?.emotion;
+        if (key && BACKEND_TO_AVATAR_EMOTION[key]) {
+          setActiveEmotion(BACKEND_TO_AVATAR_EMOTION[key]);
+        }
+      },
+      onVoicePersonalityUpdate: (update) => {
+        setVoiceProsody((prev) => ({
+          mode: update.mode ?? prev?.mode,
+          voicePreset: update.voicePreset ?? prev?.voicePreset,
+          rate: typeof update.rate === "number" ? update.rate : prev?.rate,
+          pitch: typeof update.pitch === "number" ? update.pitch : prev?.pitch,
+          warmth: update.warmth ?? prev?.warmth,
+          locale: update.locale ?? prev?.locale,
+        }));
+      },
+      onFinalTranscription: (_role, text, meta) => {
+        setModelCaption(text);
+        setUserCaption("");
+        if (meta?.prosody) {
+          setVoiceProsody((prev) => ({
+            mode: meta.personalityMode ?? prev?.mode,
+            voicePreset: meta.voicePreset ?? prev?.voicePreset,
+            rate: typeof meta.prosody?.rate === "number" ? meta.prosody.rate : prev?.rate,
+            pitch: typeof meta.prosody?.pitch === "number" ? meta.prosody.pitch : prev?.pitch,
+            warmth: meta.prosody?.warmth ?? prev?.warmth,
+            locale: meta.prosody?.locale ?? prev?.locale,
+          }));
+        }
+        setChatMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === "model" && last.status === "streaming") {
+            return [...prev.slice(0, -1), { ...last, content: text, status: "sent" }];
+          }
+          if (last && last.role === "model" && last.content === text) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: `model-voice-${Date.now()}`,
+              role: "model",
+              content: text,
+              timestamp: Date.now(),
+              status: "sent",
+            },
+          ];
+        });
+      },
+      onInterrupted: () => {
+        setChatMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === "model" && last.status === "streaming") {
+            return [...prev.slice(0, -1), { ...last, status: "sent" }];
+          }
+          return prev;
+        });
       },
       onNotification: (data: any) => {
         if (data.type === "companion_notification" && data.notification) {
@@ -2430,6 +2523,13 @@ export default function App() {
                         iconColor: "text-[#0284C7] dark:text-[#00F0FF]",
                       },
                       {
+                        id: "personality",
+                        label: "PERSONALITY",
+                        icon: Sparkles,
+                        badge: (voiceProsody?.mode || "FRIENDLY").toUpperCase(),
+                        iconColor: "text-cyan-500 dark:text-[#00F0FF]",
+                      },
+                      {
                         id: "voice",
                         label: "VOICE",
                         icon: Mic,
@@ -3528,6 +3628,23 @@ export default function App() {
           onSessionUpdate={(updated) => setRemoteSession(updated)}
           memories={memories}
           onOpenMemoryDashboard={() => setShowMemoryDashboard(true)}
+          onPersonaSaved={() => {
+            fetch("/api/voice/personality")
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (data?.ok && data?.voice) {
+                  setVoiceProsody({
+                    mode: data.voice.mode,
+                    voicePreset: data.voice.voicePreset,
+                    rate: data.voice.rateMultiplier,
+                    pitch: data.voice.pitchMultiplier,
+                    warmth: data.voice.warmth,
+                    locale: data.voice.locale,
+                  });
+                }
+              })
+              .catch(() => {});
+          }}
         />
       </ErrorBoundary>
 
@@ -3552,6 +3669,7 @@ export default function App() {
           onToggleVoice={handleToggleConnection}
           onSendMessage={(text, attachments) => handleSendTextMessage(undefined, text, attachments)}
           themeColor={themeColor}
+          voiceProsody={voiceProsody}
           onOpenVision={() => setShowVisionModal(true)}
           onOpenMemory={() => setShowMemoryDashboard(true)}
         />

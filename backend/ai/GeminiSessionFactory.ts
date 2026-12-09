@@ -32,6 +32,15 @@ import {
   type SecurityContext,
 } from "../security/index.ts";
 import { speechProsodyEngine, languageManager } from "../voice/index.ts";
+import { personalityEngine } from "../personality/PersonalityEngine.ts";
+import { emotionMoodAnalyzer } from "../personality/EmotionMoodAnalyzer.ts";
+import {
+  detectExplicitModeCue,
+  isTechnicalOrSeriousContext,
+} from "../personality/PersonalityModes.ts";
+import { resolveVoicePersonalityProfile } from "../personality/VoicePersonalityConfig.ts";
+import { governingMemoryGate } from "../companion/GoverningMemoryGate.ts";
+import { naturalConversationEngine } from "../conversation/NaturalConversationEngine.ts";
 import { actionContextManager } from "../orchestrator/index.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 
@@ -270,6 +279,7 @@ export async function getCachedInstructions(scope?: LiveInstructionScope): Promi
 /** Pre-warm instruction cache at startup so the first session is near-instant. */
 export async function prewarmInstructions(): Promise<void> {
   try {
+    await personalityEngine.syncRuntimeFromStore().catch(() => {});
     await getCachedInstructions();
     _logStartup("INSTRUCTION_CACHE_WARMED: system prompt cached at startup");
   } catch (e) {
@@ -277,7 +287,7 @@ export async function prewarmInstructions(): Promise<void> {
   }
 }
 
-/** Invalidate cache (call after memory/project/KG commits so next session picks up changes). */
+/** Invalidate cache (call after memory/project/KG/persona commits so next session picks up changes). */
 export function invalidateInstructionsCache(ownerId?: string): void {
   if (!ownerId) {
     _instructionsCacheMap.clear();
@@ -285,11 +295,20 @@ export function invalidateInstructionsCache(ownerId?: string): void {
   }
   const targetOwner = ownerId.trim();
   for (const [key, entry] of _instructionsCacheMap.entries()) {
-    if (key === "local:default" || entry.ownerId === targetOwner) {
+    if (
+      key === "local:default" ||
+      entry.ownerId === targetOwner ||
+      (targetOwner === "local_operator" && !entry.ownerId)
+    ) {
       _instructionsCacheMap.delete(key);
     }
   }
 }
+
+personalityEngine.registerCacheInvalidator(invalidateInstructionsCache);
+governingMemoryGate.onApprovedCommit((saved, request) =>
+  personalityEngine.notifyApprovedMemoryCommitted(saved, request),
+);
 
 export interface LiveTurnBrainResult {
   processed: boolean;
@@ -387,12 +406,14 @@ export async function processCompletedLiveUserTurn(params: {
   let fusedStateSummary = "";
   let activeFile: string | undefined;
   let activeProject: string | undefined;
+  let activeApplication: string | undefined;
   try {
     const { contextFusionEngine } = await import("../intelligence/ContextFusionEngine.ts");
     contextFusionEngine.recordConversationTurn(contextId, "user", cleanText);
     if (!scope.isExternal) {
       const fused = contextFusionEngine.fuseContext(contextId);
       activeFile = fused.currentFile ?? undefined;
+      activeApplication = fused.currentApplication ?? undefined;
       const candidateProject = fused.currentProject ?? undefined;
       if (
         candidateProject &&
@@ -418,6 +439,32 @@ export async function processCompletedLiveUserTurn(params: {
     } catch {
       /* best-effort */
     }
+  }
+
+  // 1b. Phase 4 / 20 — Live NaturalConversationEngine Topic, Entity & Follow-Up Continuity (scoped per contextId)
+  let liveContinuityLine = "";
+  try {
+    const continuity = await naturalConversationEngine.trackLiveTurnAndResolveFollowUp(cleanText, contextId, {
+      activeProject,
+      activeFile,
+      activeApplication: scope.isExternal ? undefined : activeApplication,
+      // Base fusion was already resolved synchronously above; skip redundant OS window polling on the live audio turn hot path.
+      skipWorkspaceFusion: true,
+    });
+    if (!activeFile && continuity.activeFile) {
+      activeFile = continuity.activeFile;
+    }
+    if (!activeProject && continuity.activeProject) {
+      activeProject = continuity.activeProject;
+    }
+    if (
+      continuity.summaryLine &&
+      (continuity.isFollowUp || continuity.resolvedTarget || continuity.isAmbiguous)
+    ) {
+      liveContinuityLine = continuity.summaryLine;
+    }
+  } catch {
+    /* live continuity tracking is best-effort */
   }
 
   // 2. Run CognitiveLearningCoordinator under strict server-bound actor context
@@ -544,6 +591,75 @@ export async function processCompletedLiveUserTurn(params: {
     ? crypto.createHash("sha256").update(turnContextCard).digest("hex")
     : "";
 
+  let turnModeAlignment = "";
+  try {
+    const moodAnalysis = emotionMoodAnalyzer.analyze({
+      query: cleanText,
+      sessionId: effectiveSessionId,
+      isExternal: scope.isExternal,
+      recordTurn: true,
+    });
+
+    if (params.clientWs?.readyState === 1 && typeof params.clientWs?.send === "function") {
+      try {
+        params.clientWs.send(
+          JSON.stringify({
+            type: "emotion_state",
+            emotion: moodAnalysis.emotion,
+            sessionMood: moodAnalysis.sessionMood,
+            prosodyEmotion: moodAnalysis.prosodyEmotion,
+            avatarEmotion: moodAnalysis.avatarEmotion,
+            confidence: moodAnalysis.confidence,
+            meetsConfidenceThreshold: moodAnalysis.meetsConfidenceThreshold,
+            isSarcastic: moodAnalysis.isSarcastic,
+            isFrustrated: moodAnalysis.isFrustrated,
+            isConfused: moodAnalysis.isConfused,
+            source: moodAnalysis.source,
+          }),
+        );
+      } catch {
+        /* ignore dropped ws telemetry frame */
+      }
+    }
+
+    const { profile } = await personalityEngine.resolveProfile({
+      query: cleanText,
+      sessionId: effectiveSessionId,
+      ownerId: scope.ownerId,
+      isExternal: scope.isExternal,
+      emotionAnalysis: moodAnalysis,
+    });
+
+    const alignmentParts: string[] = [];
+    if (
+      (profile.mode.isTechnicalOrSeriousOverride || profile.mode.isExplicitOverride) &&
+      profile.mode.mode !== profile.mode.configuredMode
+    ) {
+      alignmentParts.push(
+        `[TURN PERSONALITY MODE ALIGNMENT] Active Mode: ${profile.mode.label} (${profile.mode.mode}) ` +
+          `[reason=${profile.mode.source}]. Keep this response aligned with ${profile.mode.label} mode ` +
+          `(conciseness=${profile.mode.traits.conciseness}, formality=${profile.mode.traits.formality}, ` +
+          `humor=${profile.mode.traits.humor}, reactionFrequency=${profile.mode.traits.reactionFrequency}, ` +
+          `voiceStyle="${profile.voice.speakingStyle}").`,
+      );
+    }
+    if (
+      moodAnalysis.meetsConfidenceThreshold &&
+      moodAnalysis.guidanceDirective &&
+      (moodAnalysis.emotion !== "neutral" || moodAnalysis.isSarcastic)
+    ) {
+      alignmentParts.push(
+        `[TURN MOOD GUIDANCE] mood=${moodAnalysis.emotion} (session=${moodAnalysis.sessionMood}, confidence=${moodAnalysis.confidence}): ${moodAnalysis.guidanceDirective}`,
+      );
+    }
+    if (liveContinuityLine) {
+      alignmentParts.push(liveContinuityLine);
+    }
+    turnModeAlignment = alignmentParts.join("\n");
+  } catch {
+    /* turn mode/mood alignment is best-effort */
+  }
+
   let contextInjected = false;
   if (params.state) {
     if (contextHash && contextHash !== params.state.lastInjectedHash) {
@@ -555,23 +671,36 @@ export async function processCompletedLiveUserTurn(params: {
     }
   }
 
+  const shouldSendTurnUpdate = Boolean(
+    turnContextCard && (!params.state || contextHash !== params.state.lastInjectedHash),
+  );
   if (
     params.injectIntoLiveSession &&
-    turnContextCard &&
-    typeof params.liveSession?.sendClientContent === "function" &&
-    (!params.state || contextHash !== params.state.lastInjectedHash)
+    (shouldSendTurnUpdate || turnModeAlignment) &&
+    typeof params.liveSession?.sendClientContent === "function"
   ) {
     try {
-      params.liveSession.sendClientContent({
-        turns: [{ role: "user", parts: [{ text: turnContextCard }] }],
-        turnComplete: false,
-      });
-      if (params.state) {
-        params.state.lastInjectedHash = contextHash;
-        params.state.pendingTurnContextCard = null;
-        params.state.pendingTurnContextHash = null;
+      const parts: Array<{ text: string }> = [];
+      if (shouldSendTurnUpdate && turnContextCard) {
+        parts.push({ text: turnContextCard });
       }
-      contextInjected = true;
+      if (turnModeAlignment) {
+        parts.push({ text: turnModeAlignment });
+      }
+      if (parts.length > 0) {
+        params.liveSession.sendClientContent({
+          turns: [{ role: "user", parts }],
+          turnComplete: false,
+        });
+        if (shouldSendTurnUpdate && params.state) {
+          params.state.lastInjectedHash = contextHash;
+          params.state.pendingTurnContextCard = null;
+          params.state.pendingTurnContextHash = null;
+        }
+        if (shouldSendTurnUpdate) {
+          contextInjected = true;
+        }
+      }
     } catch {
       /* best-effort non-blocking turn enrichment */
     }
@@ -3077,14 +3206,29 @@ export class GeminiSessionFactory {
 
     // Use strictly owner/session-scoped cached instructions (TTL: 90s)
     const callerScope = extractLiveCallerScope(clientWs, opts.sessionId);
-    const instructions = await getCachedInstructions({
-      ownerId: callerScope.ownerId,
-      deviceId: callerScope.deviceId,
-      isExternal: callerScope.isExternal,
-      isStepUpAuthenticated: callerScope.isStepUpAuthenticated,
-      sessionId: callerScope.sessionId,
-      includeShared: callerScope.includeShared,
-    });
+    const [instructions, initialPersonality] = await Promise.all([
+      getCachedInstructions({
+        ownerId: callerScope.ownerId,
+        deviceId: callerScope.deviceId,
+        isExternal: callerScope.isExternal,
+        isStepUpAuthenticated: callerScope.isStepUpAuthenticated,
+        sessionId: callerScope.sessionId,
+        includeShared: callerScope.includeShared,
+      }),
+      personalityEngine
+        .resolveProfile({
+          ownerId: callerScope.ownerId,
+          userId: callerScope.ownerId,
+          isExternal: callerScope.isExternal,
+          sessionId: callerScope.sessionId,
+        })
+        .catch(() => null),
+    ]);
+    const initialVoiceProfile = initialPersonality?.profile?.voice;
+    const sessionVoicePreset = initialVoiceProfile?.voicePreset || "Aoede";
+    const sessionPersonalityMode = initialPersonality?.profile?.mode?.configuredMode || "friendly";
+    const sessionTraitOverrides = initialPersonality?.profile?.mode?.traits;
+    const sessionResolvedLanguage = initialPersonality?.profile?.languagePolicy?.language || "hindi";
 
 
     const sendToClient = (payload: unknown) => {
@@ -3195,7 +3339,7 @@ export class GeminiSessionFactory {
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } },
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: sessionVoicePreset } },
         },
         ...(liveModel.includes("extended-thinking")
           ? { thinkingConfig: { thinkingLevel: "low" as any } }
@@ -3237,6 +3381,18 @@ export class GeminiSessionFactory {
           if (message.serverContent?.interrupted) {
             console.log("[Myraa Interrupted!]");
             userTurnActive = false;
+            const interruptedPartial = currentModelResponseRef.text.trim();
+            if (interruptedPartial) {
+              sendToClient({
+                type: "transcription_final",
+                role: "model",
+                text: interruptedPartial,
+                interrupted: true,
+                voicePreset: sessionVoicePreset,
+                personalityMode: sessionPersonalityMode,
+              });
+              currentModelResponseRef.text = "";
+            }
             sendToClient({ type: "interrupted" });
           }
 
@@ -3244,9 +3400,9 @@ export class GeminiSessionFactory {
           if (message.serverContent?.turnComplete) {
             userTurnActive = false;
             finalizePendingVoiceUserTurn(true);
-            sendToClient({ type: "turnComplete" });
 
             if (currentModelResponseRef.text.trim()) {
+              const spokenText = currentModelResponseRef.text.trim();
               const lastUserTurn = [...dialogueHistory].reverse().find((t) => t.role === "user")?.text;
               const liveSessionId = "live-session";
               let targetLanguage = languageManager.getActiveLanguage(liveSessionId);
@@ -3254,23 +3410,72 @@ export class GeminiSessionFactory {
                 const turnAnalysis = languageManager.processUserTurn(lastUserTurn, liveSessionId);
                 targetLanguage = turnAnalysis.activeLanguage;
               }
+              const turnQuery = lastUserTurn || spokenText;
+              const isTechTurn = isTechnicalOrSeriousContext(turnQuery);
+              const explicitTurnMode = detectExplicitModeCue(lastUserTurn);
+              const turnMode = isTechTurn
+                ? "professional"
+                : (explicitTurnMode ?? sessionPersonalityMode);
+              const turnTraits = isTechTurn ? undefined : sessionTraitOverrides;
+              const turnVoiceProfile = resolveVoicePersonalityProfile({
+                mode: turnMode,
+                configuredMode: sessionPersonalityMode,
+                traitOverrides: turnTraits,
+                explicitVoicePreset: initialVoiceProfile?.voicePresetSource === "explicit_preference"
+                  ? sessionVoicePreset
+                  : undefined,
+                language: targetLanguage,
+                isTechnicalOrSeriousOverride: isTechTurn,
+              });
+              const turnVoicePreset = turnVoiceProfile.voicePreset || sessionVoicePreset;
+
+              // Compute prosody/emotion metadata WITHOUT mutating Gemini Live's already-spoken transcript text
               const prosodyResult = speechProsodyEngine.transformSpeech(
-                currentModelResponseRef.text,
-                { userPrompt: lastUserTurn, forceLanguage: targetLanguage, conversationId: liveSessionId }
+                spokenText,
+                {
+                  userPrompt: lastUserTurn,
+                  forceLanguage: targetLanguage,
+                  conversationId: liveModelCtxIdForProsody(),
+                  personalityMode: turnMode,
+                  traitOverrides: turnTraits,
+                  voicePreset: turnVoicePreset,
+                  isLiveSpokenTranscript: true,
+                },
               );
+              function liveModelCtxIdForProsody() {
+                return callerScope.ownerId
+                  ? `${callerScope.isExternal ? "ext" : "loc"}:${callerScope.ownerId}:${callerScope.sessionId || sessionId}`
+                  : (callerScope.sessionId || sessionId || "default");
+              }
+
+              const canonicalText = prosodyResult.expressiveText.trim() || spokenText;
               sendToClient({
                 type: "speech_prosody",
                 prosody: prosodyResult.profile,
                 audioHints: prosodyResult.audioHints,
                 qualityGate: prosodyResult.qualityGate,
               });
+              sendToClient({
+                type: "transcription_final",
+                role: "model",
+                text: canonicalText,
+                voicePreset: prosodyResult.profile.voicePreset || turnVoicePreset,
+                personalityMode: prosodyResult.profile.personalityMode || turnMode,
+                prosody: prosodyResult.profile,
+              });
 
               dialogueHistory.push({
                 role: "model",
-                text: prosodyResult.expressiveText,
+                text: canonicalText,
               });
+              naturalConversationEngine.recordLiveModelTurn(
+                canonicalText,
+                liveModelCtxIdForProsody(),
+              );
               currentModelResponseRef.text = "";
             }
+
+            sendToClient({ type: "turnComplete" });
 
             actionContextManager.consumeLastUserUtterance("default");
 
@@ -3713,6 +3918,12 @@ export class GeminiSessionFactory {
     });
 
     (session as any).sessionId = sessionId;
+    (session as any).voicePersonalityState = {
+      mode: sessionPersonalityMode,
+      voicePreset: sessionVoicePreset,
+      language: sessionResolvedLanguage,
+      capabilities: initialVoiceProfile?.capabilities,
+    };
 
     (session as any).requestSessionRotation = (reason: string = "project_switch") => {
       if (isStaleSession()) return;

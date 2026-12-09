@@ -41,10 +41,12 @@ import { remoteStore } from "../../backend/remote/RemoteStore.ts";
 import { planStore } from "../../backend/planner/PlanStore.ts";
 import { LIVE_TOOLS } from "../../backend/ai/GeminiSessionFactory.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
+import { pairingManager } from "../../backend/remote/PairingManager.ts";
 import type { SecurityContext } from "../../backend/security/SecurityTypes.ts";
 
 describe("Phase 27 — Mobile Autonomous Workflow Engine", () => {
   const testDeviceId = "test_companion_device_01";
+  let testDeviceToken = "";
   const secContext: SecurityContext = {
     identityId: testDeviceId,
     role: "standard",
@@ -65,13 +67,15 @@ describe("Phase 27 — Mobile Autonomous Workflow Engine", () => {
     emergencyStopCoordinator.reset("test_setup");
     securityPolicyEngine.setMode("BALANCED");
 
-    // Register active device in remoteStore
+    // Register active device in remoteStore with real signed token for SEC-08 HTTP endpoints
+    testDeviceToken = pairingManager.signDeviceToken(testDeviceId, "standard", "mobile");
     await remoteStore.saveDevice({
       id: testDeviceId,
       name: "Pixel 9 Pro Workflow Companion",
       deviceType: "mobile",
       role: "standard",
-      tokenHash: "dummy_hash_p27",
+      roleExplicit: true,
+      tokenHash: pairingManager.hashToken(testDeviceToken),
       pairedAt: new Date().toISOString(),
       lastSeenAt: new Date().toISOString(),
       revoked: false,
@@ -604,7 +608,10 @@ describe("Phase 27 — Mobile Autonomous Workflow Engine", () => {
     it("POST /api/remote/workflow/execute runs voice workflow", async () => {
       const res = await fetch(`${baseUrl}/api/remote/workflow/execute`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${testDeviceToken}`,
+        },
         body: JSON.stringify({
           query: "Kal ka schedule check karo aur important tasks batao",
           preferredLanguage: "hinglish",
@@ -624,7 +631,10 @@ describe("Phase 27 — Mobile Autonomous Workflow Engine", () => {
       });
 
       const res = await fetch(`${baseUrl}/api/remote/workflow/${plan.id}`, {
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${testDeviceToken}`,
+        },
       });
 
       expect(res.status).toBe(200);
@@ -642,7 +652,10 @@ describe("Phase 27 — Mobile Autonomous Workflow Engine", () => {
 
       const res = await fetch(`${baseUrl}/api/remote/workflow/${draftRes.planId}/confirm`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${testDeviceToken}`,
+        },
         body: JSON.stringify({ checkpointId: cpId, approved: true }),
       });
 

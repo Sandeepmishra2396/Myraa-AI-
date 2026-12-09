@@ -53,6 +53,14 @@ export interface ChatInterfaceProps {
   themeColor?: string;
   onOpenVision?: () => void;
   onOpenMemory?: () => void;
+  voiceProsody?: {
+    mode?: string;
+    voicePreset?: string;
+    rate?: number;
+    pitch?: number;
+    warmth?: string;
+    locale?: string;
+  } | null;
 }
 
 const QUICK_PROMPTS = [
@@ -71,6 +79,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   characterState,
   onToggleVoice,
   onSendMessage,
+  voiceProsody,
 }) => {
   const [inputText, setInputText] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -209,14 +218,69 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
     setTimeout(() => setCopiedTranscript(false), 2000);
   };
 
-  // Read message aloud using SpeechSynthesis if not voice-muted
-  const handleSpeakAloud = (text: string) => {
+  // Cancel active browser TTS cleanly whenever voice mute is enabled
+  useEffect(() => {
+    if (isVoiceMuted && typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
+  }, [isVoiceMuted]);
+
+  // Read message aloud using SpeechProsodyEngine metadata + supported SpeechSynthesisUtterance controls
+  const handleSpeakAloud = async (text: string) => {
     if (isVoiceMuted || typeof window === "undefined" || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
-    const cleanText = text.replace(/[*#`_~[\]()]/g, " ").trim();
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.rate = 1.05;
-    utterance.pitch = 1.0;
+    const rawClean = text.replace(/[*#`_~[\]()]/g, " ").replace(/\s+/g, " ").trim();
+    if (!rawClean) return;
+
+    let spokenText = rawClean;
+    let rate = typeof voiceProsody?.rate === "number" ? voiceProsody.rate : 1.0;
+    let pitch = typeof voiceProsody?.pitch === "number" ? voiceProsody.pitch : 1.0;
+    let locale = voiceProsody?.locale || "en-IN";
+
+    try {
+      const resp = await fetch("/api/voice/prosody", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: rawClean,
+          context: {
+            personalityMode: voiceProsody?.mode,
+            voicePreset: voiceProsody?.voicePreset,
+          },
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (typeof data?.expressiveText === "string" && data.expressiveText.trim()) {
+          spokenText = data.expressiveText.trim();
+        }
+        if (typeof data?.profile?.rate === "number") rate = data.profile.rate;
+        if (typeof data?.profile?.pitch === "number") pitch = data.profile.pitch;
+        if (typeof data?.profile?.locale === "string" && data.profile.locale) {
+          locale = data.profile.locale;
+        }
+      }
+    } catch {
+      /* Offline/sandbox fallback uses active voiceProsody state */
+    }
+
+    if (isVoiceMuted) return;
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    // Apply only Web Speech API natively supported controls (rate, pitch, lang/voice)
+    utterance.rate = Math.max(0.5, Math.min(2.0, Number(rate) || 1.0));
+    utterance.pitch = Math.max(0.5, Math.min(2.0, Number(pitch) || 1.0));
+    utterance.lang = locale;
+    try {
+      const availableVoices = window.speechSynthesis.getVoices?.() || [];
+      const matchingVoice = availableVoices.find(
+        (v) => v.lang && v.lang.toLowerCase().startsWith(locale.split("-")[0].toLowerCase()),
+      );
+      if (matchingVoice) {
+        utterance.voice = matchingVoice;
+      }
+    } catch {}
     window.speechSynthesis.speak(utterance);
   };
 

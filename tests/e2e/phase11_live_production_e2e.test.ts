@@ -970,56 +970,6 @@ describe("Phase 11 — Production Deployment, Live E2E Verification & Final Prod
     });
   });
 
-  // ===========================================================================
-  // 9. LIVE RENDER PRODUCTION ENDPOINT VERIFICATION
-  // ===========================================================================
-  describe("9. Live Render Production Endpoint Verification (https://myraa-ai-q0h3.onrender.com)", () => {
-    const LIVE_URL = process.env.MYRAA_LIVE_RENDER_URL || "https://myraa-ai-q0h3.onrender.com";
-
-    it("9.1 verifies live Render /health, security headers, /api/ux/state, and /api/remote/connection-status", async () => {
-      let healthRes: Response;
-      try {
-        healthRes = await fetch(`${LIVE_URL}/health`, {
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch {
-        // Offline environment fallback
-        return;
-      }
-
-      expect(healthRes.status).toBe(200);
-      expect(healthRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
-      expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
-
-      const health = await healthRes.json();
-      expect(health.status).toBe("ok");
-      expect(health.service).toBe("myraa-backend");
-      expect(health.environment).toBe("production");
-      expect(health.hasApiKey).toBe(true);
-      expect(health.emergencyStop).toBe(false);
-      expect(health.securityLockdown).toBe(false);
-
-      // Verify production HTTP key mutation lock on live Render
-      const mutateKeyRes = await fetch(`${LIVE_URL}/api/config/apikey`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apiKey: "AIzaSyBlockedOnLiveRender123456789" }),
-      });
-      expect([401, 403]).toContain(mutateKeyRes.status);
-
-      // Verify live /api/ux/state
-      const uxRes = await fetch(`${LIVE_URL}/api/ux/state`);
-      expect(uxRes.status).toBe(200);
-      const uxState = await uxRes.json();
-      expect(uxState.mobile).toBeDefined();
-      expect(uxState.desktop).toBeDefined();
-
-      // Verify live /api/remote/connection-status
-      const connRes = await fetch(`${LIVE_URL}/api/remote/connection-status`);
-      expect(connRes.status).toBe(200);
-      const conn = await connRes.json();
-      expect(conn.connectionState).toBeDefined();
-      expect(conn.geminiState).toBeDefined();
-    }, 30000);
-  });
+  // External live Render endpoint check moved to tests/external/live_render_production.external.test.ts
+  // (Run via `npm run test:external`)
 });

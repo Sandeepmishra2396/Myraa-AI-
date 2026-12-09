@@ -38,6 +38,7 @@ import { ToolOrchestrator } from "../../backend/tools/ToolOrchestrator.ts";
 import { mobileWorkflowManager } from "../../backend/workflow/MobileWorkflowManager.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
 import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
+import { pairingManager } from "../../backend/remote/PairingManager.ts";
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
 import { emergencyStopCoordinator } from "../../backend/remote/EmergencyStopCoordinator.ts";
 import { remoteStore } from "../../backend/remote/RemoteStore.ts";
@@ -858,7 +859,7 @@ describe("Adversarial / Security", () => {
       },
     };
 
-    // Direct invocation without checkpoint token
+    // Direct invocation without checkpoint token (blocked at dispatch gate while desktop gate locked)
     await (orchestrator as any)._handleDesktopTool(
       { name: "writeCodeFile", args: { path: "README.md", content: "test" } },
       mockSession,
@@ -867,8 +868,19 @@ describe("Adversarial / Security", () => {
     expect(sentResponse).toBeTruthy();
     const output = sentResponse.functionResponses[0].response.output;
     expect(output.blocked).toBe(true);
-    expect(output.error).toMatch(/safety gate blocked execution/i);
+    expect(output.error).toMatch(/safety gate blocked execution|desktop control is locked/i);
     expect(output.checkpointRequired).toBe(true);
+
+    // Direct invocation with invalid/tampered checkpoint token (strictly rejected at checkpoint validator)
+    sentResponse = null;
+    await (orchestrator as any)._handleDesktopTool(
+      { name: "writeCodeFile", args: { path: "README.md", content: "test", checkpointId: "invalid-cp-token" } },
+      mockSession,
+    );
+    expect(sentResponse).toBeTruthy();
+    const cpOutput = sentResponse.functionResponses[0].response.output;
+    expect(cpOutput.blocked).toBe(true);
+    expect(cpOutput.error).toMatch(/safety gate blocked execution/i);
   });
 
   it("DISPATCH-LAYER SAFETY GATE: blocks modifying tool with path traversal even if checkpoint passed", async () => {
@@ -1484,22 +1496,25 @@ describe("Stage 10.3 P2: TaskPlan.projectId Stamping & Cross-Project Isolation",
 
   // ── Mobile tests (15–17) ───────────────────────────────────────────────────
 
-  const registerTestMobileDevice = async (deviceId: string, role: "admin" | "standard" | "read_only") => {
+  const registerTestMobileDevice = async (deviceId: string, role: "admin" | "standard" | "read_only"): Promise<string> => {
+    const devToken = pairingManager.signDeviceToken(deviceId, role, "mobile");
     await remoteStore.saveDevice({
       id: deviceId,
       name: `Mobile ${deviceId}`,
       deviceType: "mobile",
       role,
-      tokenHash: `hash_${deviceId}`,
+      roleExplicit: true,
+      tokenHash: pairingManager.hashToken(devToken),
       pairedAt: new Date().toISOString(),
       lastSeenAt: new Date().toISOString(),
       revoked: false,
     });
+    return devToken;
   };
 
   it("P2-15: Mobile workflow with valid Project A selection stamps Project A on disk (direct & HTTP)", async () => {
     const devId = "p2_mobile_alpha";
-    await registerTestMobileDevice(devId, "standard");
+    const devToken = await registerTestMobileDevice(devId, "standard");
     const mobileSec: SecurityContext = {
       identityId: devId,
       role: "standard",
@@ -1518,11 +1533,14 @@ describe("Stage 10.3 P2: TaskPlan.projectId Stamping & Cross-Project Isolation",
     createdPlanIds.push(res.planId);
     expect((await new PlanStore().getPlan(res.planId))?.projectId).toBe(projA.id);
 
-    // Also verify via HTTP POST /api/remote/workflow/execute (localhost)
+    // Also verify via HTTP POST /api/remote/workflow/execute (SEC-08 authenticated Bearer device token)
     await ensureHttpServer();
     const httpRes = await fetch(`${baseUrl}/api/remote/workflow/execute`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${devToken}`,
+      },
       body: JSON.stringify({
         query: "Kal ka schedule check karo",
         deviceId: devId,
@@ -1567,7 +1585,7 @@ describe("Stage 10.3 P2: TaskPlan.projectId Stamping & Cross-Project Isolation",
     const roDevId = "p2_mobile_ro";
     const stdDevId = "p2_mobile_std";
     await registerTestMobileDevice(roDevId, "read_only");
-    await registerTestMobileDevice(stdDevId, "standard");
+    const stdToken = await registerTestMobileDevice(stdDevId, "standard");
 
     const beforeCount = (await new PlanStore().listPlans()).length;
 
@@ -1585,7 +1603,10 @@ describe("Stage 10.3 P2: TaskPlan.projectId Stamping & Cross-Project Isolation",
     await ensureHttpServer();
     const badHttp = await fetch(`${baseUrl}/api/remote/workflow/execute`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${stdToken}`,
+      },
       body: JSON.stringify({
         query: "Kal ka schedule check karo",
         deviceId: stdDevId,

@@ -37,6 +37,21 @@ import { languageManager } from "./LanguageManager.ts";
 import { sentenceQualityGate } from "./SentenceQualityGate.ts";
 import { naturalReactionEngine } from "./NaturalReactionEngine.ts";
 import { humanConversationEngine } from "./HumanConversationEngine.ts";
+import {
+  emotionMoodAnalyzer,
+  mapToAvatarEmotion,
+} from "../personality/EmotionMoodAnalyzer.ts";
+import {
+  isTechnicalOrSeriousContext,
+  normalizePersonalityMode,
+  type PersonalityModeId,
+  type PersonalityTraitVector,
+} from "../personality/PersonalityModes.ts";
+import {
+  resolveVoicePersonalityProfile,
+  type GeminiVoicePreset,
+  type ResolvedVoicePersonalityProfile,
+} from "../personality/VoicePersonalityConfig.ts";
 
 export interface ProsodyContext {
   userPrompt?: string;
@@ -46,9 +61,15 @@ export interface ProsodyContext {
   taskSuccess?: boolean;
   isCode?: boolean;
   isFactual?: boolean;
+  isTechnical?: boolean;
+  isSerious?: boolean;
   forceEmotion?: EmotionState;
   forceNoFiller?: boolean;
   forceLanguage?: DetectedLanguage;
+  personalityMode?: PersonalityModeId;
+  traitOverrides?: Partial<PersonalityTraitVector>;
+  voicePreset?: GeminiVoicePreset;
+  isLiveSpokenTranscript?: boolean;
   conversationId?: string;
 }
 
@@ -220,6 +241,28 @@ export class SpeechProsodyEngine {
       }
     }
 
+    // Phase 3 enhancement: prevent bitter sarcasm from being misread as cheerful 'happy',
+    // and reflect clear user frustration/confusion cleanly via unified EmotionMoodAnalyzer.
+    if (context?.userPrompt) {
+      const moodCheck = emotionMoodAnalyzer.analyze({
+        query: context.userPrompt,
+        responseText: text,
+        sessionId: context.conversationId,
+        recordTurn: false,
+      });
+      if (moodCheck.isSarcastic && (highest === "happy" || highest === "excited")) {
+        return moodCheck.prosodyEmotion;
+      }
+      if (
+        (moodCheck.emotion === "frustrated" || moodCheck.emotion === "confused") &&
+        moodCheck.meetsConfidenceThreshold &&
+        highest !== "curious" &&
+        highest !== "calm"
+      ) {
+        return "concerned";
+      }
+    }
+
     return highest;
   }
 
@@ -233,8 +276,40 @@ export class SpeechProsodyEngine {
   ): ProsodyDecision {
     const language = forcedLanguage || context?.forceLanguage || this.detectLanguage(text, context);
     const emotion = this.detectEmotion(text, context);
-    const isTechnical = context?.isCode || this.isPurelyTechnicalOrFactual(text, context?.userPrompt);
-    const isUrgent = context?.isEmergency || false;
+    const isTechnical =
+      context?.isCode ||
+      context?.isTechnical ||
+      this.isPurelyTechnicalOrFactual(text, context?.userPrompt);
+    const isUrgent = context?.isEmergency || context?.isSerious || false;
+    const isTechOrSerious = isTechnicalOrSeriousContext(`${context?.userPrompt || ""} ${text}`, {
+      isTechnical,
+      isCode: context?.isCode,
+      isError: context?.isError,
+      isEmergency: context?.isEmergency,
+      isSerious: context?.isSerious,
+    });
+    const configuredMode =
+      normalizePersonalityMode(context?.personalityMode) ??
+      naturalReactionEngine.getPersonalityMode();
+    const moodForVoice =
+      context?.userPrompt || context?.conversationId
+        ? emotionMoodAnalyzer.analyze({
+            query: context?.userPrompt,
+            responseText: text,
+            sessionId: context?.conversationId,
+            recordTurn: false,
+          })
+        : undefined;
+    const voiceProfile = resolveVoicePersonalityProfile({
+      mode: configuredMode,
+      configuredMode,
+      traitOverrides: context?.traitOverrides ?? naturalReactionEngine.getTraitOverrides(),
+      explicitVoicePreset: context?.voicePreset,
+      language,
+      emotion,
+      emotionAnalysis: moodForVoice,
+      isTechnicalOrSeriousOverride: isTechOrSerious,
+    });
 
     // ── 1. Reaction Decision ────────────────────────────────────────────────
     let shouldAddReaction = false;
@@ -242,13 +317,16 @@ export class SpeechProsodyEngine {
 
     const fillerAllowed =
       !context?.forceNoFiller &&
+      !context?.isLiveSpokenTranscript &&
       !isTechnical &&
       !isUrgent &&
+      voiceProfile.allowReactions &&
+      voiceProfile.mode !== "professional" &&
       emotion !== "neutral" && // Rule: Do not add filler to neutral/factual responses
       !this.lastTurnHadFiller; // Rule: Avoid adding filler to every sentence / consecutive turns
 
     if (fillerAllowed) {
-      // Check if naturalReactionEngine detects playful banter or teasing
+      // Check NaturalReactionEngine as the authoritative mode/policy reaction gate
       const reactionDecision = naturalReactionEngine.decideReaction(
         text,
         emotion,
@@ -259,9 +337,13 @@ export class SpeechProsodyEngine {
           isEmergency: context?.isEmergency,
           isFactual: context?.isFactual,
           isCode: context?.isCode,
+          isTechnical: context?.isTechnical,
+          isSerious: context?.isSerious,
           isGreeting: context?.isGreeting,
           taskSuccess: context?.taskSuccess,
           forceNoReaction: context?.forceNoFiller,
+          personalityMode: voiceProfile.mode,
+          traitOverrides: context?.traitOverrides,
         }
       );
 
@@ -271,15 +353,22 @@ export class SpeechProsodyEngine {
         this.recordFillerUsage(selectedReaction);
         this.lastTurnHadFiller = true;
       } else {
-        const candidates = this.getCandidatesForEmotion(emotion, language);
-        const eligible = candidates.filter((c) => this.isFillerEligible(c));
+        // Strictly honor Professional mode, hard guards, and reaction policy suppression (never bypass!)
+        const suppressedByPolicy =
+          reactionDecision.mode === "professional" ||
+          /prohibits|suppresses|requires direct|Forced no reaction/i.test(reactionDecision.reason);
+        if (!suppressedByPolicy) {
+          const candidates = this.getCandidatesForEmotion(emotion, language);
+          const eligible = candidates.filter((c) => this.isFillerEligible(c));
 
-        if (eligible.length > 0) {
-          // Pick reaction that fits best
-          selectedReaction = this.selectBestCandidate(eligible, text);
-          shouldAddReaction = true;
-          this.recordFillerUsage(selectedReaction);
-          this.lastTurnHadFiller = true;
+          if (eligible.length > 0) {
+            selectedReaction = this.selectBestCandidate(eligible, text);
+            shouldAddReaction = true;
+            this.recordFillerUsage(selectedReaction);
+            this.lastTurnHadFiller = true;
+          } else {
+            this.lastTurnHadFiller = false;
+          }
         } else {
           this.lastTurnHadFiller = false;
         }
@@ -289,12 +378,15 @@ export class SpeechProsodyEngine {
     }
 
     // ── 2. Light Laughter Decision ──────────────────────────────────────────
-    // Rule: Contextual light laughter ONLY when playful, humorous, or joyful.
-    // NEVER on concerned, neutral, technical, or error contexts.
+    // Rule: Contextual light laughter ONLY when mode & emotion allow playful humor.
+    // NEVER on Professional, Caring, concerned, neutral, technical, or error contexts.
     let shouldAddLaughter = false;
     let laughterToken: string | null = null;
 
     if (
+      !context?.isLiveSpokenTranscript &&
+      voiceProfile.allowLaughter &&
+      voiceProfile.mode !== "professional" &&
       (emotion === "happy" || emotion === "excited") &&
       !isTechnical &&
       !context?.isError
@@ -308,14 +400,14 @@ export class SpeechProsodyEngine {
     }
 
     // ── 3. Speaking Speed & Pitch ───────────────────────────────────────────
-    const { rate, pitch } = this.computeRateAndPitch(emotion, isUrgent, language);
+    const { rate, pitch } = this.computeRateAndPitch(emotion, isUrgent, language, voiceProfile);
 
     // ── 4. Warmth & Sentence Ending ─────────────────────────────────────────
-    const warmth = this.computeWarmth(emotion);
+    const warmth = this.computeWarmth(emotion, voiceProfile);
     const sentenceEnding = this.computeSentenceEnding(text, emotion, language);
 
     // ── 5. Contextual Pauses & Sentence Rhythm ──────────────────────────────
-    const pauses = this.calculatePauseMarkers(text, emotion);
+    const pauses = this.calculatePauseMarkers(text, emotion, voiceProfile.pauseScale);
 
     // ── 6. Emphasis on Important Words ──────────────────────────────────────
     const emphasisWords = this.identifyEmphasisWords(text, emotion);
@@ -347,10 +439,22 @@ export class SpeechProsodyEngine {
     const cleanRaw = this.sanitizeRoleplayIfAny(rawText);
     const language = context?.forceLanguage || this.detectLanguage(cleanRaw, context);
 
-    // Pass through SentenceQualityGate before prosody & speech transformation
-    const qualityGate = sentenceQualityGate.validateAndRefine(cleanRaw, language, {
-      userPrompt: context?.userPrompt,
-    });
+    // For already-spoken Gemini Live transcripts, keep spoken text verbatim (never inject un-spoken fillers or rewrite words)
+    const isLiveTranscript = Boolean(context?.isLiveSpokenTranscript);
+
+    // Pass through SentenceQualityGate before prosody & speech transformation (for TTS / text generation)
+    const qualityGate = isLiveTranscript
+      ? {
+          originalText: cleanRaw,
+          refinedText: cleanRaw,
+          isValid: true,
+          issuesFound: [],
+          wasRewritten: false,
+          confidence: 1.0,
+        }
+      : sentenceQualityGate.validateAndRefine(cleanRaw, language, {
+          userPrompt: context?.userPrompt,
+        });
     const validatedText = qualityGate.refinedText;
 
     // Auto-detect code context in the validated text; merge into context so all
@@ -365,35 +469,82 @@ export class SpeechProsodyEngine {
 
     const emotion = this.detectEmotion(validatedText, enrichedContext);
     const decision = this.decideProsody(validatedText, enrichedContext, language);
+    const moodAnalysis = emotionMoodAnalyzer.analyze({
+      query: enrichedContext?.userPrompt,
+      responseText: validatedText,
+      sessionId: enrichedContext?.conversationId,
+      recordTurn: false,
+      contextFlags: {
+        isError: enrichedContext?.isError,
+        isEmergency: enrichedContext?.isEmergency,
+        isFactual: enrichedContext?.isFactual,
+        isCode: enrichedContext?.isCode,
+        isGreeting: enrichedContext?.isGreeting,
+        taskSuccess: enrichedContext?.taskSuccess,
+        forceEmotion: enrichedContext?.forceEmotion,
+      },
+    });
+    const configuredMode =
+      normalizePersonalityMode(enrichedContext?.personalityMode) ??
+      naturalReactionEngine.getPersonalityMode();
+    const isTechOrSerious = isTechnicalOrSeriousContext(
+      `${enrichedContext?.userPrompt || ""} ${validatedText}`,
+      {
+        isTechnical: enrichedContext?.isTechnical,
+        isCode: enrichedContext?.isCode,
+        isError: enrichedContext?.isError,
+        isEmergency: enrichedContext?.isEmergency,
+        isSerious: enrichedContext?.isSerious,
+      },
+    );
+    const voiceProfile = resolveVoicePersonalityProfile({
+      mode: configuredMode,
+      configuredMode,
+      traitOverrides: enrichedContext?.traitOverrides ?? naturalReactionEngine.getTraitOverrides(),
+      explicitVoicePreset: enrichedContext?.voicePreset,
+      language,
+      emotion,
+      emotionAnalysis: moodAnalysis,
+      isTechnicalOrSeriousOverride: isTechOrSerious,
+    });
+    const avatarEmotion = mapToAvatarEmotion({
+      emotionCategory: moodAnalysis.emotion,
+      prosodyEmotion: emotion,
+      isHumorous: moodAnalysis.isHumorous,
+      isSarcastic: moodAnalysis.isSarcastic,
+      confidence: Math.max(moodAnalysis.confidence, emotion !== "neutral" ? 0.8 : 0),
+    });
 
     let expressiveText = validatedText;
 
-    // Apply laughter if appropriate and not already present
-    if (decision.shouldAddLaughter && decision.laughterToken) {
-      if (!/haha|hehe|हाहा|हंसी|হাহা|はは|ふふ|ஹாஹா|హాహా|ха-ха|\*giggles\*/i.test(expressiveText)) {
-        expressiveText = `${decision.laughterToken} ${expressiveText}`;
+    if (!isLiveTranscript) {
+      // Apply laughter if appropriate and not already present
+      if (decision.shouldAddLaughter && decision.laughterToken) {
+        if (!/haha|hehe|हाहा|हंसी|হাহা|はは|ふふ|ஹாஹா|హాహా|ха-ха|\*giggles\*/i.test(expressiveText)) {
+          expressiveText = `${decision.laughterToken} ${expressiveText}`;
+        }
       }
-    }
 
-    // Apply short natural reaction at beginning if appropriate and not already present
-    if (decision.shouldAddReaction && decision.reaction) {
-      const startsWithReaction =
-        expressiveText.startsWith(decision.reaction) ||
-        /^(hmm|ohh|oh|aha|haha|wait|oho|achha|acha|are waah|arre|हम्म|अच्छा|अरे वाह|हाहा|বাহ|হুম|わあ|えーと|ஆஹா|ஆமாம்|ఆహా|సరే|Ого|Хм)\b/iu.test(
-          expressiveText
-        );
-      if (!startsWithReaction) {
-        expressiveText = `${decision.reaction} ${expressiveText}`;
+      // Apply short natural reaction at beginning if appropriate and not already present
+      if (decision.shouldAddReaction && decision.reaction) {
+        const startsWithReaction =
+          expressiveText.startsWith(decision.reaction) ||
+          /^(hmm|ohh|oh|aha|haha|wait|oho|achha|acha|are waah|arre|हम्म|अच्छा|अरे वाह|हाहा|বাহ|হুম|わあ|えーと|ஆஹா|ஆமாம்|ఆహా|సరే|Ого|Хм)\b/iu.test(
+            expressiveText
+          );
+        if (!startsWithReaction) {
+          expressiveText = `${decision.reaction} ${expressiveText}`;
+        }
       }
-    }
 
-    // Apply conversational pauses & sentence rhythm
-    expressiveText = this.applyRhythmicPausesToText(expressiveText);
+      // Apply conversational pauses & sentence rhythm
+      expressiveText = this.applyRhythmicPausesToText(expressiveText);
+    }
 
     // Build valid SSML markup for TTS systems
     const ssml = this.buildSsml(expressiveText, decision, emotion);
 
-    const pacing = humanConversationEngine.selectPacing(context?.userPrompt || "");
+    const pacing = humanConversationEngine.selectPacing(context?.userPrompt || "", voiceProfile.mode);
     const pauseAverageMs =
       decision.pauses.length > 0
         ? Math.round(decision.pauses.reduce((acc, p) => acc + p.durationMs, 0) / decision.pauses.length)
@@ -401,6 +552,15 @@ export class SpeechProsodyEngine {
 
     const profile: ProsodyProfile = {
       emotion,
+      avatarEmotion,
+      moodCategory: moodAnalysis.emotion,
+      moodConfidence: moodAnalysis.confidence,
+      isSarcastic: moodAnalysis.isSarcastic,
+      personalityMode: voiceProfile.mode,
+      voicePreset: voiceProfile.voicePreset,
+      speakingStyle: voiceProfile.speakingStyle,
+      locale: voiceProfile.locale,
+      pauseScale: voiceProfile.pauseScale,
       language,
       rate: decision.rate,
       pitch: decision.pitch,
@@ -428,29 +588,39 @@ export class SpeechProsodyEngine {
       decision,
       qualityGate,
       audioHints: {
-        voice: langProfile.ttsConfig.geminiVoice,
+        voice: voiceProfile.voicePreset,
+        voicePreset: voiceProfile.voicePreset,
+        personalityMode: voiceProfile.mode,
+        locale: voiceProfile.locale,
         rate: decision.rate,
         pitch: decision.pitch,
-        stylePrompt: `Speak in a ${decision.warmth || "warm"}, natural, ${emotion} tone in ${langProfile.name} with expressive pacing.`,
+        stylePrompt: `Speak in ${voiceProfile.mode} mode (${voiceProfile.speakingStyle}) with a ${decision.warmth || voiceProfile.warmth}, ${emotion} tone in ${langProfile.name}.`,
+        capabilities: voiceProfile.capabilities,
       },
     };
   }
 
-  private computeWarmth(emotion: EmotionState): "warm" | "gentle" | "bright" | "calm" | "clear" {
+  private computeWarmth(
+    emotion: EmotionState,
+    voiceProfile?: ResolvedVoicePersonalityProfile,
+  ): "warm" | "gentle" | "bright" | "calm" | "clear" {
+    if (voiceProfile?.mode === "professional" || voiceProfile?.isTechnicalOrSeriousOverride) {
+      return "clear";
+    }
     switch (emotion) {
       case "happy":
-        return "warm";
+        return voiceProfile?.warmth === "bright" ? "bright" : "warm";
       case "excited":
         return "bright";
       case "concerned":
         return "gentle";
       case "calm":
-        return "calm";
+        return voiceProfile?.mode === "caring" ? "gentle" : "calm";
       case "curious":
-        return "warm";
+        return voiceProfile?.warmth || "warm";
       case "neutral":
       default:
-        return "clear";
+        return voiceProfile?.mode === "caring" ? "gentle" : "clear";
     }
   }
 
@@ -534,7 +704,8 @@ export class SpeechProsodyEngine {
   private computeRateAndPitch(
     emotion: EmotionState,
     isUrgent: boolean,
-    language?: DetectedLanguage
+    language?: DetectedLanguage,
+    voiceProfile?: ResolvedVoicePersonalityProfile,
   ): { rate: number; pitch: number } {
     let rate = 1.0;
     let pitch = 1.0;
@@ -571,16 +742,28 @@ export class SpeechProsodyEngine {
       }
     }
 
-    if (language) {
-      const profile = languageManager.getLanguageProfile(language);
-      rate = Math.round(rate * profile.ttsConfig.rateMultiplier * 100) / 100;
-      pitch = Math.round(pitch * profile.ttsConfig.pitchMultiplier * 100) / 100;
+    if (voiceProfile) {
+      rate *= voiceProfile.rateMultiplier;
+      pitch *= voiceProfile.pitchMultiplier;
     }
 
-    return { rate, pitch };
+    if (language) {
+      const profile = languageManager.getLanguageProfile(language);
+      rate = rate * profile.ttsConfig.rateMultiplier;
+      pitch = pitch * profile.ttsConfig.pitchMultiplier;
+    }
+
+    return {
+      rate: Math.round(Math.max(0.85, Math.min(1.2, rate)) * 100) / 100,
+      pitch: Math.round(Math.max(0.9, Math.min(1.15, pitch)) * 100) / 100,
+    };
   }
 
-  private calculatePauseMarkers(text: string, emotion: EmotionState): PauseMarker[] {
+  private calculatePauseMarkers(
+    text: string,
+    emotion: EmotionState,
+    pauseScale = 1.0,
+  ): PauseMarker[] {
     const markers: PauseMarker[] = [];
     const punctuationRegex = /([.,;!?—])/g;
     let match: RegExpExecArray | null;
@@ -603,7 +786,7 @@ export class SpeechProsodyEngine {
 
       markers.push({
         index: match.index,
-        durationMs,
+        durationMs: Math.round(durationMs * pauseScale),
         type,
         markerText: char,
       });

@@ -494,8 +494,8 @@ describe("Phase 18 — MYRAA Adaptive Personal Brain", () => {
       const instructions = await buildCompleteSystemInstructions([]);
       expect(instructions).toBeDefined();
       expect(typeof instructions).toBe("string");
-      // Must contain core base instructions
-      expect(instructions).toContain("You are Myraa");
+      // Must contain core base instructions and MYRAA identity
+      expect(instructions).toContain("You are MYRAA");
     });
   });
 

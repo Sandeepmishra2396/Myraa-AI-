@@ -1,29 +1,38 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { DesktopSecurityGate, desktopSecurityGate, DESKTOP_CHALLENGE_PROMPT } from "../../backend/security/DesktopSecurityGate.ts";
 import { securityPolicyEngine } from "../../backend/security/SecurityPolicyEngine.ts";
 import { identityAuthManager } from "../../backend/security/IdentityAuthManager.ts";
 import fs from "fs";
-import { dataFile } from "../../backend/server_paths.ts";
+import os from "os";
+import path from "path";
 
 describe("Phase 31 — Password Brain Removal & Token Error Verification", () => {
+  const CUSTOM_TEST_PASSCODE = "Phase31Shield#2026";
+  let isolatedDir = "";
+
   describe("Requirement 1: Security Passcode Verification & Session Lifecycle", () => {
     let gate: DesktopSecurityGate;
 
     beforeEach(() => {
+      isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), "myraa_p31_gate_"));
+      vi.spyOn(DesktopSecurityGate.prototype as any, "_getSettingsPath").mockReturnValue(
+        path.join(isolatedDir, "settings.json"),
+      );
       gate = new DesktopSecurityGate();
     });
 
-    it("verifies settings.json configures 'Mummy Ka Beta' passcode", () => {
-      try {
-        const p = dataFile("settings.json");
-        if (fs.existsSync(p)) {
-          const raw = fs.readFileSync(p, "utf-8");
-          const parsed = JSON.parse(raw);
-          expect(parsed.desktopPasscode?.toLowerCase()).toBe("mummy ka beta");
-        }
-      } catch (err) {
-        // file load test
+    afterEach(() => {
+      vi.restoreAllMocks();
+      if (isolatedDir && fs.existsSync(isolatedDir)) {
+        fs.rmSync(isolatedDir, { recursive: true, force: true });
       }
+    });
+
+    it("fails closed when unconfigured and rejects legacy hardcoded passcodes (SEC-07)", () => {
+      expect(gate.isConfigured()).toBe(false);
+      expect(gate.verifyPasscode("Mummy ka Beta").success).toBe(false);
+      expect(gate.setPasscode("Mummy Ka Beta").success).toBe(false);
+      expect(gate.isUnlocked()).toBe(false);
     });
 
     it("challenges user with 'Code bolo taaki mai desktop ko control kar saku' when locked", () => {
@@ -36,6 +45,7 @@ describe("Phase 31 — Password Brain Removal & Token Error Verification", () =>
     });
 
     it("strictly rejects wrong or arbitrary passcodes and increments failed attempts", () => {
+      expect(gate.setPasscode(CUSTOM_TEST_PASSCODE).success).toBe(true);
       const wrongResults = [
         gate.verifyPasscode("Sandeep123"),
         gate.verifyPasscode("admin"),
@@ -50,8 +60,9 @@ describe("Phase 31 — Password Brain Removal & Token Error Verification", () =>
       expect(gate.isUnlocked()).toBe(false);
     });
 
-    it("unlocks when user provides 'Mummy ka Beta' and stays unlocked for the session", () => {
-      const result = gate.verifyPasscode("Mummy ka Beta");
+    it("unlocks when user provides the configured passcode and stays unlocked for the session", () => {
+      expect(gate.setPasscode(CUSTOM_TEST_PASSCODE).success).toBe(true);
+      const result = gate.verifyPasscode(CUSTOM_TEST_PASSCODE);
       expect(result.success).toBe(true);
       expect(result.status).toBe("UNLOCKED");
       expect(gate.isUnlocked()).toBe(true);
@@ -64,7 +75,8 @@ describe("Phase 31 — Password Brain Removal & Token Error Verification", () =>
     });
 
     it("locks the gate on new session start via lockForNewSession()", () => {
-      gate.verifyPasscode("Mummy ka Beta");
+      expect(gate.setPasscode(CUSTOM_TEST_PASSCODE).success).toBe(true);
+      gate.verifyPasscode(CUSTOM_TEST_PASSCODE);
       expect(gate.isUnlocked()).toBe(true);
 
       // New session starts (e.g. app restart or reconnect)
@@ -81,11 +93,27 @@ describe("Phase 31 — Password Brain Removal & Token Error Verification", () =>
 
   describe("Requirement 2: Token Error Verification & Elimination", () => {
     beforeEach(() => {
+      isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), "myraa_p31_tok_"));
+      vi.spyOn(DesktopSecurityGate.prototype as any, "_getSettingsPath").mockReturnValue(
+        path.join(isolatedDir, "settings.json"),
+      );
+      (desktopSecurityGate as any)._loadPasscode();
+      desktopSecurityGate.lockForNewSession();
       securityPolicyEngine.setMode("BALANCED");
     });
 
+    afterEach(() => {
+      vi.restoreAllMocks();
+      (desktopSecurityGate as any)._loadPasscode();
+      desktopSecurityGate.lockForNewSession();
+      if (isolatedDir && fs.existsSync(isolatedDir)) {
+        fs.rmSync(isolatedDir, { recursive: true, force: true });
+      }
+    });
+
     it("allows desktop tools (openWebsite, setVolume, runShellCommand) when desktop gate is unlocked without token error", async () => {
-      desktopSecurityGate.verifyPasscode("Mummy Ka Beta");
+      expect(desktopSecurityGate.setPasscode(CUSTOM_TEST_PASSCODE).success).toBe(true);
+      desktopSecurityGate.verifyPasscode(CUSTOM_TEST_PASSCODE);
       expect(desktopSecurityGate.isUnlocked()).toBe(true);
 
       const secContext = {

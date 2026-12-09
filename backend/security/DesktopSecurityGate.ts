@@ -22,6 +22,11 @@
 import fs from "fs";
 import { dataFile } from "../server_paths.ts";
 import { securityAuditLogger } from "./SecurityAuditLogger.ts";
+import {
+  atomicWriteTextSync,
+  decryptFieldValue,
+  encryptFieldValue,
+} from "./EncryptedJsonStore.ts";
 
 export type DesktopGateStatus = "LOCKED" | "AWAITING_CODE" | "UNLOCKED";
 
@@ -75,9 +80,16 @@ export class DesktopSecurityGate {
           parsed.desktopPasscode.trim().toLowerCase() !== "mummy ka beta" &&
           parsed.desktopPasscode.trim().toLowerCase() !== "मम्मी का बेटा"
         ) {
-          this._passcode = parsed.desktopPasscode.trim();
-          AUTHORIZED_DESKTOP_PASSCODE = this._passcode;
-          return;
+          const dec = decryptFieldValue(parsed.desktopPasscode, "settings_sensitive").value.trim();
+          if (
+            dec.length > 0 &&
+            dec.toLowerCase() !== "mummy ka beta" &&
+            dec.toLowerCase() !== "मम्मी का बेटा"
+          ) {
+            this._passcode = dec;
+            AUTHORIZED_DESKTOP_PASSCODE = this._passcode;
+            return;
+          }
         }
       }
     } catch {}
@@ -180,8 +192,8 @@ export class DesktopSecurityGate {
           currentSettings = JSON.parse(fs.readFileSync(p, "utf-8"));
         } catch {}
       }
-      currentSettings.desktopPasscode = clean;
-      fs.writeFileSync(p, JSON.stringify(currentSettings, null, 2), "utf-8");
+      currentSettings.desktopPasscode = encryptFieldValue(clean, "settings_sensitive");
+      atomicWriteTextSync(p, JSON.stringify(currentSettings, null, 2));
     } catch (e: any) {
       console.warn("[DesktopSecurityGate] Could not save passcode to settings.json:", e?.message || e);
     }

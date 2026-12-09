@@ -16,6 +16,7 @@
 import fs from "fs";
 import path from "path";
 import { dataFile } from "../server_paths.ts";
+import { atomicWriteTextSync } from "../security/EncryptedJsonStore.ts";
 import {
   type SupportedLanguage,
   type ActiveLanguage,
@@ -96,6 +97,10 @@ export class LanguageManager {
       return this.preferredLanguage;
     }
     return this.lastDetectedLanguage || "hindi";
+  }
+
+  public hasActiveConversationLanguage(conversationId: string = this.defaultConversationId): boolean {
+    return this.conversationLanguages.has(conversationId);
   }
 
   public setActiveLanguage(
@@ -572,7 +577,7 @@ export class LanguageManager {
         current = JSON.parse(fs.readFileSync(p, "utf-8"));
       }
       current.languagePreference = this.preferredLanguage;
-      fs.writeFileSync(p, JSON.stringify(current, null, 2), "utf-8");
+      atomicWriteTextSync(p, JSON.stringify(current, null, 2));
     } catch {
       // Best-effort write
     }

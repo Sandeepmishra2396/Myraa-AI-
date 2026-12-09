@@ -299,9 +299,25 @@ describe("Phase 13A — Android Standalone App Launch UX & Capability Suite (Tes
 
     const gw = await startTestGateway();
     try {
+      // Authenticate via a paired device credential per SEC-08 fail-closed HTTP policy
+      const estopDevToken = pairingManager.signDeviceToken("android_estop_verifier", "standard", "mobile");
+      await remoteStore.saveDevice({
+        id: "android_estop_verifier",
+        name: "Pixel 8 Pro E-Stop Verifier",
+        deviceType: "mobile",
+        role: "standard",
+        tokenHash: pairingManager.hashToken(estopDevToken),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+        revoked: false,
+      });
+
       const stopRes = await fetch(`${gw.baseUrl}/api/remote/emergency-stop`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${estopDevToken}`,
+        },
         body: JSON.stringify({ reason: "Phase 13A E-Stop Verification" }),
       });
       expect(stopRes.status).toBe(200);

@@ -18,6 +18,7 @@ import type {
 import {
   conversationContextCoordinator,
   ConversationContextCoordinator,
+  type LiveTurnContinuityResult,
 } from "./ConversationContextCoordinator.ts";
 import { conversationStateManager, ConversationStateManager } from "./ConversationStateManager.ts";
 import { bargeInController, BargeInController } from "./BargeInController.ts";
@@ -80,6 +81,35 @@ export class NaturalConversationEngine {
     secContext?: SecurityContext
   ): Promise<NaturalConversationResponse> {
     return this.converse("nahi cancel karo", contextId, secContext);
+  }
+
+  /**
+   * Lightweight live-turn continuity helper for Gemini Live:
+   * tracks topics/entities and resolves follow-up/deictic references without executing tools.
+   */
+  public trackLiveTurnAndResolveFollowUp(
+    userInput: string,
+    contextId = "default",
+    options?: {
+      activeProject?: string;
+      activeFile?: string;
+      activeApplication?: string;
+      now?: number;
+      skipWorkspaceFusion?: boolean;
+    },
+  ): Promise<LiveTurnContinuityResult> {
+    return this._coordinator.trackLiveTurnAndResolveFollowUp(userInput, contextId, options);
+  }
+
+  /**
+   * Records finalized assistant output for follow-up entity tracking across live turns.
+   */
+  public recordLiveModelTurn(
+    assistantText: string,
+    contextId = "default",
+    now = Date.now(),
+  ): void {
+    this._coordinator.recordLiveModelTurn(assistantText, contextId, now);
   }
 
   /**

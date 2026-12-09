@@ -20,6 +20,11 @@ import path from "path";
 import { dataFile } from "../server_paths.ts";
 import { assertActivePersistenceSession } from "./MemoryPersistenceContext.ts";
 import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
+import {
+  atomicWriteText,
+  encryptJsonEnvelope,
+  parseEncryptedOrLegacyJson,
+} from "../security/EncryptedJsonStore.ts";
 import type { Memory } from "./MemoryTypes.ts";
 import type {
   EnhancedMemory,
@@ -148,17 +153,23 @@ function invalidateCache(): void {
 export class MemoryStore {
   /**
    * Load all memories from disk (with in-process caching).
-   * Old Phase 1 records without Phase 2 fields are transparently migrated.
-   * Never throws — returns [] on any error.
+   * Supports both AES-256-GCM encrypted envelopes and legacy plaintext JSON arrays
+   * so existing user memories are never lost.
+   * Fail-closed with [] and audit log on corrupt/tampered ciphertext.
    */
   async load(): Promise<EnhancedMemory[]> {
     if (_cache !== null) {
       return _cache;
     }
     try {
-      let data = await fs.readFile(MEMORY_FILE, "utf-8");
-      data = data.replace(/^\uFEFF/, "").trim();
-      const raw: Memory[] = data ? JSON.parse(data) : [];
+      const data = await fs.readFile(MEMORY_FILE, "utf-8");
+      const clean = data.replace(/^\uFEFF/, "").trim();
+      if (!clean) {
+        _cache = [];
+        return [];
+      }
+      const parsed = parseEncryptedOrLegacyJson<Memory[]>(clean, "memories");
+      const raw: Memory[] = Array.isArray(parsed.data) ? parsed.data : [];
       const migrated = raw.map(migrateRecord);
       _cache = migrated;
       return migrated;
@@ -167,15 +178,23 @@ export class MemoryStore {
         _cache = [];
         return [];
       }
+      if (String(err?.message || "").includes("ENCRYPTED_STORE_") || String(err?.message || "").includes("Unsupported state")) {
+        securityAuditLogger.logEvent({
+          eventType: "SECURITY_POLICY_VIOLATION",
+          actor: { identityId: "system", role: "admin", ipAddress: "127.0.0.1" },
+          target: { resource: "memories.json" },
+          decision: "BLOCK",
+          reason: `MEMORY_STORE_INTEGRITY_FAILED: ${err?.message || "Tampered or unreadable encrypted memory envelope."}`,
+          riskLevel: "CRITICAL",
+        });
+      }
       console.error("[MemoryStore] Error loading memories.json:", err);
       return [];
     }
   }
 
   /**
-   * Persist the full memory list atomically.
-   * Writes to a .tmp file then renames so the JSON is never half-written.
-   * Invalidates the in-process cache after each save.
+   * Persist the full memory list atomically using AES-256-GCM encryption at rest.
    *
    * SEC-P1-02: Runtime authorization boundary. Direct calls outside an
    * authorized persistenceStorageContext throw FORBIDDEN_STORAGE_WRITE.
@@ -184,39 +203,15 @@ export class MemoryStore {
     // Assert active verified persistence session synchronously in caller's ALS context
     const session = assertActivePersistenceSession();
 
-    const payload = JSON.stringify(memories, null, 2);
+    const payload = encryptJsonEnvelope(memories, "memories");
     const runWrite = async (): Promise<void> => {
-      const uniqueSuffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(8).toString("hex")}`;
-      const tmpFile = `${MEMORY_FILE}.${uniqueSuffix}.tmp`;
       try {
-        await fs.mkdir(path.dirname(MEMORY_FILE), { recursive: true });
-        await fs.writeFile(tmpFile, payload, "utf-8");
-        try {
-          await fs.rename(tmpFile, MEMORY_FILE);
-        } catch (renameErr: any) {
-          // Windows transient EPERM/EBUSY lock fallback: copy + unlink temp
-          if (renameErr?.code === "EPERM" || renameErr?.code === "EBUSY" || renameErr?.code === "EACCES") {
-            await fs.copyFile(tmpFile, MEMORY_FILE);
-            try {
-              await fs.unlink(tmpFile);
-            } catch {
-              /* ignore cleanup error */
-            }
-          } else {
-            throw renameErr;
-          }
-        }
+        await atomicWriteText(MEMORY_FILE, payload);
         _cache = memories.map((m) => ({ ...m }));
         _cacheWriteTime = Date.now();
         console.log(`[MemoryStore] Saved ${memories.length} memories (Proof: ${session.proofId}).`);
       } catch (err) {
         console.error("[MemoryStore] Error saving memories:", err);
-        // Clean up unique temp file if write/rename failed
-        try {
-          await fs.unlink(tmpFile);
-        } catch {
-          /* ignore cleanup error */
-        }
         throw err;
       }
     };
@@ -225,6 +220,23 @@ export class MemoryStore {
     const next = _saveQueue.then(runWrite, runWrite);
     _saveQueue = next.catch(() => {});
     return next;
+  }
+
+  /**
+   * Inspects disk file status and upgrades legacy plaintext memories.json to AES-256-GCM
+   * when an authorized persistence session is active.
+   */
+  async inspectAtRestSecurity(): Promise<{ exists: boolean; encrypted: boolean; legacyPlaintext: boolean }> {
+    try {
+      const raw = await fs.readFile(MEMORY_FILE, "utf-8");
+      const res = parseEncryptedOrLegacyJson<Memory[]>(raw, "memories");
+      return { exists: true, encrypted: res.wasEncrypted, legacyPlaintext: res.migratedFromLegacy };
+    } catch (err: any) {
+      if (err?.code === "ENOENT") {
+        return { exists: false, encrypted: false, legacyPlaintext: false };
+      }
+      throw err;
+    }
   }
 
   /** Forcibly clear the in-process cache (useful in tests). */

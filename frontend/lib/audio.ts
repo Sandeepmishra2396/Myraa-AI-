@@ -152,6 +152,20 @@ export class MyraAudioSession {
   private onConfirmationRequired?: (confirmationData: any) => void;
   private onDecisionResult?: (result: any) => void;
   private onAudioWarning?: (warning: any) => void;
+  private onFinalTranscription?: (
+    role: "model",
+    text: string,
+    meta?: { interrupted?: boolean; voicePreset?: string; personalityMode?: string; prosody?: any },
+  ) => void;
+  private onVoicePersonalityUpdate?: (update: {
+    mode?: string;
+    voicePreset?: string;
+    rate?: number;
+    pitch?: number;
+    warmth?: string;
+    locale?: string;
+  }) => void;
+  private onInterrupted?: () => void;
   private currentProsody: any = null;
   private token?: string;
 
@@ -166,6 +180,20 @@ export class MyraAudioSession {
     onAuthInvalid?: (reason: string) => void;
     onConnectionStateChange?: (state: CanonicalConnectionState) => void;
     onProsodyChange?: (prosody: any) => void;
+    onFinalTranscription?: (
+      role: "model",
+      text: string,
+      meta?: { interrupted?: boolean; voicePreset?: string; personalityMode?: string; prosody?: any },
+    ) => void;
+    onVoicePersonalityUpdate?: (update: {
+      mode?: string;
+      voicePreset?: string;
+      rate?: number;
+      pitch?: number;
+      warmth?: string;
+      locale?: string;
+    }) => void;
+    onInterrupted?: () => void;
     onConfirmationRequired?: (confirmationData: any) => void;
     onDecisionResult?: (result: any) => void;
     onAudioWarning?: (warning: any) => void;
@@ -181,6 +209,9 @@ export class MyraAudioSession {
     this.onAuthInvalid = handlers.onAuthInvalid;
     this.onConnectionStateChange = handlers.onConnectionStateChange;
     this.onProsodyChange = handlers.onProsodyChange;
+    this.onFinalTranscription = handlers.onFinalTranscription;
+    this.onVoicePersonalityUpdate = handlers.onVoicePersonalityUpdate;
+    this.onInterrupted = handlers.onInterrupted;
     this.onConfirmationRequired = handlers.onConfirmationRequired;
     this.onDecisionResult = handlers.onDecisionResult;
     this.onAudioWarning = handlers.onAudioWarning;
@@ -927,6 +958,19 @@ export class MyraAudioSession {
           this.reconnectController.setGeminiState("STARTING_GEMINI");
         } else if (data.status === "recreating_gemini") {
           this.reconnectController.setGeminiState("RECREATING");
+        } else if (data.status === "personality_updated") {
+          if (this.onVoicePersonalityUpdate) {
+            try {
+              this.onVoicePersonalityUpdate({
+                mode: data.mode,
+                voicePreset: data.voicePreset,
+                rate: data.rate,
+                pitch: data.pitch,
+                warmth: data.warmth,
+                locale: data.locale,
+              });
+            } catch {}
+          }
         } else if (data.status === "connected" || data.status === "gemini_recreated") {
           this.reconnectAttempts = 0;
           this._queueFullCooldownUntil = 0;
@@ -973,6 +1017,11 @@ export class MyraAudioSession {
       // Handle interruption signal (e.g. user talked over Myraa)
       if (data.type === "interrupted") {
         this.handleInterruption();
+        if (this.onInterrupted) {
+          try {
+            this.onInterrupted();
+          } catch {}
+        }
       }
 
       // Handle speech prosody metadata event
@@ -981,6 +1030,24 @@ export class MyraAudioSession {
         if (this.onProsodyChange) {
           try {
             this.onProsodyChange(data.prosody);
+          } catch {}
+        }
+      }
+
+      // Handle unified Phase 3 backend emotion_state event
+      if (data.type === "emotion_state" && (data.avatarEmotion || data.prosodyEmotion)) {
+        const unified = {
+          ...(this.currentProsody || {}),
+          emotion: data.prosodyEmotion || "neutral",
+          avatarEmotion: data.avatarEmotion || "idle",
+          moodCategory: data.emotion,
+          moodConfidence: data.confidence,
+          isSarcastic: Boolean(data.isSarcastic),
+        };
+        this.currentProsody = unified;
+        if (this.onProsodyChange) {
+          try {
+            this.onProsodyChange(unified);
           } catch {}
         }
       }
@@ -1014,6 +1081,18 @@ export class MyraAudioSession {
       // Handle live captions transcription
       if (data.type === "transcription") {
         this.onTranscription(data.role, data.text);
+      }
+
+      // Handle canonical post-turn transcription matching Gemini Live audio & saved history
+      if (data.type === "transcription_final" && typeof data.text === "string") {
+        if (this.onFinalTranscription) {
+          this.onFinalTranscription("model", data.text, {
+            interrupted: Boolean(data.interrupted),
+            voicePreset: data.voicePreset,
+            personalityMode: data.personalityMode,
+            prosody: data.prosody,
+          });
+        }
       }
 
 

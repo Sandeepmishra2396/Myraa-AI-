@@ -195,6 +195,33 @@ export class GoverningMemoryGate {
     this._memoryManager = mm;
   }
 
+  private _approvedListeners = new Set<
+    (saved: EnhancedMemory, request: MemoryWriteRequest) => void | Promise<void>
+  >();
+
+  /**
+   * Registers a post-commit listener triggered strictly AFTER a governed write is
+   * approved and durably committed to canonical storage.
+   */
+  public onApprovedCommit(
+    listener: (saved: EnhancedMemory, request: MemoryWriteRequest) => void | Promise<void>,
+  ): () => void {
+    this._approvedListeners.add(listener);
+    return () => {
+      this._approvedListeners.delete(listener);
+    };
+  }
+
+  private async _notifyApprovedCommit(saved: EnhancedMemory, request: MemoryWriteRequest): Promise<void> {
+    for (const listener of this._approvedListeners) {
+      try {
+        await listener(saved, request);
+      } catch {
+        /* listener failure must never abort committed governance */
+      }
+    }
+  }
+
   getPolicy(): MemoryWritePolicy {
     return this._policy;
   }
@@ -917,6 +944,10 @@ export class GoverningMemoryGate {
         metadata: { requestId: request.id, memoryId: memory?.id, action: request.action },
       });
 
+      if (memory) {
+        await this._notifyApprovedCommit(memory, request);
+      }
+
       return { ...request };
     } catch (err: any) {
       // Fail-closed: failed persistence must never leave a pending/approved zombie proposal
@@ -1160,6 +1191,8 @@ export class GoverningMemoryGate {
           proofId: proof.payload.proofId,
         },
       });
+
+      await this._notifyApprovedCommit(saved, request);
 
       return saved;
     } finally {

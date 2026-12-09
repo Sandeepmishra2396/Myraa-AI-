@@ -58,6 +58,12 @@ import {
   STORAGE_KEY,
   ACCESS_TOKEN_SAFETY_WINDOW_SEC,
 } from "../../frontend/lib/remoteAuth.ts";
+import {
+  setAuthTokens,
+  clearAuthTokens,
+  saveSessionMetadata,
+  clearSessionMetadata,
+} from "../../frontend/lib/secureTokenStore.ts";
 import type { PairedDevice } from "../../backend/remote/RemoteTypes.ts";
 
 describe("MYRAA Permanent Remote WebSocket Session Resilience Suite", () => {
@@ -300,6 +306,9 @@ describe("MYRAA Permanent Remote WebSocket Session Resilience Suite", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    clearAuthTokens();
+    clearSessionMetadata();
     for (const client of wssRemote.clients) {
       try {
         client.terminate();
@@ -467,24 +476,25 @@ describe("MYRAA Permanent Remote WebSocket Session Resilience Suite", () => {
       .digest("base64url");
     const expiredAccessToken = `myraa_at_${expiredPayload}.${sig}`;
 
-    // Mock localStorage with expired accessToken + invalid refreshToken + valid durable sora_dev_ token
+    // Populate SEC-11 in-memory token store (and non-sensitive metadata only in localStorage)
+    // with an expired accessToken, invalid refreshToken, and valid durable sora_dev_ token
     const mockStorage = new Map<string, string>();
-    mockStorage.set(
-      STORAGE_KEY,
-      JSON.stringify({
-        deviceId: device.id,
-        deviceName: device.name,
-        role: device.role,
-        token: devToken,
-        accessToken: expiredAccessToken,
-        refreshToken: "invalid-refresh-token",
-        pairedAt: device.pairedAt,
-      }),
-    );
     vi.stubGlobal("localStorage", {
       getItem: (k: string) => mockStorage.get(k) ?? null,
       setItem: (k: string, v: string) => mockStorage.set(k, v),
       removeItem: (k: string) => mockStorage.delete(k),
+    });
+    setAuthTokens({
+      accessToken: expiredAccessToken,
+      refreshToken: "invalid-refresh-token",
+      deviceToken: devToken,
+    });
+    saveSessionMetadata({
+      deviceId: device.id,
+      deviceName: device.name,
+      deviceType: device.deviceType,
+      role: device.role,
+      pairedAt: Date.now(),
     });
 
     // Stub fetch so /api/remote/token/refresh fails (simulating network error or expired refresh token)

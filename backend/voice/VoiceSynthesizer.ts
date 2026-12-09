@@ -24,6 +24,12 @@ import type {
 } from "./ProsodyTypes.ts";
 import { languageManager } from "./LanguageManager.ts";
 import type { ActiveLanguage } from "./LanguageProfile.ts";
+import { personalityEngine } from "../personality/PersonalityEngine.ts";
+import {
+  mapActiveLanguageToIso639,
+  normalizeGeminiVoicePreset,
+  type GeminiVoicePreset,
+} from "../personality/VoicePersonalityConfig.ts";
 
 export class VoiceSynthesizer {
   private static readonly DEFAULT_SAMPLE_RATE = 24000; // 24 kHz Gemini Live standard
@@ -40,8 +46,34 @@ export class VoiceSynthesizer {
     prosody: ProsodyTransformationResult;
     audio: AudioSynthesisResult;
   }> {
+    let enrichedContext: ProsodyContext | undefined = context;
+    if (!enrichedContext?.personalityMode || !enrichedContext?.voicePreset) {
+      try {
+        const { profile } = await personalityEngine.resolveProfile({
+          query: enrichedContext?.userPrompt,
+          sessionId: enrichedContext?.conversationId,
+          explicitMode: options?.personalityMode ?? enrichedContext?.personalityMode,
+          explicitVoicePreset: options?.voicePreset ?? enrichedContext?.voicePreset,
+          isCode: enrichedContext?.isCode,
+          isError: enrichedContext?.isError,
+          isEmergency: enrichedContext?.isEmergency,
+          isTechnical: enrichedContext?.isTechnical,
+          isSerious: enrichedContext?.isSerious,
+        });
+        enrichedContext = {
+          ...enrichedContext,
+          personalityMode:
+            enrichedContext?.personalityMode ?? options?.personalityMode ?? profile.mode.configuredMode,
+          traitOverrides: enrichedContext?.traitOverrides ?? profile.mode.traits,
+          voicePreset: enrichedContext?.voicePreset ?? options?.voicePreset ?? profile.voice.voicePreset,
+        };
+      } catch {
+        /* best-effort personality lookup */
+      }
+    }
+
     // 1. Transform text with prosody engine
-    const prosody = speechProsodyEngine.transformSpeech(text, context);
+    const prosody = speechProsodyEngine.transformSpeech(text, enrichedContext);
 
     const sampleRate = options?.sampleRate || VoiceSynthesizer.DEFAULT_SAMPLE_RATE;
     const rateMultiplier = (options?.speakingRate || 1.0) * prosody.profile.rate;
@@ -50,13 +82,19 @@ export class VoiceSynthesizer {
     // 2. Try Gemini Live/TTS audio if API key is provided
     let pcmBuffer: Buffer | null = null;
     const key = apiKey || process.env.GEMINI_API_KEY;
+    const resolvedVoice =
+      normalizeGeminiVoicePreset(options?.voicePreset) ??
+      normalizeGeminiVoicePreset(prosody.audioHints.voicePreset || prosody.audioHints.voice) ??
+      "Aoede";
 
-    if (key && !key.startsWith("auth_tokens/") && !context?.isCode) {
+    if (key && !key.startsWith("auth_tokens/") && !enrichedContext?.isCode) {
       try {
         pcmBuffer = await this.synthesizeWithGemini(
           prosody.expressiveText,
           prosody.audioHints.stylePrompt,
-          key
+          key,
+          resolvedVoice,
+          mapActiveLanguageToIso639(prosody.profile.language),
         );
       } catch (err) {
         // Fall back gracefully to internal formant synthesizer
@@ -131,12 +169,16 @@ export class VoiceSynthesizer {
     if (emotion === "calm") f0 *= 0.94;
     if (emotion === "concerned") f0 *= 0.96;
 
-    // Resonant formants customized by target language phonetics
+    // Resonant formants customized by target language phonetics + warmth shaping
     const langProfile = languageManager.getLanguageProfile(language);
     const formants = langProfile.ttsConfig.vowelFormants;
     const f1 = (formants.a.f1 + formants.e.f1) / 2;
     const f2 = (formants.a.f2 + formants.e.f2) / 2;
     const f3 = 2700.0;
+    const h1Weight = warmth === "warm" || warmth === "gentle" ? 0.39 : 0.35;
+    const h2Weight = warmth === "bright" || warmth === "clear" ? 0.18 : 0.14;
+    const h3Weight = warmth === "gentle" || warmth === "calm" ? 0.02 : warmth === "bright" ? 0.06 : 0.04;
+    const amplitudeGain = warmth === "gentle" || warmth === "calm" ? 0.31 : warmth === "bright" ? 0.37 : 0.35;
 
     let currentSampleIndex = 0;
     const samplesPerWord = Math.floor(totalSamples / totalWords);
@@ -146,6 +188,7 @@ export class VoiceSynthesizer {
       const isPause = word.includes("...") || word.includes("—") || word === ",";
       const isExclamation = word.includes("!");
       const isQuestion = word.includes("?");
+      const isFinalWord = w === totalWords - 1;
 
       for (let s = 0; s < samplesPerWord && currentSampleIndex < totalSamples; s++) {
         const timeSec = currentSampleIndex / sampleRate;
@@ -163,23 +206,28 @@ export class VoiceSynthesizer {
           pauseFactor = 0.5 * (1 + Math.cos(Math.PI * (wordProgress - 0.15) / 0.1));
         }
 
-        // Intonation curve within the word (slight rise-fall)
+        // Intonation curve within the word + genuine sentence-ending contour
         let pitchInflection = Math.sin(wordProgress * Math.PI) * 15.0;
         if (isQuestion && wordProgress > 0.6) {
           // Question pitch rise at end of phrase
           pitchInflection += (wordProgress - 0.6) * 40.0;
+        } else if (isFinalWord && sentenceEnding === "rising" && wordProgress > 0.55) {
+          pitchInflection += (wordProgress - 0.55) * 32.0;
+        } else if (isFinalWord && sentenceEnding === "falling" && wordProgress > 0.55) {
+          pitchInflection -= (wordProgress - 0.55) * 24.0;
+        } else if (isFinalWord && sentenceEnding === "melodic") {
+          pitchInflection += Math.sin(wordProgress * Math.PI * 2.0) * 10.0;
         }
 
         // Gentle natural vocal vibrato (5Hz, +/- 3Hz)
         const vibrato = Math.sin(2.0 * Math.PI * 5.0 * timeSec) * 3.0;
         const instF0 = f0 + pitchInflection + vibrato;
 
-        // Vowel formant synthesis (glottal pulse + acoustic resonators)
-        // Softened high harmonics prevent shrill treble whistling
+        // Vowel formant synthesis (glottal pulse + acoustic resonators shaped by warmth)
         const fundamental = Math.sin(2.0 * Math.PI * instF0 * timeSec);
-        const harmonic1 = 0.35 * Math.sin(2.0 * Math.PI * f1 * timeSec);
-        const harmonic2 = 0.15 * Math.sin(2.0 * Math.PI * f2 * timeSec);
-        const harmonic3 = 0.04 * Math.sin(2.0 * Math.PI * f3 * timeSec);
+        const harmonic1 = h1Weight * Math.sin(2.0 * Math.PI * f1 * timeSec);
+        const harmonic2 = h2Weight * Math.sin(2.0 * Math.PI * f2 * timeSec);
+        const harmonic3 = h3Weight * Math.sin(2.0 * Math.PI * f3 * timeSec);
 
         // Word amplitude envelope (smooth attack and decay to eliminate audio clicks)
         let envelope = 1.0;
@@ -196,7 +244,7 @@ export class VoiceSynthesizer {
         if (isExclamation) envelope *= 1.25;
 
         // Combined waveform with safe headroom (-5dBFS ceiling) to prevent digital saturation
-        const rawSample = (fundamental + harmonic1 + harmonic2 + harmonic3) * envelope * 0.35;
+        const rawSample = (fundamental + harmonic1 + harmonic2 + harmonic3) * envelope * amplitudeGain;
         const clampedSample = Math.max(-1.0, Math.min(1.0, rawSample));
         const int16Val = Math.floor(clampedSample * 32767);
 
@@ -220,10 +268,12 @@ export class VoiceSynthesizer {
   private async synthesizeWithGemini(
     text: string,
     stylePrompt: string,
-    apiKey: string
+    apiKey: string,
+    voiceName: GeminiVoicePreset = "Aoede",
+    languageCode?: string,
   ): Promise<Buffer | null> {
     const ai = new GoogleGenAI({ apiKey });
-    // Use fast native audio multimodal model
+    // Use fast native audio multimodal model with allow-listed prebuiltVoiceConfig
     const response = await ai.models.generateContent({
       model: "gemini-2.0-flash",
       contents: `${stylePrompt}\nText to speak:\n${text}`,
@@ -231,8 +281,9 @@ export class VoiceSynthesizer {
         responseModalities: ["AUDIO"],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: "Aoede" },
+            prebuiltVoiceConfig: { voiceName },
           },
+          ...(languageCode ? { languageCode } : {}),
         },
       } as any,
     });

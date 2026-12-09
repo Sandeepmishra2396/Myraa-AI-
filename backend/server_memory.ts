@@ -4,6 +4,7 @@ import { Memory, MemoryTransaction, MemoryCategory } from "./memory/MemoryTypes.
 import { dataFile } from "./server_paths.ts";
 import { outputDataFirewall } from "./security/OutputDataFirewall.ts";
 import { contentSanitizer } from "./security/ContentSanitizer.ts";
+import { parseEncryptedOrLegacyJson } from "./security/EncryptedJsonStore.ts";
 
 const MEMORY_FILE = dataFile("memories.json");
 const UNTRUSTED_MEMORY_START = "<<<UNTRUSTED_MEMORY_DATA>>>";
@@ -33,10 +34,10 @@ export async function loadMemories(): Promise<Memory[]> {
     if (!data || !data.trim()) {
       return [];
     }
-    // Strip UTF-8 BOM (\uFEFF) if present
     data = data.replace(/^\uFEFF/, "").trim();
     if (!data) return [];
-    return JSON.parse(data) as Memory[];
+    const parsed = parseEncryptedOrLegacyJson<Memory[]>(data, "memories");
+    return Array.isArray(parsed.data) ? parsed.data : [];
   } catch (error: any) {
     // If file doesn't exist, return empty array
     if (error.code === "ENOENT") {

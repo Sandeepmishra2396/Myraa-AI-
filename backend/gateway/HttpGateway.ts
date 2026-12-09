@@ -115,7 +115,11 @@ export function logJson(
 }
 
 // ---------------------------------------------------------------------------
-// Settings file helpers (co-located here because they're only used by routes)
+import {
+  atomicWriteTextSync,
+  decryptFieldValue,
+  encryptFieldValue,
+} from "../security/EncryptedJsonStore.ts";
 // ---------------------------------------------------------------------------
 const SETTINGS_FILE = dataFile("settings.json");
 
@@ -168,7 +172,15 @@ export function redactSensitiveSettings(settings: Record<string, unknown> | null
   }
 
   // Non-sensitive indicator: whether a non-default secure desktop passcode is configured
-  const rawPasscode = typeof settings.desktopPasscode === "string" ? settings.desktopPasscode.trim() : "";
+  const rawStoredPasscode = typeof settings.desktopPasscode === "string" ? settings.desktopPasscode.trim() : "";
+  let rawPasscode = rawStoredPasscode;
+  if (rawStoredPasscode) {
+    try {
+      rawPasscode = decryptFieldValue(rawStoredPasscode, "settings_sensitive").value.trim();
+    } catch {
+      rawPasscode = "";
+    }
+  }
   const isConfigured = Boolean(
     rawPasscode.length > 0 &&
       rawPasscode.toLowerCase() !== "mummy ka beta" &&
@@ -191,7 +203,14 @@ function loadSettingsFile(): Record<string, unknown> {
 }
 
 function saveSettingsFile(data: Record<string, unknown>): void {
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(data, null, 2), "utf-8");
+  const sanitizedForDisk: Record<string, unknown> = { ...data };
+  if (typeof sanitizedForDisk.desktopPasscode === "string" && sanitizedForDisk.desktopPasscode.trim()) {
+    sanitizedForDisk.desktopPasscode = encryptFieldValue(
+      sanitizedForDisk.desktopPasscode.trim(),
+      "settings_sensitive",
+    );
+  }
+  atomicWriteTextSync(SETTINGS_FILE, JSON.stringify(sanitizedForDisk, null, 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,11 +1912,11 @@ export function createHttpApp(): express.Application {
       return res.status(401).json({ error: "Unauthorized: Valid Bearer operator or paired device token required." });
     }
 
-    // 1. Try operator token (myraa_at_...)
+    // 1. Try local desktop operator token (myraa_at_... whose identity is NOT a paired remote device)
     if (token.startsWith("myraa_at_")) {
       const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
       const opAuth = identityAuthManager.validateAccessToken(token, ip);
-      if (opAuth.valid && opAuth.session) {
+      if (opAuth.valid && opAuth.session && !opAuth.session.identityId?.startsWith("device:")) {
         req.operatorSession = opAuth.session;
         req.authContext = {
           identityId: opAuth.session.identityId,
@@ -1921,7 +1940,14 @@ export function createHttpApp(): express.Application {
         };
         return next();
       }
-      return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator session token." });
+      if (!opAuth.valid && !opAuth.error?.startsWith("SESSION_NOT_FOUND") && !opAuth.error?.startsWith("SESSION_REVOKED")) {
+        // Invalid/expired operator or device token without restarting: reject fast
+        // UNLESS it is a device claim or stateless restart recovery handled below
+        const claims = identityAuthManager.verifyStatelessAccessTokenClaims(token);
+        if (!claims.valid) {
+          return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator session token." });
+        }
+      }
     }
 
     // 2. Try paired device token
@@ -4119,10 +4145,12 @@ export function createHttpApp(): express.Application {
         ).catch(() => {});
       }
 
-      // If language preference changed, sync to languageManager immediately
+      // If language preference changed, sync to languageManager & PersonalityEngine immediately
       if ("languagePreference" in validatedPatch && typeof validatedPatch.languagePreference === "string") {
         const { languageManager } = await import("../voice/index.ts");
+        const { personalityEngine } = await import("../personality/PersonalityEngine.ts");
         languageManager.setPreferredLanguage(validatedPatch.languagePreference as any);
+        await personalityEngine.notifyLanguageUpdated(validatedPatch.languagePreference);
       }
 
       logCommand(`SETTINGS_UPDATED ${JSON.stringify(validatedPatch)}`);
@@ -7253,10 +7281,15 @@ export function createHttpApp(): express.Application {
         return;
       }
       const { languageManager } = await import("../voice/index.ts");
+      const { personalityEngine } = await import("../personality/PersonalityEngine.ts");
       languageManager.setPreferredLanguage(language as any);
       if (conversationId && typeof conversationId === "string" && language !== "auto") {
         languageManager.setActiveLanguage(language as any, conversationId, "api_manual");
       }
+      await personalityEngine.notifyLanguageUpdated(
+        language,
+        typeof conversationId === "string" ? conversationId : undefined,
+      );
       res.status(200).json({
         ok: true,
         preferredLanguage: languageManager.getPreferredLanguage(),
@@ -7282,16 +7315,72 @@ export function createHttpApp(): express.Application {
     }
   });
 
+  app.get("/api/voice/personality", async (req, res) => {
+    try {
+      const {
+        personalityEngine,
+        normalizePersonalityMode,
+        normalizeGeminiVoicePreset,
+        MODE_VOICE_PROFILES,
+        SUPPORTED_GEMINI_VOICE_PRESETS,
+        VOICE_PROVIDER_CAPABILITIES,
+      } = await import("../personality/index.ts");
+      const queryMode =
+        typeof req.query.mode === "string" ? normalizePersonalityMode(req.query.mode) : undefined;
+      const queryVoice =
+        typeof req.query.voicePreset === "string"
+          ? normalizeGeminiVoicePreset(req.query.voicePreset)
+          : undefined;
+      const queryText = typeof req.query.text === "string" ? req.query.text : undefined;
+      const { profile } = await personalityEngine.resolveProfile({
+        query: queryText,
+        explicitMode: queryMode,
+        explicitVoicePreset: queryVoice,
+      });
+      res.status(200).json({
+        ok: true,
+        mode: profile.mode,
+        voice: profile.voice,
+        supportedVoicePresets: SUPPORTED_GEMINI_VOICE_PRESETS,
+        modeVoiceProfiles: MODE_VOICE_PROFILES,
+        capabilities: VOICE_PROVIDER_CAPABILITIES,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to load voice personality") });
+    }
+  });
+
   app.post("/api/voice/prosody", async (req, res) => {
     try {
-      const { text, context, language } = req.body || {};
+      const { text, context, language, mode, voicePreset } = req.body || {};
       if (!text || typeof text !== "string") {
         res.status(400).json({ error: "Missing required string 'text'" });
         return;
       }
       const { speechProsodyEngine } = await import("../voice/index.ts");
+      const {
+        personalityEngine,
+        normalizePersonalityMode,
+        normalizeGeminiVoicePreset,
+      } = await import("../personality/index.ts");
+      const explicitMode = normalizePersonalityMode(mode ?? context?.personalityMode);
+      const explicitVoice = normalizeGeminiVoicePreset(voicePreset ?? context?.voicePreset);
+      const { profile: personaProfile } = await personalityEngine.resolveProfile({
+        query: context?.userPrompt || text,
+        sessionId: context?.conversationId,
+        explicitMode,
+        explicitVoicePreset: explicitVoice,
+        isCode: context?.isCode,
+        isError: context?.isError,
+        isEmergency: context?.isEmergency,
+        isTechnical: context?.isTechnical,
+        isSerious: context?.isSerious,
+      });
       const mergedContext = {
         ...context,
+        personalityMode: explicitMode ?? personaProfile.mode.configuredMode,
+        traitOverrides: context?.traitOverrides ?? personaProfile.mode.traits,
+        voicePreset: explicitVoice ?? personaProfile.voice.voicePreset,
         forceLanguage: language || context?.forceLanguage,
       };
       const result = speechProsodyEngine.transformSpeech(text, mergedContext);
@@ -7303,18 +7392,28 @@ export function createHttpApp(): express.Application {
 
   app.post("/api/voice/synthesize", async (req, res) => {
     try {
-      const { text, context, options, language } = req.body || {};
+      const { text, context, options, language, mode, voicePreset } = req.body || {};
       if (!text || typeof text !== "string") {
         res.status(400).json({ error: "Missing required string 'text'" });
         return;
       }
       const { voiceSynthesizer } = await import("../voice/index.ts");
+      const { normalizePersonalityMode, normalizeGeminiVoicePreset } = await import("../personality/index.ts");
       const keyMeta = resolveApiKeyWithMetadata();
+      const explicitMode = normalizePersonalityMode(mode ?? options?.personalityMode ?? context?.personalityMode);
+      const explicitVoice = normalizeGeminiVoicePreset(voicePreset ?? options?.voicePreset ?? context?.voicePreset);
       const mergedContext = {
         ...context,
+        ...(explicitMode ? { personalityMode: explicitMode } : {}),
+        ...(explicitVoice ? { voicePreset: explicitVoice } : {}),
         forceLanguage: language || context?.forceLanguage,
       };
-      const result = await voiceSynthesizer.synthesize(text, mergedContext, options, keyMeta.key);
+      const mergedOptions = {
+        ...options,
+        ...(explicitMode ? { personalityMode: explicitMode } : {}),
+        ...(explicitVoice ? { voicePreset: explicitVoice } : {}),
+      };
+      const result = await voiceSynthesizer.synthesize(text, mergedContext, mergedOptions, keyMeta.key);
       res.status(200).json({
         ok: true,
         prosody: result.prosody,
@@ -7341,12 +7440,26 @@ export function createHttpApp(): express.Application {
       }
       const emotion = typeof req.query.emotion === "string" ? (req.query.emotion as any) : undefined;
       const language = typeof req.query.language === "string" ? (req.query.language as any) : undefined;
+      const modeParam = typeof req.query.mode === "string" ? req.query.mode : undefined;
+      const voiceParam = typeof req.query.voicePreset === "string" ? req.query.voicePreset : undefined;
       const { voiceSynthesizer } = await import("../voice/index.ts");
+      const { normalizePersonalityMode, normalizeGeminiVoicePreset } = await import("../personality/index.ts");
+      const explicitMode = normalizePersonalityMode(modeParam);
+      const explicitVoice = normalizeGeminiVoicePreset(voiceParam);
       const keyMeta = resolveApiKeyWithMetadata();
       const result = await voiceSynthesizer.synthesize(
         text,
-        { forceEmotion: emotion, forceLanguage: language },
-        { format: "wav" },
+        {
+          forceEmotion: emotion,
+          forceLanguage: language,
+          ...(explicitMode ? { personalityMode: explicitMode } : {}),
+          ...(explicitVoice ? { voicePreset: explicitVoice } : {}),
+        },
+        {
+          format: "wav",
+          ...(explicitMode ? { personalityMode: explicitMode } : {}),
+          ...(explicitVoice ? { voicePreset: explicitVoice } : {}),
+        },
         keyMeta.key
       );
 
@@ -7393,15 +7506,26 @@ export function createHttpApp(): express.Application {
 
   app.post("/api/voice/conversation-pacing", async (req, res) => {
     try {
-      const { userPrompt, language, dialogueHistory } = req.body || {};
+      const { userPrompt, language, dialogueHistory, mode } = req.body || {};
       if (!userPrompt || typeof userPrompt !== "string") {
         res.status(400).json({ error: "Missing required string 'userPrompt'" });
         return;
       }
       const { humanConversationEngine, languageManager } = await import("../voice/index.ts");
+      const { personalityEngine, normalizePersonalityMode } = await import("../personality/index.ts");
+      const explicitMode = normalizePersonalityMode(mode);
+      const { profile } = await personalityEngine.resolveProfile({
+        query: userPrompt,
+        explicitMode,
+      });
       const targetLang = (language as any) || languageManager.detectLanguage(userPrompt).language;
-      const result = humanConversationEngine.decidePacing(userPrompt, targetLang, dialogueHistory || []);
-      res.status(200).json({ ok: true, language: targetLang, ...result });
+      const result = humanConversationEngine.decidePacing(
+        userPrompt,
+        targetLang,
+        dialogueHistory || [],
+        profile.mode.mode,
+      );
+      res.status(200).json({ ok: true, language: targetLang, mode: profile.mode.mode, ...result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Conversation pacing evaluation failed") });
     }
@@ -7415,9 +7539,19 @@ export function createHttpApp(): express.Application {
         return;
       }
       const { naturalReactionEngine, languageManager, speechProsodyEngine } = await import("../voice/index.ts");
+      const { personalityEngine, normalizePersonalityMode } = await import("../personality/index.ts");
+      const explicitMode = normalizePersonalityMode(context?.personalityMode);
+      const { profile } = await personalityEngine.resolveProfile({
+        query: context?.userPrompt || text,
+        explicitMode,
+      });
       const targetLang = (language as any) || languageManager.detectLanguage(text).language;
       const targetEmotion = (emotion as any) || speechProsodyEngine.detectEmotion(text, context);
-      const result = naturalReactionEngine.decideReaction(text, targetEmotion, targetLang, context);
+      const result = naturalReactionEngine.decideReaction(text, targetEmotion, targetLang, {
+        ...context,
+        personalityMode: profile.mode.mode,
+        traitOverrides: context?.traitOverrides ?? profile.mode.traits,
+      });
       res.status(200).json({ ok: true, language: targetLang, emotion: targetEmotion, ...result });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Reaction decision failed") });

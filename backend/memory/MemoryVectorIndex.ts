@@ -271,12 +271,14 @@ export class MemoryVectorIndex {
     }
 
     let reembeddedCount = 0;
+    let resolvedMode: EmbeddingMode = currentMode;
     if (toEmbed.length > 0) {
       const vectors = await this._embeddingEngine.embedBatch(toEmbed.map((t) => t.text));
       const actualMode: EmbeddingMode =
         currentMode === "deterministic_fallback" || this._embeddingEngine.lastCallUsedFallback
           ? "deterministic_fallback"
           : "gemini_online";
+      resolvedMode = actualMode;
       for (let i = 0; i < toEmbed.length; i++) {
         const item = toEmbed[i];
         const vec =
@@ -308,7 +310,7 @@ export class MemoryVectorIndex {
       removedCount,
       skippedInactiveOrExpired,
       skippedDlp,
-      mode: currentMode,
+      mode: resolvedMode,
       durationMs: Date.now() - startMs,
     };
   }

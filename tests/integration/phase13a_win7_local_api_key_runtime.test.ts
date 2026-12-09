@@ -267,11 +267,11 @@ describe("Phase 13A-WIN.7 — Local Desktop First-Run API Key Configuration", ()
       warnSpy.mockRestore();
     }
 
-    // Verify sanitizer redacts secret in errors
+    // Verify sanitizer redacts secret in errors (SEC-15 AIza...[REDACTED] format)
     const errorMsg = `Database connection failed for key: ${sensitiveKey}`;
     const sanitized = sanitizeError(errorMsg);
     expect(sanitized).not.toContain(sensitiveKey);
-    expect(sanitized).toContain("AIzaSy...[REDACTED]");
+    expect(sanitized).toContain("AIza...[REDACTED]");
   });
 
   // ---------------------------------------------------------------------------

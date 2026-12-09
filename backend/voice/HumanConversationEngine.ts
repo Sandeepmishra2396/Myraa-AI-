@@ -28,6 +28,10 @@ import {
   type ActiveLanguage,
   LANGUAGE_PROFILES,
 } from "./LanguageProfile.ts";
+import {
+  isTechnicalOrSeriousContext,
+  type PersonalityModeId,
+} from "../personality/PersonalityModes.ts";
 
 export type ConversationPacing = "short" | "medium" | "detailed";
 
@@ -67,7 +71,7 @@ export class HumanConversationEngine {
   /**
    * Determine the optimal response pacing (short, medium, or detailed) based on query context.
    */
-  public selectPacing(userPrompt: string): ConversationPacing {
+  public selectPacing(userPrompt: string, personalityMode?: PersonalityModeId): ConversationPacing {
     if (!userPrompt || !userPrompt.trim()) return "short";
 
     const lower = userPrompt.trim().toLowerCase();
@@ -97,6 +101,14 @@ export class HumanConversationEngine {
         /\b(is (the )?server (running|up)|are you (there|ready)|what time is it)\b/i.test(lower))
     ) {
       return "short";
+    }
+
+    if (
+      personalityMode === "professional" ||
+      personalityMode === "witty" ||
+      isTechnicalOrSeriousContext(userPrompt)
+    ) {
+      return lower.length < 60 && !isQuestionOrExplanation ? "short" : "medium";
     }
 
     // Default: medium (focused, natural conversational explanation)
@@ -202,16 +214,26 @@ export class HumanConversationEngine {
   public decidePacing(
     userPrompt: string,
     language: ActiveLanguage,
-    dialogueHistory: DialogueTurn[] = []
+    dialogueHistory: DialogueTurn[] = [],
+    personalityMode?: PersonalityModeId,
   ): ConversationPacingDecision {
-    const pacing = this.selectPacing(userPrompt);
-    const acknowledgement = this.selectAcknowledgement(userPrompt, language);
+    const isTechOrSerious = isTechnicalOrSeriousContext(userPrompt);
+    const effectiveMode = isTechOrSerious ? "professional" : personalityMode;
+    const pacing = this.selectPacing(userPrompt, effectiveMode);
+    const acknowledgement =
+      effectiveMode === "professional"
+        ? ""
+        : this.selectAcknowledgement(userPrompt, language);
     const memoryBridge = this.buildMemoryBridge(dialogueHistory, userPrompt, language);
 
     let targetSentenceRange: [number, number] = [2, 3];
     let instructionDirective = "Provide a comprehensive, natural, and properly explained answer (2-3 sentences minimum). Never cut short after only 4-5 words.";
 
-    if (pacing === "short") {
+    if (effectiveMode === "professional" && pacing !== "detailed") {
+      targetSentenceRange = pacing === "short" ? [1, 2] : [2, 3];
+      instructionDirective =
+        "Maintain a focused, concise, technically accurate response with zero casual fillers. Never cut short after only 4-5 words.";
+    } else if (pacing === "short") {
       targetSentenceRange = [1, 2];
       instructionDirective = "User query is brief/direct. Keep response warm and natural (1-2 sentences). Do not cut short.";
     } else if (pacing === "detailed") {

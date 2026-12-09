@@ -14,7 +14,22 @@ export type EmotionState =
   | "concerned"
   | "calm";
 
+export type AvatarEmotion =
+  | "idle"
+  | "happy"
+  | "excited"
+  | "curious"
+  | "thinking"
+  | "proud"
+  | "sad"
+  | "confused"
+  | "surprised"
+  | "embarrassed"
+  | "playful";
+
 import type { ActiveLanguage, SupportedLanguage } from "./LanguageProfile.ts";
+import type { PersonalityModeId } from "../personality/PersonalityModes.ts";
+import type { GeminiVoicePreset, VoiceProviderCapabilities } from "../personality/VoicePersonalityConfig.ts";
 
 export type { ActiveLanguage, SupportedLanguage };
 export type DetectedLanguage = ActiveLanguage;
@@ -52,6 +67,15 @@ export interface QualityValidationResult {
 
 export interface ProsodyProfile {
   emotion: EmotionState;
+  avatarEmotion?: AvatarEmotion;
+  moodCategory?: string;
+  moodConfidence?: number;
+  isSarcastic?: boolean;
+  personalityMode?: PersonalityModeId;
+  voicePreset?: GeminiVoicePreset;
+  speakingStyle?: string;
+  locale?: string;
+  pauseScale?: number;
   language: DetectedLanguage;
   rate: number;         // 0.85 - 1.20
   pitch: number;        // 0.90 - 1.15
@@ -92,9 +116,13 @@ export interface ProsodyTransformationResult {
   qualityGate?: QualityValidationResult;
   audioHints: {
     voice: string;
+    voicePreset?: GeminiVoicePreset;
+    personalityMode?: PersonalityModeId;
+    locale?: string;
     rate: number;
     pitch: number;
     stylePrompt: string;
+    capabilities?: VoiceProviderCapabilities;
   };
 }
 
@@ -105,6 +133,8 @@ export interface AudioSynthesisOptions {
   format?: "pcm16" | "wav";  // default pcm16
   speakingRate?: number;     // multiplier, default 1.0
   pitch?: number;            // multiplier, default 1.0
+  personalityMode?: PersonalityModeId;
+  voicePreset?: GeminiVoicePreset;
 }
 
 export interface AudioSynthesisResult {

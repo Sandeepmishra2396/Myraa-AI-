@@ -31,15 +31,16 @@ import { MyraaSettings, SupportedLanguageSetting, DEFAULT_SETTINGS, loadSettings
 import { getAccessToken, saveSessionMetadata, setAuthTokens } from "../lib/secureTokenStore";
 import { StoredRemoteSession, STORAGE_KEY } from "./remote/CloudPairingModal";
 import { authenticatedRemoteFetch } from "../lib/remoteAuth";
+import { PersonalityStudio } from "./PersonalityStudio";
 
-type SettingsTab = "general" | "voice" | "system" | "security" | "memory" | "about";
+export type SettingsTab = "general" | "personality" | "voice" | "system" | "security" | "memory" | "about";
 
 interface SettingsPanelProps {
   isOpen: boolean;
   onClose: () => void;
   /** Optional tab to focus when opened externally. */
   requestedTab?: SettingsTab;
-  /** When true, opens only the requested section without showing all 6 tabs. */
+  /** When true, opens only the requested section without showing all tabs. */
   singleSectionMode?: boolean;
   /** Current settings (owned by App so wake-word state stays in sync). */
   settings: MyraaSettings;
@@ -51,6 +52,7 @@ interface SettingsPanelProps {
   onSessionUpdate?: (session: StoredRemoteSession) => void;
   memories?: any[];
   onOpenMemoryDashboard?: () => void;
+  onPersonaSaved?: (savedPersona: any) => void;
 }
 
 /** A single toggle row styled with Light Blue and Dark theme tokens. */
@@ -105,8 +107,9 @@ export function SettingsPanel({
   onSessionUpdate,
   memories,
   onOpenMemoryDashboard,
+  onPersonaSaved,
 }: SettingsPanelProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(requestedTab || "general");
 
   useEffect(() => {
     if (isOpen && requestedTab) {
@@ -481,6 +484,7 @@ export function SettingsPanel({
 
   const tabs: { id: SettingsTab; label: string; icon: any; title: string; subtitle: string }[] = [
     { id: "general", label: "GENERAL", icon: Power, title: "General Settings", subtitle: "Startup & appearance" },
+    { id: "personality", label: "PERSONALITY", icon: Sparkles, title: "Personality Studio", subtitle: "Modes, traits, voice preset & language" },
     { id: "voice", label: "VOICE", icon: Mic, title: "Voice Settings", subtitle: "Language, wake word & microphone" },
     { id: "system", label: "SYSTEM", icon: Cpu, title: "System Settings", subtitle: "Runtime, agent & capabilities" },
     { id: "security", label: "SECURITY", icon: ShieldCheck, title: "Security Settings", subtitle: "Zero-trust guardrails & pairing" },
@@ -1006,6 +1010,17 @@ export function SettingsPanel({
                 </div>
               )}
 
+              {/* ---------------- 2. PERSONALITY STUDIO ---------------- */}
+              {activeTab === "personality" && (
+                <PersonalityStudio
+                  ensureOperatorAccessToken={ensureOperatorAccessToken}
+                  onLanguageSync={(lang) =>
+                    onChange({ languagePreference: lang as SupportedLanguageSetting })
+                  }
+                  onPersonaSaved={onPersonaSaved}
+                />
+              )}
+
               {/* ---------------- 3. SYSTEM ---------------- */}
               {activeTab === "system" && (
                 <div className="space-y-4">
@@ -1376,7 +1391,7 @@ export function SettingsPanel({
                       <Database size={13} />
                       <span>Open Memory Database</span>
                     </button>
-                    <span className="text-[10px] font-mono text-slate-600 dark:text-[#8994A6]">Encrypted on disk</span>
+                    <span className="text-[10px] font-mono text-slate-600 dark:text-[#8994A6]">Memories, persona &amp; passcode AES-256-GCM · UI prefs local JSON</span>
                   </div>
                 </div>
               )}

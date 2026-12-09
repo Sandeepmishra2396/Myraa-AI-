@@ -319,22 +319,8 @@ describe("Phase 12 — Release Packaging, Download Distribution & User Installat
   // 3. FINAL ARTIFACT E2E TESTING (PAIRING, VOICE, GEMINI LIVE, RECONNECT, EMERGENCY STOP)
   // =========================================================================
   describe("3. Final Artifact E2E Verification Flows", () => {
-    it("3.1 verifies live production connection to https://myraa-ai-q0h3.onrender.com", async () => {
-      const healthRes = await fetch("https://myraa-ai-q0h3.onrender.com/health");
-      expect(healthRes.status).toBe(200);
-      const healthData = (await healthRes.json()) as any;
-      expect(healthData.status).toBe("ok");
-      expect(healthData.environment).toBe("production");
-      expect(healthData.emergencyStop).toBe(false);
-
-      const pairStatusRes = await fetch(
-        "https://myraa-ai-q0h3.onrender.com/api/remote/pair-code/status",
-      );
-      expect(pairStatusRes.status).toBe(200);
-      const pairStatusData = (await pairStatusRes.json()) as any;
-      expect(typeof pairStatusData.active).toBe("boolean");
-    });
-
+    // External live Render endpoint check moved to tests/external/live_render_production.external.test.ts
+    // (Run via `npm run test:external`)
     it("3.2 verifies full lifecycle: Login/Pairing -> Gemini Live -> Voice Audio -> Reconnect -> Emergency Stop -> Uninstall/Reinstall", async () => {
       const gw = await startReleaseTestGateway();
       try {

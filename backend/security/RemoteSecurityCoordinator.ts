@@ -97,61 +97,21 @@ export class RemoteSecurityCoordinator {
     // ── Case A: Short-Lived Access Token (myraa_at_...) ────────────────────────
     if (token.startsWith("myraa_at_")) {
       let validation = identityAuthManager.validateAccessToken(token, ipAddress);
+      let storedDevice: PairedDevice | undefined;
 
-      // If in-memory session table was cleared by a Render sleep/restart, verify
-      // the cryptographic HMAC-SHA256 signature + expiration and re-hydrate if the
-      // paired device is still active and non-revoked in RemoteStore.
+      // Check stateless claims when session wasn't found in memory OR when ephemeral
+      // container storage (remote_devices.json) may have been wiped across restart.
       if (!validation.valid && validation.error?.startsWith("SESSION_NOT_FOUND")) {
-        const stateless = identityAuthManager.verifyStatelessAccessTokenClaims(token);
-        if (stateless.valid && stateless.payload) {
-          let storedDevice = await remoteStore.getDevice(stateless.payload.did);
-          if (storedDevice?.revoked) {
-            return {
-              authenticated: false,
-              error: "DEVICE_REVOKED: This device registration has been revoked.",
-            };
-          }
-          const lostRecord = await remoteStore.getLostDeviceRecord(stateless.payload.did);
-          if (lostRecord) {
-            return {
-              authenticated: false,
-              error: "DEVICE_REVOKED: This device registration has been revoked.",
-            };
-          }
-          if (!storedDevice) {
-            // Ephemeral container filesystem was wiped while the signed access token is still valid.
-            // Re-hydrate the device registration preserving its signed role claim, without
-            // allowing a second unauthorized admin if an active admin already exists.
-            const existingDevices = await remoteStore.listDevices({ skipAutoAdminPromotion: true });
-            const hasExistingAdmin = existingDevices.some((d) => d.role === "admin" && !d.revoked);
-            const claimRole = stateless.payload.role;
-            const resolvedRole: DeviceRole =
-              claimRole === "admin"
-                ? hasExistingAdmin
-                  ? "standard"
-                  : "admin"
-                : claimRole === "read_only"
-                ? "read_only"
-                : "standard";
-            storedDevice = {
-              id: stateless.payload.did,
-              name: userAgent?.includes("Android") ? "Android Companion" : "Paired Companion",
-              deviceType: userAgent?.includes("Android") ? "mobile" : "browser",
-              role: resolvedRole,
-              roleExplicit: true,
-              tokenHash: "",
-              pairedAt: new Date().toISOString(),
-              lastSeenAt: new Date().toISOString(),
-              lastIp: ipAddress,
-              userAgent,
-              revoked: false,
-            };
-            await remoteStore.saveDevice(storedDevice);
-          }
+        const recovered = await this._recoverDeviceFromStatelessToken(token, ipAddress, userAgent);
+        if (recovered.error) {
+          return { authenticated: false, error: recovered.error };
+        }
+        if (recovered.device && recovered.statelessPayload) {
+          storedDevice = recovered.device;
           try {
             const restoredSession = identityAuthManager.restoreSessionFromVerifiedClaims(
               {
-                ...stateless.payload,
+                ...recovered.statelessPayload,
                 role: this._mapDeviceRoleToIdentityRole(storedDevice.role),
               },
               ipAddress,
@@ -173,7 +133,16 @@ export class RemoteSecurityCoordinator {
       }
 
       const session = validation.session;
-      const device = await remoteStore.getDevice(session.deviceId);
+      let device = storedDevice ?? (await remoteStore.getDevice(session.deviceId));
+      if (!device) {
+        const recovered = await this._recoverDeviceFromStatelessToken(token, ipAddress, userAgent);
+        if (recovered.error) {
+          identityAuthManager.revokeSession(session.sessionId, recovered.error);
+          return { authenticated: false, error: recovered.error };
+        }
+        device = recovered.device;
+      }
+
       if (!device || device.revoked) {
         // Device was revoked; invalidate session in IdentityAuthManager
         identityAuthManager.revokeSession(session.sessionId, "Associated device has been revoked.");
@@ -541,6 +510,68 @@ export class RemoteSecurityCoordinator {
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  private async _recoverDeviceFromStatelessToken(
+    token: string,
+    ipAddress: string,
+    userAgent: string,
+  ): Promise<{
+    device?: PairedDevice;
+    statelessPayload?: ReturnType<typeof identityAuthManager.verifyStatelessAccessTokenClaims>["payload"];
+    error?: string;
+  }> {
+    const stateless = identityAuthManager.verifyStatelessAccessTokenClaims(token);
+    if (!stateless.valid || !stateless.payload) {
+      return {};
+    }
+
+    const { did, sid, role: claimRole } = stateless.payload;
+    if (identityAuthManager.isSessionRevoked(sid) || identityAuthManager.isDeviceRevoked(did)) {
+      return { error: "DEVICE_REVOKED: This device registration has been revoked." };
+    }
+
+    let storedDevice = await remoteStore.getDevice(did);
+    if (storedDevice?.revoked) {
+      return { error: "DEVICE_REVOKED: This device registration has been revoked." };
+    }
+
+    const lostRecord = await remoteStore.getLostDeviceRecord(did);
+    if (lostRecord) {
+      return { error: "DEVICE_REVOKED: This device registration has been revoked." };
+    }
+
+    if (!storedDevice) {
+      // Ephemeral container filesystem was wiped while the signed access token is still valid.
+      // Re-hydrate the device registration preserving its signed role claim, without
+      // allowing a second unauthorized admin if an active admin already exists.
+      const existingDevices = await remoteStore.listDevices({ skipAutoAdminPromotion: true });
+      const hasExistingAdmin = existingDevices.some((d) => d.role === "admin" && !d.revoked);
+      const resolvedRole: DeviceRole =
+        claimRole === "admin"
+          ? hasExistingAdmin
+            ? "standard"
+            : "admin"
+          : claimRole === "read_only"
+          ? "read_only"
+          : "standard";
+      storedDevice = {
+        id: did,
+        name: userAgent?.includes("Android") ? "Android Companion" : "Paired Companion",
+        deviceType: userAgent?.includes("Android") ? "mobile" : "browser",
+        role: resolvedRole,
+        roleExplicit: true,
+        tokenHash: "",
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+        lastIp: ipAddress,
+        userAgent,
+        revoked: false,
+      };
+      await remoteStore.saveDevice(storedDevice);
+    }
+
+    return { device: storedDevice, statelessPayload: stateless.payload };
+  }
 
   private _mapDeviceRoleToIdentityRole(role: DeviceRole): IdentityRole {
     switch (role) {

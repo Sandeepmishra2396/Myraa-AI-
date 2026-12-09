@@ -1,10 +1,29 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import { getCachedInstructions, LIVE_TOOLS } from "../../backend/ai/GeminiSessionFactory.ts";
-import { desktopSecurityGate } from "../../backend/security/DesktopSecurityGate.ts";
+import { DesktopSecurityGate, desktopSecurityGate } from "../../backend/security/DesktopSecurityGate.ts";
 
 describe("Coding Assistance & VS Code Window Enhancements", () => {
+  let tmpDir = "";
+
   beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "myraa_coding_gate_"));
+    vi.spyOn(DesktopSecurityGate.prototype as any, "_getSettingsPath").mockReturnValue(
+      path.join(tmpDir, "settings.json"),
+    );
+    (desktopSecurityGate as any)._loadPasscode();
     desktopSecurityGate.lockForNewSession();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    (desktopSecurityGate as any)._loadPasscode();
+    desktopSecurityGate.lockForNewSession();
+    if (tmpDir && fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("includes direct coding rules and forbids planTask for coding requests in system prompt", async () => {
@@ -43,7 +62,11 @@ describe("Coding Assistance & VS Code Window Enhancements", () => {
 
   it("allows direct code execution when DesktopSecurityGate is authorized", () => {
     expect(desktopSecurityGate.isUnlocked()).toBe(false);
-    const unlockRes = desktopSecurityGate.verifyPasscode("Mummy Ka Beta");
+    // Hardcoded legacy passcodes remain fail-closed per SEC-07
+    expect(desktopSecurityGate.verifyPasscode("Mummy Ka Beta").success).toBe(false);
+    const setRes = desktopSecurityGate.setPasscode("CodingShield#2026");
+    expect(setRes.success).toBe(true);
+    const unlockRes = desktopSecurityGate.verifyPasscode("CodingShield#2026");
     expect(unlockRes.success).toBe(true);
     expect(desktopSecurityGate.isUnlocked()).toBe(true);
   });

@@ -31,6 +31,24 @@ import { HumanConversationEngine } from "../voice/HumanConversationEngine.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { predictiveContextCoordinator } from "../proactive/PredictiveContextCoordinator.ts";
+import { analyzeQueryContext } from "../companion/QueryUnderstandingEngine.ts";
+
+export interface LiveTurnContinuityResult {
+  contextId: string;
+  currentTopic: string | null;
+  activeEntity: string | null;
+  activeFile: string | null;
+  activeProject: string | null;
+  activeApplication: string | null;
+  resolvedTarget: string | null;
+  resolvedType: string | null;
+  isFollowUp: boolean;
+  followUpType: string | null;
+  isAmbiguous: boolean;
+  clarificationPrompt?: string;
+  candidateAlternatives: string[];
+  summaryLine: string;
+}
 
 export class ConversationContextCoordinator {
   private _stateManager: ConversationStateManager;
@@ -523,6 +541,224 @@ export class ConversationContextCoordinator {
     if (/\b(check|inspect|bug|error|problem)\b/i.test(text)) return "Hmm, samajh gayi.";
     if (/\b(theek|done|wahi)\b/i.test(text)) return "Theek hai.";
     return "Haan Sandeep,";
+  }
+
+  /**
+   * Lightweight non-tool-executing turn continuity processor for Gemini Live sessions:
+   * runs topic tracking, entity tracking, deictic reference resolution, and follow-up
+   * resolution strictly within isolated contextId without bypassing confirmation gates.
+   */
+  public async trackLiveTurnAndResolveFollowUp(
+    userInput: string,
+    contextId = "default",
+    options?: {
+      activeProject?: string;
+      activeFile?: string;
+      activeApplication?: string;
+      now?: number;
+      skipWorkspaceFusion?: boolean;
+    },
+  ): Promise<LiveTurnContinuityResult> {
+    const raw = (userInput || "").trim();
+    const now = options?.now ?? Date.now();
+    const state = this._stateManager.getConversationState(contextId, now);
+
+    if (!raw) {
+      return {
+        contextId,
+        currentTopic: state.currentTopic,
+        activeEntity: state.activeEntity,
+        activeFile: state.activeFile,
+        activeProject: state.activeProject,
+        activeApplication: state.activeApplication,
+        resolvedTarget: null,
+        resolvedType: null,
+        isFollowUp: false,
+        followUpType: null,
+        isAmbiguous: false,
+        candidateAlternatives: [],
+        summaryLine: "",
+      };
+    }
+
+    const turnIdx = this._turnTracker.getTurns(contextId).length;
+    const extractedEntities = this._entityTracker.trackEntitiesFromUtterance(
+      raw,
+      "user",
+      turnIdx,
+      contextId,
+      now,
+    );
+
+    const unifiedContext = options?.skipWorkspaceFusion
+      ? {
+          currentApplication: options?.activeApplication || state.activeApplication,
+          currentFile: options?.activeFile || state.activeFile,
+          currentProject: options?.activeProject || state.activeProject,
+          deviceState: { deviceType: "DESKTOP" },
+        } as any
+      : await this._fusionCoordinator
+          .fuseUnifiedContext(
+            contextId,
+            {
+              currentFile: options?.activeFile || state.activeFile || undefined,
+              currentProject: options?.activeProject || state.activeProject || undefined,
+            },
+            undefined,
+            raw,
+          )
+          .catch(() => ({
+            currentApplication: state.activeApplication,
+            currentFile: options?.activeFile || state.activeFile,
+            currentProject: options?.activeProject || state.activeProject,
+            deviceState: { deviceType: "DESKTOP" },
+          } as any));
+
+    const refResult = this._referenceResolver.resolveReference(raw, state, unifiedContext, now);
+    const followUp = this._followUpResolver.resolveFollowUp(
+      raw,
+      state,
+      refResult.candidateAlternatives,
+    );
+
+    const qu = analyzeQueryContext({
+      query: raw,
+      activeProjectName: options?.activeProject || state.activeProject || undefined,
+    });
+
+    const latestFile = extractedEntities.find((e) => e.entityType === "file")?.name;
+    const latestProject = extractedEntities.find((e) => e.entityType === "project")?.name;
+    const latestApp = extractedEntities.find((e) => e.entityType === "app")?.name;
+
+    const resolvedTarget = refResult.resolvedEntity || followUp.resolvedTarget || null;
+    const resolvedType = refResult.resolvedType || followUp.resolvedTargetType || null;
+
+    const nextFile =
+      refResult.resolvedType === "file"
+        ? refResult.resolvedEntity || latestFile || state.activeFile
+        : latestFile || options?.activeFile || state.activeFile;
+    const nextProject =
+      refResult.resolvedType === "project"
+        ? refResult.resolvedEntity || latestProject || state.activeProject
+        : latestProject || options?.activeProject || state.activeProject;
+    const nextApp =
+      refResult.resolvedType === "app"
+        ? refResult.resolvedEntity || latestApp || state.activeApplication
+        : latestApp || state.activeApplication;
+    const nextEntity =
+      resolvedTarget ||
+      extractedEntities[0]?.name ||
+      nextFile ||
+      nextProject ||
+      nextApp ||
+      state.activeEntity;
+    const nextTopic = qu.topic || nextProject || state.currentTopic || null;
+
+    const updatedState = this._stateManager.updateConversationState(
+      contextId,
+      {
+        currentTopic: nextTopic,
+        activeEntity: nextEntity,
+        activeFile: nextFile,
+        activeProject: nextProject,
+        activeApplication: nextApp,
+        previousIntent: state.currentIntent,
+        currentIntent: followUp.followUpType || qu.intent || state.currentIntent,
+        recentUserReferences: resolvedTarget
+          ? [resolvedTarget]
+          : extractedEntities.map((e) => e.name),
+      },
+      now,
+    );
+
+    this._turnTracker.recordTurn(
+      contextId,
+      "user",
+      raw,
+      extractedEntities,
+      followUp.followUpType || qu.intent || "conversational",
+      Boolean(resolvedTarget),
+      now,
+    );
+
+    const summaryParts: string[] = [];
+    if (updatedState.currentTopic) {
+      summaryParts.push(`Topic=${updatedState.currentTopic}`);
+    }
+    if (updatedState.activeEntity) {
+      summaryParts.push(`ActiveEntity=${updatedState.activeEntity}`);
+    }
+    if (updatedState.activeFile) {
+      summaryParts.push(`ActiveFile=${updatedState.activeFile}`);
+    }
+    if (updatedState.activeProject) {
+      summaryParts.push(`ActiveProject=${updatedState.activeProject}`);
+    }
+    if (refResult.isAmbiguous && refResult.clarificationPrompt) {
+      summaryParts.push(`AmbiguousReference=true (ask clarifying question: ${refResult.clarificationPrompt})`);
+    } else if (followUp.isFollowUp || resolvedTarget) {
+      summaryParts.push(
+        `ResolvedFollowUp=${resolvedTarget || "context"}${followUp.followUpType ? ` (${followUp.followUpType})` : ""}`,
+      );
+    }
+
+    const summaryLine =
+      followUp.isFollowUp || resolvedTarget || refResult.isAmbiguous || extractedEntities.length > 0 || Boolean(updatedState.currentTopic)
+        ? `[LIVE CONVERSATION CONTINUITY] ${summaryParts.join(" | ")}`
+        : "";
+
+    return {
+      contextId,
+      currentTopic: updatedState.currentTopic,
+      activeEntity: updatedState.activeEntity,
+      activeFile: updatedState.activeFile,
+      activeProject: updatedState.activeProject,
+      activeApplication: updatedState.activeApplication,
+      resolvedTarget,
+      resolvedType,
+      isFollowUp: followUp.isFollowUp || Boolean(refResult.resolvedEntity && refResult.sourceTier !== "EXPLICIT_USER_INSTRUCTION"),
+      followUpType: followUp.followUpType,
+      isAmbiguous: refResult.isAmbiguous,
+      clarificationPrompt: refResult.clarificationPrompt,
+      candidateAlternatives: refResult.candidateAlternatives,
+      summaryLine,
+    };
+  }
+
+  /**
+   * Records a finalized assistant response in NaturalConversationEngine so entities
+   * introduced by MYRAA can be referenced seamlessly in follow-up user turns.
+   */
+  public recordLiveModelTurn(
+    assistantText: string,
+    contextId = "default",
+    now = Date.now(),
+  ): void {
+    const clean = (assistantText || "").trim();
+    if (!clean) return;
+    const state = this._stateManager.getConversationState(contextId, now);
+    const turnIdx = this._turnTracker.getTurns(contextId).length;
+    const modelEntities = this._entityTracker.trackEntitiesFromUtterance(
+      clean,
+      "model",
+      turnIdx,
+      contextId,
+      now,
+    );
+    const latestFile = modelEntities.filter((e) => e.entityType === "file").slice(-1)[0]?.name;
+    const latestProj = modelEntities.filter((e) => e.entityType === "project").slice(-1)[0]?.name;
+    const latestEntity = modelEntities.slice(-1)[0]?.name;
+
+    this._stateManager.updateConversationState(
+      contextId,
+      {
+        activeEntity: latestEntity || state.activeEntity,
+        activeFile: latestFile || state.activeFile,
+        activeProject: latestProj || state.activeProject,
+      },
+      now,
+    );
+    this._turnTracker.recordTurn(contextId, "model", clean, modelEntities, state.currentIntent || "response", false, now);
   }
 }
 

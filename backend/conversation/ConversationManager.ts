@@ -27,6 +27,7 @@ import { remoteSessionManager } from "../remote/RemoteSessionManager.ts";
 import { remoteStore } from "../remote/RemoteStore.ts";
 import type { GeminiSessionState } from "../../frontend/lib/connectionStateMachine.ts";
 import { desktopSecurityGate } from "../security/DesktopSecurityGate.ts";
+import { personalityEngine } from "../personality/PersonalityEngine.ts";
 import type { IdentityRole } from "../security/SecurityTypes.ts";
 
 // ---------------------------------------------------------------------------
@@ -1359,7 +1360,90 @@ export class ConversationManager {
       }
     });
 
+    const unsubscribePersonality = personalityEngine.onUpdate(async (event) => {
+      if (flags.isClientClosed || clientWs.readyState !== 1) return;
+
+      const remoteOwner =
+        (clientWs as any)?.remoteDevice?.identityId ||
+        (clientWs as any)?.remoteDevice?.id ||
+        (clientWs as any)?.remoteSession?.ownerId;
+      if (event.ownerId && remoteDevice && remoteOwner && event.ownerId !== remoteOwner) {
+        return;
+      }
+
+      const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
+      const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+      if (emergencyStopCoordinator.isActive() || securityPolicyEngine.getMode() === "LOCKDOWN") {
+        return;
+      }
+
+      if (session && !flags.isRotating) {
+        try {
+          const updateOptions = {
+            sessionId: clientSessionId || activeSessionId || undefined,
+            ownerId: remoteOwner,
+            isExternal: Boolean(remoteDevice),
+            explicitLanguage:
+              event.reason === "language_updated" &&
+              event.language &&
+              event.language !== "auto"
+                ? event.language
+                : undefined,
+          };
+          const [updateCard, resolvedUpdated] = await Promise.all([
+            personalityEngine.buildActiveSessionUpdateText(updateOptions),
+            personalityEngine.resolveProfile(updateOptions),
+          ]);
+          if (typeof session.sendClientContent === "function") {
+            session.sendClientContent({
+              turns: [{ role: "user", parts: [{ text: updateCard }] }],
+              turnComplete: false,
+            });
+          }
+          const rotationFields = new Set([
+            "personaMode",
+            "voicePreset",
+            "preferredLanguage",
+            "displayName",
+            "name",
+            "userName",
+            "communicationStyle",
+            "traitOverrides",
+            "verbosity",
+            "formality",
+            "tone",
+          ]);
+          const requiresRotation =
+            event.reason === "language_updated" ||
+            event.reason === "persona_reset" ||
+            !event.updatedFields ||
+            event.updatedFields.length === 0 ||
+            event.updatedFields.some((f) => rotationFields.has(f));
+
+          if (requiresRotation && typeof (session as any).requestSessionRotation === "function") {
+            (session as any).requestSessionRotation("personality_update");
+          }
+          this._send(clientWs, {
+            type: "status",
+            status: "personality_updated",
+            reason: event.reason,
+            language: event.language ?? resolvedUpdated.profile.languagePolicy.language,
+            mode: event.mode ?? resolvedUpdated.profile.mode.configuredMode,
+            voicePreset: event.voicePreset ?? resolvedUpdated.profile.voice.voicePreset,
+            rate: resolvedUpdated.profile.voice.rateMultiplier,
+            pitch: resolvedUpdated.profile.voice.pitchMultiplier,
+            warmth: resolvedUpdated.profile.voice.warmth,
+            locale: resolvedUpdated.profile.voice.locale,
+            willRotate: requiresRotation,
+          });
+        } catch {
+          /* best-effort active session personality sync */
+        }
+      }
+    });
+
     clientWs.on("close", () => {
+      unsubscribePersonality();
       flags.isClientClosed = true;
       invalidateActiveDrainWorker();
       audioBuffer.clear();

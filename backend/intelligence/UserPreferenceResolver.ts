@@ -257,33 +257,124 @@ export class UserPreferenceResolver {
   }
 
   /**
-   * Synchronize learned cognitive preferences into the profile.
+   * Synchronize approved learned cognitive preferences into the profile.
+   * Only active, non-expired records meeting minimum confidence (>= 0.5) are applied.
    */
   public syncCognitivePreferences(
-    memories: Array<{ key: string; value: any; status: string }>,
-    userId = "default"
+    memories: Array<{ key: string; value: any; status: string; confidence?: number; expiresAt?: string }>,
+    userId = "default",
+    nowMs = Date.now(),
   ): void {
     for (const mem of memories) {
       if (mem.status !== "active") continue;
+      if (typeof mem.confidence === "number" && mem.confidence < 0.5) continue;
+      if (mem.expiresAt && new Date(mem.expiresAt).getTime() <= nowMs) continue;
+
       if (mem.key === "workflow.preferred_editor" && typeof mem.value === "string") {
         this.updatePreferences(userId, { preferredEditor: mem.value }, "cognitive", "cognitive_brain");
+      } else if (mem.key === "workflow.preferred_browser" && typeof mem.value === "string") {
+        this.updatePreferences(userId, { preferredBrowser: mem.value }, "cognitive", "cognitive_brain");
       } else if (mem.key === "comm.language" && typeof mem.value === "string") {
         this.updatePreferences(userId, { preferredLanguage: mem.value }, "cognitive", "cognitive_brain");
+      } else if ((mem.key === "project.active" || mem.key === "workflow.active_project") && typeof mem.value === "string") {
+        this.updatePreferences(userId, { activeProjectName: mem.value }, "cognitive", "cognitive_brain");
       }
     }
   }
 
   /**
+   * Loads and unifies persisted personal preferences across CompanionPersonaStore and
+   * approved CognitiveMemoryStore/MemoryManager records (restarting cleanly from disk).
+   * Strictly owner-isolated when ownerId is provided.
+   */
+  public async loadUnifiedPreferences(options?: {
+    userId?: string;
+    ownerId?: string;
+    includeShared?: boolean;
+    personaStore?: import("../companion/CompanionPersonaStore.ts").CompanionPersonaStore;
+    cognitiveStore?: import("../brain/CognitiveMemoryStore.ts").CognitiveMemoryStore;
+    resetBeforeLoad?: boolean;
+  }): Promise<UserPreferenceProfile> {
+    const userId = options?.userId || options?.ownerId || "default";
+    if (options?.resetBeforeLoad) {
+      this.resetPreferences(userId);
+    }
+
+    let personaUpdatedAtMs = 0;
+    let personaLang: string | undefined;
+
+    try {
+      const personaStore =
+        options?.personaStore ||
+        (await import("../companion/CompanionPersonaStore.ts")).companionPersonaStore;
+      const persona = await personaStore.getPersona();
+      if (persona?.preferredLanguage) {
+        personaLang = persona.preferredLanguage;
+        personaUpdatedAtMs = Date.parse(persona.updatedAt || "") || 0;
+        this.updatePreferences(
+          userId,
+          { preferredLanguage: persona.preferredLanguage },
+          "persona",
+          "companion_persona_store",
+        );
+      }
+    } catch (err) {
+      console.warn("[UserPreferenceResolver] Failed to load from persona store:", err);
+    }
+
+    try {
+      const cognitiveStore =
+        options?.cognitiveStore ||
+        (await import("../brain/CognitiveMemoryStore.ts")).cognitiveMemoryStore;
+      const scopeOwner = options?.ownerId ?? (userId !== "default" ? userId : undefined);
+      const activeMemories = await cognitiveStore.listMemories({
+        status: "active",
+        minConfidence: 0.5,
+        ownerId: scopeOwner,
+        includeShared: Boolean(options?.includeShared),
+      });
+      // Apply oldest -> newest so latest approved preference wins cleanly
+      const chronological = [...activeMemories].sort(
+        (a, b) => Date.parse(a.updatedAt || a.createdAt) - Date.parse(b.updatedAt || b.createdAt),
+      );
+      this.syncCognitivePreferences(chronological, userId);
+
+      // Reconcile language recency: if CompanionPersonaStore was modified more recently
+      // than the latest approved comm.language cognitive record, keep persona preference.
+      const latestCogLang = [...chronological].reverse().find((m) => m.key === "comm.language");
+      if (
+        personaLang &&
+        latestCogLang &&
+        personaUpdatedAtMs > (Date.parse(latestCogLang.updatedAt || latestCogLang.createdAt) || 0)
+      ) {
+        this.updatePreferences(
+          userId,
+          { preferredLanguage: personaLang },
+          "persona",
+          "companion_persona_store",
+        );
+      }
+    } catch (err) {
+      console.warn("[UserPreferenceResolver] Failed to load approved cognitive preferences:", err);
+    }
+
+    return this.getPreferences(userId);
+  }
+
+  /**
    * Resolves whether the user's explicit utterance overrides a stored preference.
-   * If user explicitly says "Cursor kholo" or "open in notepad", preference "vscode" MUST NOT override it.
+   * Precedence: Explicit user instruction > Approved personal preference > Default.
    */
   public resolveEffectiveTarget(
     utterance: string,
     preferenceKey: keyof UserPreferenceProfile,
     userId = "default"
-  ): { target: string; isExplicitOverride: boolean; source: "explicit" | "preference" } {
+  ): { target: string; isExplicitOverride: boolean; source: "explicit" | "preference" | "default" } {
     const lower = (utterance || "").toLowerCase();
     const prefs = this.getPreferences(userId);
+    const prov = this.getPreferenceProvenance(userId)[preferenceKey];
+    const storedSource: "preference" | "default" =
+      !prov || prov.source === "default" ? "default" : "preference";
 
     if (preferenceKey === "preferredEditor") {
       if (/\b(cursor|notepad|sublime|atom|webstorm|intellij|vim|neovim|emacs)\b/i.test(lower)) {
@@ -304,13 +395,13 @@ export class UserPreferenceResolver {
       return {
         target: prefs.preferredEditor,
         isExplicitOverride: false,
-        source: "preference",
+        source: storedSource,
       };
     }
 
     if (preferenceKey === "preferredBrowser") {
-      if (/\b(edge|firefox|brave|safari|opera)\b/i.test(lower)) {
-        const match = lower.match(/\b(edge|firefox|brave|safari|opera)\b/i);
+      if (/\b(edge|firefox|brave|safari|chrome|opera)\b/i.test(lower)) {
+        const match = lower.match(/\b(edge|firefox|brave|safari|chrome|opera)\b/i);
         return {
           target: match ? match[1].toLowerCase() : "chrome",
           isExplicitOverride: true,
@@ -320,14 +411,31 @@ export class UserPreferenceResolver {
       return {
         target: prefs.preferredBrowser,
         isExplicitOverride: false,
-        source: "preference",
+        source: storedSource,
+      };
+    }
+
+    if (preferenceKey === "preferredLanguage") {
+      if (/\b(in english|speak in english|english me)\b/i.test(lower)) {
+        return { target: "english", isExplicitOverride: true, source: "explicit" };
+      }
+      if (/\b(in hindi|hindi me|speak in hindi)\b/i.test(lower)) {
+        return { target: "hindi", isExplicitOverride: true, source: "explicit" };
+      }
+      if (/\b(in hinglish|hinglish me|speak in hinglish)\b/i.test(lower)) {
+        return { target: "hinglish", isExplicitOverride: true, source: "explicit" };
+      }
+      return {
+        target: prefs.preferredLanguage,
+        isExplicitOverride: false,
+        source: storedSource,
       };
     }
 
     return {
       target: String(prefs[preferenceKey] ?? ""),
       isExplicitOverride: false,
-      source: "preference",
+      source: storedSource,
     };
   }
 }

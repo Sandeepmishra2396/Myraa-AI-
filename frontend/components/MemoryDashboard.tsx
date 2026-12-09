@@ -1342,7 +1342,7 @@ export function MemoryDashboard({
                   EPISODIC &amp; SEMANTIC GRAPH SYNCD
                 </span>
               </span>
-              <span className="text-slate-500 dark:text-slate-400 font-medium">ZERO-LEAK ENCRYPTED STORE</span>
+              <span className="text-slate-500 dark:text-slate-400 font-medium">AES-256-GCM ENCRYPTED MEMORY STORE</span>
             </div>
           </motion.div>
         </motion.div>

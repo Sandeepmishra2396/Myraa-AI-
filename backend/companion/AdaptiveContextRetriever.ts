@@ -26,6 +26,15 @@ import {
   type CommunicationStyle,
   type VerbosityLevel,
 } from "./CompanionPersonaTypes.ts";
+import {
+  detectExplicitLanguageCue,
+  detectExplicitVerbosityCue,
+} from "../personality/PersonalityTypes.ts";
+import {
+  DEFAULT_PERSONALITY_MODE,
+  normalizePersonalityMode,
+  type PersonalityModeId,
+} from "../personality/PersonalityModes.ts";
 import { userPreferenceResolver, UserPreferenceResolver } from "../intelligence/UserPreferenceResolver.ts";
 import { sessionContextManager, SessionContextManager, type SessionContextEntry } from "./SessionContextManager.ts";
 import { memoryManager, MemoryManager } from "../memory/MemoryManager.ts";
@@ -122,6 +131,7 @@ export interface AdaptiveRetrievalRequest {
 
 export interface RetrievedPersonaContext {
   displayName: string;
+  personaMode: PersonalityModeId;
   preferredLanguage: string;
   communicationStyle: CommunicationStyle;
   customPromptPrefix?: string;
@@ -324,51 +334,34 @@ export class AdaptiveContextRetriever {
     let totalRedactions = 0;
     let totalDefanged = 0;
 
-    // Detect explicit current-turn overrides from query
+    // Detect explicit current-turn overrides from query (unified with PersonalityEngine)
     let isLanguageExplicitlyOverridden = false;
     let effectiveLanguage = req.explicitLanguage || rawPersona.preferredLanguage || DEFAULT_COMPANION_PERSONA.preferredLanguage;
 
     let isVerbosityExplicitlyOverridden = false;
+    const rawAny = rawPersona as CompanionPersona & Record<string, any>;
     let effectiveVerbosity: VerbosityLevel =
       req.explicitVerbosity ||
       rawPersona.communicationStyle?.verbosity ||
+      (rawAny.verbosity === "balanced" ? "normal" : rawAny.verbosity === "elaborate" ? "detailed" : rawAny.verbosity) ||
       DEFAULT_COMPANION_PERSONA.communicationStyle.verbosity;
 
     if (req.query) {
-      const q = req.query.toLowerCase();
-      // Language overrides
-      if (/\b(speak in english|in english|english me|reply in english|answer in english)\b/i.test(q)) {
-        effectiveLanguage = "english";
-        isLanguageExplicitlyOverridden = true;
-      } else if (/\b(hindi me bolo|speak in hindi|in hindi|hindi me jawab do)\b/i.test(q)) {
-        effectiveLanguage = "hindi";
-        isLanguageExplicitlyOverridden = true;
-      } else if (/\b(hinglish me|in hinglish)\b/i.test(q)) {
-        effectiveLanguage = "hinglish";
-        isLanguageExplicitlyOverridden = true;
-      } else if (/\b(bhojpuri me|in bhojpuri)\b/i.test(q)) {
-        effectiveLanguage = "bhojpuri";
-        isLanguageExplicitlyOverridden = true;
-      } else if (/\b(maithili me|in maithili)\b/i.test(q)) {
-        effectiveLanguage = "maithili";
-        isLanguageExplicitlyOverridden = true;
-      } else if (/\b(in japanese|japanese me)\b/i.test(q)) {
-        effectiveLanguage = "japanese";
+      const explicitQueryLang = detectExplicitLanguageCue(req.query);
+      if (explicitQueryLang) {
+        effectiveLanguage = explicitQueryLang;
         isLanguageExplicitlyOverridden = true;
       }
 
-      // Verbosity overrides
-      if (/\b(be concise|concise answer|briefly|short answer|keep it short|in brief)\b/i.test(q)) {
-        effectiveVerbosity = "concise";
-        isVerbosityExplicitlyOverridden = true;
-      } else if (/\b(detailed explanation|in detail|detailed answer|step by step explanation)\b/i.test(q)) {
-        effectiveVerbosity = "detailed";
+      const explicitQueryVerbosity = detectExplicitVerbosityCue(req.query);
+      if (explicitQueryVerbosity) {
+        effectiveVerbosity = explicitQueryVerbosity;
         isVerbosityExplicitlyOverridden = true;
       }
     }
 
     // Pass 1 sanitization on persona fields
-    const sanitizedName = this._sanitizeSourceField(rawPersona.displayName || "MYRAA", "persona_displayName");
+    const sanitizedName = this._sanitizeSourceField(rawPersona.displayName || rawAny.name || "MYRAA", "persona_displayName");
     totalRedactions += sanitizedName.redactions;
     totalDefanged += sanitizedName.defanged;
 
@@ -379,8 +372,9 @@ export class AdaptiveContextRetriever {
     let safeCustomPrefix: string | undefined;
     let omittedDueToSecurity = false;
 
-    if (rawPersona.customPromptPrefix) {
-      const prefixScan = this._sanitizer.scanForPromptInjection(rawPersona.customPromptPrefix, {
+    const rawCustomText = rawPersona.customPromptPrefix ?? rawAny.customInstructions;
+    if (rawCustomText) {
+      const prefixScan = this._sanitizer.scanForPromptInjection(rawCustomText, {
         source: "persona_customPromptPrefix",
       });
       if (prefixScan.score >= 50 || prefixScan.matchedPatterns.some((p) => p.includes("Override") || p.includes("Bypass"))) {
@@ -397,6 +391,7 @@ export class AdaptiveContextRetriever {
 
     const persona: RetrievedPersonaContext = {
       displayName: sanitizedName.text || "MYRAA",
+      personaMode: normalizePersonalityMode(rawPersona.personaMode) ?? DEFAULT_PERSONALITY_MODE,
       preferredLanguage: sanitizedLang.text || "hinglish",
       communicationStyle: {
         verbosity: effectiveVerbosity,

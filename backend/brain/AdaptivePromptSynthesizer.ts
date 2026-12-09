@@ -64,7 +64,7 @@ export class AdaptivePromptSynthesizer {
 
     const lines: string[] = [
       "[LEARNED USER ADAPTATIONS & COGNITIVE PREFERENCES (PHASE 18)]",
-      "CRITICAL PRECEDENCE INVARIANT: Any explicit instruction given by Sandeep in the current turn ALWAYS takes absolute priority over any learned preference below!",
+      "CRITICAL PRECEDENCE INVARIANT: Any explicit instruction given by the user in the current turn ALWAYS takes absolute priority over any learned preference below!",
     ];
 
     if (commDirectives.length > 0) {

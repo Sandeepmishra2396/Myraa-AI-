@@ -59,12 +59,15 @@ import { mobileProactiveManager } from "../../backend/companion/mobile/MobilePro
 import { mobileWorkflowManager } from "../../backend/workflow/MobileWorkflowManager.ts";
 import { LIVE_TOOLS } from "../../backend/ai/GeminiSessionFactory.ts";
 import { createHttpApp } from "../../backend/gateway/HttpGateway.ts";
+import { pairingManager } from "../../backend/remote/PairingManager.ts";
 import type { SecurityContext } from "../../backend/security/SecurityTypes.ts";
 import type { PairedDevice } from "../../backend/remote/RemoteTypes.ts";
 
 describe("Phase 28 — Mobile Emergency & Security Layer", () => {
   const testDeviceId = "pixel_9_pro_security_test";
   const adminDeviceId = "admin_controller_device";
+  let stdDeviceToken = "";
+  let adminDeviceToken = "";
 
   const adminContext: SecurityContext = {
     identityId: "admin_user",
@@ -91,13 +94,17 @@ describe("Phase 28 — Mobile Emergency & Security Layer", () => {
     remoteSecurityCoordinator.resetForTesting();
     await remoteStore.clearStore();
 
-    // Register active test devices
+    // Register active test devices with real signed tokens for SEC-08 HTTP endpoints
+    stdDeviceToken = pairingManager.signDeviceToken(testDeviceId, "standard", "mobile");
+    adminDeviceToken = pairingManager.signDeviceToken(adminDeviceId, "admin", "tablet");
+
     await remoteStore.saveDevice({
       id: testDeviceId,
       name: "Pixel 9 Pro Companion",
       deviceType: "mobile",
       role: "standard",
-      tokenHash: "dummy_hash_standard",
+      roleExplicit: true,
+      tokenHash: pairingManager.hashToken(stdDeviceToken),
       pairedAt: new Date().toISOString(),
       lastSeenAt: new Date().toISOString(),
       revoked: false,
@@ -108,7 +115,8 @@ describe("Phase 28 — Mobile Emergency & Security Layer", () => {
       name: "Admin Tablet",
       deviceType: "tablet",
       role: "admin",
-      tokenHash: "dummy_hash_admin",
+      roleExplicit: true,
+      tokenHash: pairingManager.hashToken(adminDeviceToken),
       pairedAt: new Date().toISOString(),
       lastSeenAt: new Date().toISOString(),
       revoked: false,
@@ -558,6 +566,7 @@ describe("Phase 28 — Mobile Emergency & Security Layer", () => {
     it("33. REST endpoint GET /api/remote/security/status", async () => {
       const res = await fetch(`${baseUrl}/api/remote/security/status`, {
         method: "GET",
+        headers: { Authorization: `Bearer ${stdDeviceToken}` },
       });
       expect(res.status).toBe(200);
       const data = (await res.json()) as any;
@@ -570,7 +579,10 @@ describe("Phase 28 — Mobile Emergency & Security Layer", () => {
     it("34. REST endpoint POST /api/remote/security/lost-device/enable", async () => {
       const res = await fetch(`${baseUrl}/api/remote/security/lost-device/enable`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminDeviceToken}`,
+        },
         body: JSON.stringify({
           deviceId: testDeviceId,
           reason: "REST Lost phone trigger",
@@ -589,7 +601,10 @@ describe("Phase 28 — Mobile Emergency & Security Layer", () => {
     it("35. REST endpoint POST /api/remote/security/logout-all", async () => {
       const res = await fetch(`${baseUrl}/api/remote/security/logout-all`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminDeviceToken}`,
+        },
         body: JSON.stringify({
           reason: "REST operator logout",
         }),
