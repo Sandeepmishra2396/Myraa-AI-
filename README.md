@@ -15,7 +15,8 @@
 ## 🌟 Key Highlights
 
 - 🎙️ **Full-Duplex Live Voice**: Real-time bidirectional voice streaming with natural turn-taking, speech prosody management, audio interruption detection, and raw PCM streaming over WebSockets.
-- 🧑‍🎨 **Interactive 3D Holographic Avatar**: Real-time lip-sync, facial expressions, and dynamic visualizer powered by React 19, Three.js, and VRM 3D models.
+- 🧑‍🎨 **Interactive Holographic Avatar**: State-synchronized avatar animations (`idle.mp4`, `thinking.mp4`, `speaking.mp4`) driven by a centralized priority state resolver (`resolveAvatarAnimationState`), plus real-time lip-sync, facial expressions, and dynamic visualizer powered by React 19, Three.js, and VRM 3D models.
+- 🧭 **Unified Responsive Dashboard & Live Context**: Shared `max-w-7xl` Neural Glass grid aligning Header, compact `Navigation` & `Settings` sidebars (with mobile overlay drawer), central 16:9 Avatar Stage, `LiveContextPanel` (with collapsible `Developer Details` and real OS foreground app tracking), and unified bottom Voice/Chat/Vision/Screen dock.
 - 🖥️ **Native Windows Desktop Agent**: High-performance Python FastAPI service (`127.0.0.1:8765`) enabling deep OS automation — launch apps, manage windows, browse files, and control PC hardware settings.
 - 📱 **Android Companion App**: Native Kotlin & Jetpack Compose mobile companion offering secure device pairing, remote notifications, and mobile voice interaction.
 - 🧠 **Governed Long-Term Memory & Knowledge Graph**: 4-tier acyclic memory governance (`GoverningMemoryGate` → `ApprovedMemoryPersistenceAdapter` → `MemoryStore`) backed by atomic file persistence (`memories.json`), encrypted durable approval queue (`memory_approval_queue.enc`), cryptographic HMAC-SHA256 `GovernanceProof` tokens, append-only lifecycle history (`memory_lifecycle_history.jsonl`), multilingual hybrid vector search (`memory_vectors.json` with `gemini-embedding-001` + `deterministic_fallback`), and a scoped Personal Knowledge Graph (`knowledge_graph.json`).
@@ -190,8 +191,8 @@ MYRAA/
 │   ├── research/       # Autonomous web research & epistemic verification
 │   └── security/       # 6-stage security pipeline, RBAC, DLP, containment, rate limits & audit logging
 ├── frontend/           # React 19 + Vite Aurora UI interface
-│   ├── components/     # UI components (MemoryDashboard, MemoryApprovalDashboard, AvatarRenderer, Workspaces)
-│   └── lib/            # Secure token store, message security, Web Audio worklets, settings store
+│   ├── components/     # UI components (SidebarPanels, LiveContextPanel, AvatarRenderer, MemoryDashboard, Workspaces)
+│   └── lib/            # Avatar state & context app resolvers, secure token store, Web Audio, settings store
 ├── desktop_agent/      # Python FastAPI local OS automation agent (Port 8765)
 ├── android/            # Native Android Companion app (Kotlin, Jetpack Compose, Sync Queue)
 ├── electron/           # Electron desktop wrapper, IpcSecurityGate & packaging scripts
@@ -199,8 +200,8 @@ MYRAA/
 ├── config/             # Configuration templates (env, build, testing)
 ├── docs/               # Architecture designs & Phase 12/13 verification/benchmark reports (`docs/reports/`)
 ├── tests/              # Automated Vitest (unit/integration/e2e), pytest & organized security suites (`tests/fix/`)
-├── assets/             # Branding icons, 3D avatar assets, audio fixtures
-└── public/             # Static web assets and audio worklet processors
+├── assets/             # Branding icons, MP4 avatar animations (idle/thinking/speaking), fallback PNGs
+└── public/             # Static web assets, avatar videos, VRM models, and audio worklet processors
 ```
 
 ---
@@ -213,6 +214,7 @@ All local validation gates are verified post-edit (Phase 12.10.1 closure):
 - **Vitest Regression & Memory Benchmarks (`npm test` / sequential suites)**: `44/44` local regression, benchmark, governance, KG, and security suites (`798/798` tests) pass with `0` failures (`Top-1 = 1.0000`, `Recall@3 = 1.0000`, `MRR = 1.0000`, `nDCG@3 = 1.0000`, `Conflict F1 = 0.8889`, `Dedup F1 = 1.0000`, `Freshness F1 = 1.0000`, `Security Enforcement = 100%`, `0` cross-scope leaks in offline deterministic mode).
 - **Python Desktop Agent Security**: `python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py -q` (`22/22` passed).
 - **Android Companion JVM Suite**: `gradle testDebugUnitTest --offline` (`24/24` passed).
+- **Dashboard UI, Avatar & App Detection**: Verified `npm run lint` (`0` errors), `npx vite build`, unit suites (`tests/unit/avatar_state_transitions.test.ts`, `tests/unit/context_app_resolver.test.ts`), and integration suites (`multimodal.test.ts`, `phase19_advanced_context_fusion.test.ts`, `phase9_production_ux.test.ts`).
 - Detailed audit and benchmark evidence is documented in [`docs/reports/phase12/`](docs/reports/phase12/) and [`docs/reports/phase13/`](docs/reports/phase13/).
 
 ---
