@@ -86,6 +86,37 @@ def _active_window_title() -> str:
         return ""
 
 
+def _active_window_process_name() -> str:
+    """Return the foreground window executable basename on Windows, or ''."""
+    try:
+        import ctypes
+        import os
+        import win32gui
+        import win32process
+
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid:
+            return ""
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf_len = ctypes.c_uint(512)
+            buf = ctypes.create_unicode_buffer(512)
+            ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
+            if ok and buf.value:
+                return os.path.basename(buf.value)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
 def _image_to_b64(img, fmt="PNG", quality=70) -> str:
     buf = io.BytesIO()
     if fmt.upper() == "JPEG":
@@ -229,6 +260,7 @@ def analyze_screenshot(args: Dict[str, Any]) -> Dict[str, Any]:
 def read_screen(args: Dict[str, Any]) -> Dict[str, Any]:
     """OCR the active window and report its title + visible text."""
     title = _active_window_title()
+    process_name = _active_window_process_name()
     bbox = _active_window_bbox()
     if bbox:
         try:
@@ -244,10 +276,12 @@ def read_screen(args: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "result": f"Active window: {title or 'unknown'}. OCR unavailable: {e.message}",
             "active_window": title,
+            "process_name": process_name,
         }
     return {
         "result": f"Active window '{title or 'unknown'}' contains readable text.",
         "active_window": title,
+        "process_name": process_name,
         "text": visible,
     }
 

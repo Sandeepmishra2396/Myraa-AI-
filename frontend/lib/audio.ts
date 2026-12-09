@@ -166,6 +166,7 @@ export class MyraAudioSession {
     locale?: string;
   }) => void;
   private onInterrupted?: () => void;
+  private onTurnComplete?: () => void;
   private currentProsody: any = null;
   private token?: string;
 
@@ -194,6 +195,7 @@ export class MyraAudioSession {
       locale?: string;
     }) => void;
     onInterrupted?: () => void;
+    onTurnComplete?: () => void;
     onConfirmationRequired?: (confirmationData: any) => void;
     onDecisionResult?: (result: any) => void;
     onAudioWarning?: (warning: any) => void;
@@ -212,6 +214,7 @@ export class MyraAudioSession {
     this.onFinalTranscription = handlers.onFinalTranscription;
     this.onVoicePersonalityUpdate = handlers.onVoicePersonalityUpdate;
     this.onInterrupted = handlers.onInterrupted;
+    this.onTurnComplete = handlers.onTurnComplete;
     this.onConfirmationRequired = handlers.onConfirmationRequired;
     this.onDecisionResult = handlers.onDecisionResult;
     this.onAudioWarning = handlers.onAudioWarning;
@@ -1075,6 +1078,11 @@ export class MyraAudioSession {
               this.nextStartTime = 0;
             }
           }, Math.max(40, remainingMs + 50));
+        }
+        if (this.onTurnComplete) {
+          try {
+            this.onTurnComplete();
+          } catch {}
         }
       }
 

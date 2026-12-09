@@ -77,6 +77,12 @@
   --myraa-inset-glow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
 }
 
+html,
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
 /* Custom smooth transition classes */
 .theme-transition {
   transition: background-color 0.8s cubic-bezier(0.4, 0, 0.2, 1), 

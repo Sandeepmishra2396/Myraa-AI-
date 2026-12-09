@@ -3,25 +3,19 @@ import { MyraAudioSession, LiveState } from "./lib/audio";
 import { MyraaCoreVisualizer, MyraaEmotion } from "./components/MyraaCoreVisualizer";
 import { BrowserAgent } from "./components/BrowserAgent";
 import { 
-  Power, 
   Volume2, 
-  Info, 
-  Sparkles, 
   Globe, 
   Maximize2, 
   MessageSquareOff, 
   Compass, 
   CircleAlert,
   MicOff,
-  Mic,
   X,
-  Brain,
   Monitor,
   Play,
   Pause,
   Square,
   RefreshCw,
-  Settings as SettingsIcon,
   PictureInPicture2,
   Eye,
   EyeOff,
@@ -36,20 +30,6 @@ import {
   PanelRight,
   Sun,
   Moon,
-  Layers,
-  Folder,
-  Code2,
-  Target,
-  AppWindow,
-  Activity,
-  Pencil,
-  Clock,
-  BarChart2,
-  Link2,
-  Cpu,
-  Zap,
-  History as HistoryIcon,
-  Trash2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Memory, MemoryCategory } from "./lib/memoryTypes";
@@ -71,6 +51,16 @@ import { CloudPairingModal, StoredRemoteSession, STORAGE_KEY } from "./component
 import { authenticatedRemoteFetch, getAccessTokenExpiryInfo, refreshRemoteSession } from "./lib/remoteAuth";
 import { ProductionControlHubModal } from "./components/ux/ProductionUxPanels";
 import { RuntimeStatusIndicator } from "./components/ux/RuntimeStatusIndicator";
+import {
+  LiveContextPanel,
+  type LiveContextDeveloperDetails,
+} from "./components/LiveContextPanel";
+import { SidebarPanels } from "./components/SidebarPanels";
+import {
+  resolveAvatarAnimationState,
+  toLegacyCharacterState,
+} from "./lib/avatarState";
+import { resolveLiveAppAndActivity } from "./lib/contextAppResolver";
 import {
   DecisionConfirmationModal,
   DecisionConfirmationData,
@@ -197,6 +187,17 @@ export default function App() {
 
     initSession();
   }, []);
+
+  const hasActiveAuthToken = (): boolean => {
+    if (isRemoteHost) {
+      return Boolean(remoteSession && (remoteSession.accessToken || remoteSession.token));
+    }
+    return Boolean(
+      operatorToken ||
+        getAccessToken() ||
+        (remoteSession && (remoteSession.accessToken || remoteSession.token)),
+    );
+  };
 
   const getAuthHeaders = (): Record<string, string> => {
     const isLocalHost = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
@@ -554,7 +555,15 @@ export default function App() {
   const [activeEmotion, setActiveEmotion] = useState<MyraaEmotion>("idle");
   const [themeColor, setThemeColor] = useState<string>("charcoal");
   const [userCaption, setUserCaption] = useState<string>("");
-  const [characterState, setCharacterState] = useState<"idle" | "thinking" | "talking">("idle");
+  const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [activeToolCallCount, setActiveToolCallCount] = useState<number>(0);
+  const prevLiveStateRef = useRef<LiveState>("disconnected");
+
+  const avatarAnimationState = resolveAvatarAnimationState({
+    liveState: state,
+    isProcessing: isProcessing || activeToolCallCount > 0,
+  });
+  const characterState = toLegacyCharacterState(avatarAnimationState);
 
   // Unified Phase 3 canonical backend -> frontend avatar emotion mapper (no duplicate text heuristics)
   const ALLOWED_AVATAR_EMOTIONS = new Set<MyraaEmotion>([
@@ -996,19 +1005,22 @@ export default function App() {
         setReconnectStatus(null);
       },
       onStateChange: (newState) => {
+        const prevLiveState = prevLiveStateRef.current;
+        prevLiveStateRef.current = newState;
         setState(newState);
         if (newState === "disconnected") {
-          // Reset captions on disconnect
+          // Reset captions and processing on disconnect
           setUserCaption("");
           setModelCaption("");
           setActiveEmotion("idle");
-          setCharacterState("idle");
+          setIsProcessing(false);
+          setActiveToolCallCount(0);
         } else if (newState === "listening") {
-          // Return to receptive resting state
+          // Return to resting state once spoken output finishes
           setActiveEmotion("idle");
-          setCharacterState("idle");
-        } else if (newState === "speaking") {
-          setCharacterState("talking");
+          if (prevLiveState === "speaking") {
+            setIsProcessing(false);
+          }
         }
       },
       onTranscription: (role, text) => {
@@ -1016,7 +1028,7 @@ export default function App() {
           setUserCaption(text);
           // Auto-clear the other caption when user starts talking
           setModelCaption("");
-          setCharacterState("thinking");
+          setIsProcessing(true);
           setChatMessages((prev) => {
             const last = prev[prev.length - 1];
             if (last && last.role === "user" && Date.now() - last.timestamp < 3500 && !last.attachments) {
@@ -1088,6 +1100,7 @@ export default function App() {
       onFinalTranscription: (_role, text, meta) => {
         setModelCaption(text);
         setUserCaption("");
+        setIsProcessing(false);
         if (meta?.prosody) {
           setVoiceProsody((prev) => ({
             mode: meta.personalityMode ?? prev?.mode,
@@ -1119,6 +1132,7 @@ export default function App() {
         });
       },
       onInterrupted: () => {
+        setIsProcessing(false);
         setChatMessages((prev) => {
           const last = prev[prev.length - 1];
           if (last && last.role === "model" && last.status === "streaming") {
@@ -1126,6 +1140,9 @@ export default function App() {
           }
           return prev;
         });
+      },
+      onTurnComplete: () => {
+        setIsProcessing(false);
       },
       onNotification: (data: any) => {
         if (data.type === "companion_notification" && data.notification) {
@@ -1146,8 +1163,17 @@ export default function App() {
           }
         }
       },
-      onToolCall: (name, args, callback) => {
+      onToolCall: (name, args, rawCallback) => {
         console.log(`[App] Tool call triggered: ${name}`, args);
+        let settled = false;
+        setActiveToolCallCount((c) => c + 1);
+        const callback = (result: any) => {
+          if (!settled) {
+            settled = true;
+            setActiveToolCallCount((c) => Math.max(0, c - 1));
+          }
+          rawCallback(result);
+        };
         
         const browserTools = [
           "browserOpen",
@@ -1440,8 +1466,20 @@ export default function App() {
   const [showCodeDetails, setShowCodeDetails] = useState<boolean>(false);
   const [dismissNotice, setDismissNotice] = useState<boolean>(false);
 
-  // Navigation panel toggle state (3-dots toggle on top left)
-  const [showNavigation, setShowNavigation] = useState<boolean>(true);
+  // Navigation panel toggle state (3-dots toggle on top left; collapsed by default on mobile)
+  const [showNavigation, setShowNavigation] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const handleViewportChange = (e: MediaQueryListEvent) => {
+      setShowNavigation(e.matches);
+    };
+    mq.addEventListener("change", handleViewportChange);
+    return () => mq.removeEventListener("change", handleViewportChange);
+  }, []);
 
   // Live Context panel toggle state (PanelRight toggle on top right header)
   const [showLiveContext, setShowLiveContext] = useState<boolean>(true);
@@ -1467,29 +1505,8 @@ export default function App() {
     }
   }, [themeMode]);
 
-  const formatAppName = (raw?: string | null): string => {
-    if (!raw) return "MYRAA";
-    const lower = raw.trim().toLowerCase();
-    const map: Record<string, string> = {
-      chrome: "Chrome",
-      brave: "Brave",
-      msedge: "Microsoft Edge",
-      firefox: "Firefox",
-      code: "VS Code",
-      cursor: "Cursor",
-      electron: "MYRAA Desktop",
-      powershell: "PowerShell",
-      pwsh: "PowerShell",
-      wt: "Windows Terminal",
-      windowsterminal: "Windows Terminal",
-      explorer: "File Explorer",
-    };
-    if (map[lower]) return map[lower];
-    return raw.trim().charAt(0).toUpperCase() + raw.trim().slice(1);
-  };
-
-  const detectClientAppName = (): string => {
-    if (typeof navigator === "undefined") return "MYRAA";
+  const detectClientAppName = (): string | null => {
+    if (typeof navigator === "undefined") return null;
     const ua = navigator.userAgent || "";
     if (/electron/i.test(ua)) return "MYRAA Desktop";
     if (/edg\//i.test(ua)) return "Microsoft Edge";
@@ -1497,7 +1514,7 @@ export default function App() {
     if (/firefox/i.test(ua)) return "Firefox";
     if (/chrome/i.test(ua)) return "Chrome";
     if (/safari/i.test(ua)) return "Safari";
-    return "MYRAA Web";
+    return null;
   };
 
   const detectClientWindowTitle = (): string => {
@@ -1548,18 +1565,31 @@ export default function App() {
     activeSources: number;
     fusionLatencyMs: number | null;
     lastScreenUpdateAt: number;
-  }>(() => ({
-    app: detectClientAppName(),
-    project: "Myraa AI",
-    file: "",
-    task: "",
-    window: detectClientWindowTitle(),
-    activity: "",
-    confidence: "Syncing...",
-    activeSources: 0,
-    fusionLatencyMs: null,
-    lastScreenUpdateAt: 0,
-  }));
+  }>(() => {
+    const clientHasFocus = typeof document === "undefined" ? false : document.hasFocus();
+    const initialClientApp = clientHasFocus ? detectClientAppName() : null;
+    return {
+      app: initialClientApp || "Unavailable",
+      project: "Myraa AI",
+      file: "",
+      task: "",
+      window: clientHasFocus ? detectClientWindowTitle() : "",
+      activity: "",
+      confidence: "Syncing...",
+      activeSources: 0,
+      fusionLatencyMs: null,
+      lastScreenUpdateAt: 0,
+    };
+  });
+
+  const [contextDevDetails, setContextDevDetails] = useState<LiveContextDeveloperDetails>({
+    contextId: "ctx_dashboard_sync",
+    lastSyncedAt: null,
+    deviceType: "",
+    conflictsCount: 0,
+    provenanceCount: 0,
+    freshnessSummary: {},
+  });
 
   // 8. Security Indicator & Security Center Popover State
   const [showSecurityCenter, setShowSecurityCenter] = useState<boolean>(false);
@@ -1587,7 +1617,7 @@ export default function App() {
   }, [showSecurityCenter]);
 
   const syncLiveContext = async (manualRefresh = false) => {
-    if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) {
+    if (!hasActiveAuthToken()) {
       return;
     }
     if (manualRefresh) {
@@ -1602,7 +1632,11 @@ export default function App() {
           const { response } = await authenticatedRemoteFetch(url, opts || {}, remoteSession, setRemoteSession);
           return response;
         }
-        return fetch(url, { ...opts, headers: { "Content-Type": "application/json", ...getAuthHeaders() } });
+        return fetch(url, {
+          ...opts,
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        });
       };
 
       const res = await doFetch("/api/context/unified", {
@@ -1621,17 +1655,17 @@ export default function App() {
             return name.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa");
           };
 
-          const nextApp = ctx.currentApplication
-            ? formatAppName(ctx.currentApplication)
-            : ctx.activeWindow?.processName && ctx.activeWindow.processName !== "explorer"
-            ? formatAppName(ctx.activeWindow.processName)
-            : detectClientAppName();
-
-          const nextWindow = ctx.activeWindow?.isSensitive
-            ? "Protected Window"
-            : ctx.activeWindow?.title && ctx.activeWindow.title !== "Desktop"
-            ? ctx.activeWindow.title
-            : detectClientWindowTitle();
+          const clientHasFocus = typeof document !== "undefined" && document.hasFocus();
+          const {
+            app: nextApp,
+            windowTitle: nextWindow,
+            activity: derivedActivity,
+          } = resolveLiveAppAndActivity({
+            ctx,
+            clientAppName: detectClientAppName(),
+            clientWindowTitle: detectClientWindowTitle(),
+            clientHasFocus,
+          });
 
           const nextFile = ctx.currentFile || "";
           const resolvedTask =
@@ -1643,14 +1677,6 @@ export default function App() {
                   ? ctx.taskHistory.find((t: any) => t?.status === "active")?.goal
                   : "") ||
                 "";
-
-          const latestAction =
-            Array.isArray(ctx.recentActions) && ctx.recentActions.length > 0 ? ctx.recentActions[0] : null;
-          const derivedActivity = latestAction
-            ? `${latestAction.toolName}: ${latestAction.target || latestAction.intent}`
-            : nextWindow
-            ? `Focused on ${nextWindow}`
-            : "Monitoring workspace context";
 
           const provenanceScores: number[] = Array.isArray(ctx.provenanceChain)
             ? ctx.provenanceChain.map((p: any) => Number(p?.confidence || 0)).filter((c: number) => c > 0)
@@ -1722,6 +1748,16 @@ export default function App() {
             lastScreenUpdateAt:
               backendScreenTs > prev.lastScreenUpdateAt ? backendScreenTs : prev.lastScreenUpdateAt,
           }));
+
+          setContextDevDetails({
+            contextId: ctx.contextId || "ctx_dashboard_sync",
+            lastSyncedAt: Date.now(),
+            deviceType: ctx.deviceState?.deviceType || "",
+            conflictsCount: Array.isArray(ctx.conflictsDetected) ? ctx.conflictsDetected.length : 0,
+            provenanceCount: Array.isArray(ctx.provenanceChain) ? ctx.provenanceChain.length : 0,
+            freshnessSummary:
+              ctx.freshnessSummary && typeof ctx.freshnessSummary === "object" ? ctx.freshnessSummary : {},
+          });
         }
       } else if (manualRefresh) {
         setRecentContextEvents((curr) =>
@@ -1741,11 +1777,11 @@ export default function App() {
 
   // Sync Phase 19 Live Context from backend
   useEffect(() => {
-    if (isContextPaused) return;
+    if (isContextPaused || !hasActiveAuthToken()) return;
     syncLiveContext(false);
     const timer = setInterval(() => syncLiveContext(false), 15000);
     return () => clearInterval(timer);
-  }, [remoteSession, isRemoteHost, isContextPaused]);
+  }, [operatorToken, remoteSession, isRemoteHost, isContextPaused]);
 
   // Keep relative "Last Screen Update" label ticking smoothly only when a capture exists
   useEffect(() => {
@@ -1803,9 +1839,10 @@ export default function App() {
 
   // Proactive suggestion polling (GET /api/proactive/pending) with strict anti-spam cooldown
   useEffect(() => {
+    if (!hasActiveAuthToken()) return;
     let timer: any;
     const fetchPendingProactive = async () => {
-      if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) return;
+      if (!hasActiveAuthToken()) return;
       if (Date.now() < proactiveCooldownUntilRef.current) return;
       if (proactiveCard) return;
 
@@ -1815,7 +1852,7 @@ export default function App() {
             const { response } = await authenticatedRemoteFetch(url, {}, remoteSession, setRemoteSession);
             return response;
           }
-          return fetch(url, { headers: getAuthHeaders() });
+          return fetch(url, { credentials: "same-origin", headers: getAuthHeaders() });
         };
 
         const res = await doFetch("/api/proactive/pending");
@@ -1845,7 +1882,7 @@ export default function App() {
     fetchPendingProactive();
     timer = setInterval(fetchPendingProactive, 10000);
     return () => clearInterval(timer);
-  }, [proactiveCard, remoteSession, isRemoteHost]);
+  }, [proactiveCard, operatorToken, remoteSession, isRemoteHost]);
 
   // Frontend build / code change trigger for Proactive AI Card
   useEffect(() => {
@@ -1932,19 +1969,29 @@ export default function App() {
     };
     setChatMessages((prev) => [...prev, newMsg]);
 
-    if (sessionRef.current) {
-      if (state === "disconnected") {
-        sessionRef.current.connect().then(() => {
-          sessionRef.current?.sendTextMessage(messageContent);
-        });
-      } else {
-        sessionRef.current.sendTextMessage(messageContent);
-      }
-    }
     setUserCaption(messageContent);
     setModelCaption("");
-    setCharacterState("thinking");
+    setIsProcessing(true);
     setTextInput("");
+
+    if (sessionRef.current) {
+      if (state === "disconnected") {
+        sessionRef.current
+          .connect()
+          .then(() => {
+            const sent = sessionRef.current?.sendTextMessage(messageContent);
+            if (!sent) setIsProcessing(false);
+          })
+          .catch(() => {
+            setIsProcessing(false);
+          });
+      } else {
+        const sent = sessionRef.current.sendTextMessage(messageContent);
+        if (!sent) setIsProcessing(false);
+      }
+    } else {
+      setIsProcessing(false);
+    }
   };
 
   // Finalize streaming messages when speaking/thinking ends
@@ -1968,7 +2015,7 @@ export default function App() {
     <div
       id="myraa-holographic-desktop"
       data-theme={themeMode}
-      className="relative w-full h-screen overflow-hidden bg-gradient-to-b from-black via-[#030712] to-[#0A101D] text-[#F4F7FB] flex flex-col justify-between p-3 sm:p-5 select-none font-sans theme-transition"
+      className="relative w-full h-screen overflow-hidden bg-gradient-to-b from-black via-[#030712] to-[#0A101D] text-[#F4F7FB] flex flex-col p-3 sm:p-4 lg:p-5 select-none font-sans theme-transition"
     >
       {/* Ambient Atmospheric Glow (Black -> Deep Navy -> Subtle Violet/Cyan Glow, Item 15) */}
       <div className={`ambient-glow-1 absolute top-[-10%] left-[-5%] w-[550px] h-[550px] rounded-full blur-[160px] pointer-events-none transition-all duration-1000 ${
@@ -1993,55 +2040,57 @@ export default function App() {
       {/* Decorative subtle OS grid pattern */}
       <div className="os-grid-pattern absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.012)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.012)_1px,transparent_1px)] bg-[size:36px_36px] pointer-events-none opacity-25" />
 
-      {/* 1. HEADER SECTION (Top Bar: MYRAA ● ONLINE) */}
-      <header className="relative z-30 flex items-center justify-between w-full max-w-7xl mx-auto px-2 pb-2.5 pt-1 select-none border-b border-[#202938]/60">
-        <div className="relative flex items-center gap-2">
-          {/* 3-dots navigation toggle button */}
-          <button
-            onClick={() => setShowNavigation(!showNavigation)}
-            className={`p-2 rounded-xl transition cursor-pointer flex items-center justify-center ${
-              showNavigation
-                ? "text-[#0284C7] dark:text-[#00F0FF] bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/30 hover:border-[#0284C7]/70"
-                : "text-slate-600 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] hover:bg-slate-100 dark:hover:bg-[#111722]/80 border border-transparent"
-            }`}
-            title={showNavigation ? "Hide Navigation (Collapse)" : "Show Navigation (Expand)"}
-            data-testid="toggle-navigation-btn"
-          >
-            <MoreVertical size={16} />
-          </button>
+      {/* UNIFIED DASHBOARD SHELL (Shared max-width & horizontal boundaries) */}
+      <div className="relative z-20 w-full max-w-7xl mx-auto flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
+        {/* 1. HEADER SECTION (Top Bar: MYRAA ● ONLINE) */}
+        <header className="relative z-30 flex items-center justify-between gap-2 w-full pb-2.5 pt-0.5 select-none border-b border-[#202938]/60 shrink-0">
+          <div className="relative flex items-center gap-1.5 sm:gap-2 min-w-0">
+            {/* 3-dots navigation toggle button */}
+            <button
+              onClick={() => setShowNavigation(!showNavigation)}
+              className={`h-8 w-8 rounded-xl transition cursor-pointer flex items-center justify-center shrink-0 ${
+                showNavigation
+                  ? "text-[#0284C7] dark:text-[#00F0FF] bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/30 hover:border-[#0284C7]/70"
+                  : "text-slate-600 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] hover:bg-slate-100 dark:hover:bg-[#111722]/80 border border-transparent"
+              }`}
+              title={showNavigation ? "Hide Navigation (Collapse)" : "Show Navigation (Expand)"}
+              data-testid="toggle-navigation-btn"
+            >
+              <MoreVertical size={15} />
+            </button>
 
-          <button
-            data-testid="core-status-btn"
-            onClick={() => setShowCoreStatus(!showCoreStatus)}
-            className="flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 transition cursor-pointer text-left group"
-            title="MYRAA Core Architecture Status"
-          >
-            <div className="flex items-center gap-3">
-              <span className="text-base sm:text-lg font-bold tracking-[0.25em] text-slate-900 dark:text-[#F4F7FB] uppercase font-display group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF] transition-colors">
-                MYRAA
-              </span>
-              <div className="flex items-center gap-1.5 text-xs font-mono">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    state === "listening" || state === "speaking"
-                      ? "bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_8px_#0284C7] animate-pulse"
-                      : state === "connecting"
-                      ? "bg-[#F59E0B] shadow-[0_0_8px_#F59E0B] animate-pulse"
-                      : "bg-[#10B981] shadow-[0_0_8px_#10B981]"
-                  }`}
-                />
-                <span className="tracking-widest uppercase font-semibold text-emerald-600 dark:text-emerald-400">
-                  {state === "listening"
-                    ? "LISTENING"
-                    : state === "speaking"
-                    ? "SPEAKING"
-                    : state === "connecting"
-                    ? "CONNECTING"
-                    : "ONLINE"}
+            <button
+              data-testid="core-status-btn"
+              onClick={() => setShowCoreStatus(!showCoreStatus)}
+              className="flex items-center gap-2 px-1.5 py-1 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 transition cursor-pointer text-left group min-w-0"
+              title="MYRAA Core Architecture Status"
+            >
+              <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                <span className="text-sm sm:text-lg font-bold tracking-[0.14em] sm:tracking-[0.25em] text-slate-900 dark:text-[#F4F7FB] uppercase font-display group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF] transition-colors whitespace-nowrap">
+                  MYRAA
                 </span>
+                <div className="flex items-center gap-1.5 text-[10px] sm:text-xs font-mono whitespace-nowrap">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      state === "listening" || state === "speaking"
+                        ? "bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_8px_#0284C7] animate-pulse"
+                        : state === "connecting"
+                        ? "bg-[#F59E0B] shadow-[0_0_8px_#F59E0B] animate-pulse"
+                        : "bg-[#10B981] shadow-[0_0_8px_#10B981]"
+                    }`}
+                  />
+                  <span className="tracking-wider sm:tracking-widest uppercase font-semibold text-emerald-600 dark:text-emerald-400">
+                    {state === "listening"
+                      ? "LISTENING"
+                      : state === "speaking"
+                      ? "SPEAKING"
+                      : state === "connecting"
+                      ? "CONNECTING"
+                      : "ONLINE"}
+                  </span>
+                </div>
               </div>
-            </div>
-          </button>
+            </button>
 
           {/* MYRAA CORE Architecture Popover Modal */}
           <AnimatePresence>
@@ -2137,23 +2186,23 @@ export default function App() {
         </div>
 
         {/* Nav / Tools: Security Center, Context, Theme */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <RuntimeStatusIndicator />
           {/* 8. Security Indicator & Security Center Popover */}
           <div className="relative">
             <button
               data-testid="security-center-btn"
               onClick={() => setShowSecurityCenter(!showSecurityCenter)}
-              className={`neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer ${
+              className={`neural-pill h-8 px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer shrink-0 ${
                 showSecurityCenter
                   ? "border-emerald-500/60 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-[#111722]"
                   : "text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
               }`}
               title="Security Center"
             >
-              <ShieldCheck size={13} className="text-emerald-500 dark:text-emerald-400" />
-              <span className="text-slate-800 dark:text-[#F4F7FB] font-medium hidden xs:inline">Protected</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
+              <ShieldCheck size={13} className="text-emerald-500 dark:text-emerald-400 shrink-0" />
+              <span className="text-slate-800 dark:text-[#F4F7FB] font-medium hidden sm:inline">Protected</span>
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981] shrink-0" />
             </button>
 
             {/* SECURITY CENTER POPOVER */}
@@ -2291,7 +2340,7 @@ export default function App() {
           {/* Live Context Toggle Button */}
           <button
             onClick={() => setShowLiveContext(!showLiveContext)}
-            className={`neural-pill px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer ${
+            className={`neural-pill h-8 px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer shrink-0 ${
               showLiveContext
                 ? "border-[#00F0FF]/60 text-[#00F0FF] bg-[#111722]"
                 : "text-[#8994A6] hover:text-[#F4F7FB]"
@@ -2299,14 +2348,14 @@ export default function App() {
             title={showLiveContext ? "Hide Live Context (Collapse)" : "Show Live Context (Expand)"}
             data-testid="toggle-live-context-btn"
           >
-            <PanelRight size={13} className={showLiveContext ? "text-[#00F0FF]" : "text-[#8994A6]"} />
-            <span className="hidden xs:inline">Context</span>
+            <PanelRight size={13} className={`shrink-0 ${showLiveContext ? "text-[#00F0FF]" : "text-[#8994A6]"}`} />
+            <span className="hidden sm:inline">Context</span>
           </button>
 
           {/* Theme Mode Toggle (Light Blue / Dark Fallback) */}
           <button
             onClick={() => setThemeMode(themeMode === "light" ? "dark" : "light")}
-            className="neural-pill p-2 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#00F0FF]"
+            className="neural-pill h-8 w-8 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#00F0FF] shrink-0"
             title={themeMode === "light" ? "Switch to Dark Theme (Fallback)" : "Switch to Light Blue Theme"}
             data-testid="toggle-theme-mode-btn"
           >
@@ -2316,7 +2365,7 @@ export default function App() {
           {window.myraa?.isDesktop && (
             <button
               onClick={() => window.myraa?.toggleFloating?.()}
-              className="neural-pill p-2 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#F4F7FB]"
+              className="neural-pill h-8 w-8 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#F4F7FB] shrink-0"
               title="Toggle Floating Desktop Companion"
             >
               <PictureInPicture2 size={14} />
@@ -2326,300 +2375,77 @@ export default function App() {
       </header>
 
       {/* 2. MAIN 3-COLUMN DASHBOARD STAGE */}
-      <main className="relative z-20 flex-1 w-full max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-3 lg:gap-4 items-stretch py-1 sm:py-2 min-h-0 overflow-hidden">
+      <main
+        className={`relative ${
+          showNavigation ? "z-40 md:z-20" : "z-20"
+        } flex-1 w-full grid grid-cols-1 md:grid-cols-12 gap-3 items-stretch min-h-0 overflow-y-auto md:overflow-hidden`}
+      >
         
         {/* LEFT COLUMN: SPLIT INTO NAVIGATION (TOP) & SETTINGS (BOTTOM) */}
         {showNavigation && (
-          <div className="hidden md:flex md:col-span-3 h-full flex-col gap-3 min-h-0 overflow-hidden transition-all duration-300">
-            {/* TOP BOX: NAVIGATION */}
-            <div className="flex-[1.15] min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-3 overflow-y-auto">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
-                  <div className="flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_6px_#0284C7]" />
-                    <span className="text-[11px] font-mono font-bold tracking-wider text-slate-500 dark:text-[#8994A6] uppercase">
-                      NAVIGATION
-                    </span>
-                  </div>
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">OS READY</span>
-                </div>
-
-                {/* The Navigation Items */}
-                <div className="space-y-0.5 text-xs">
-                  {/* 1. HOME */}
-                  <button
-                    onClick={() => {
-                      setShowChat(false);
-                      setShowResearchWorkspace(false);
-                      setShowAgentWorkspace(false);
-                      setShowMemoryDashboard(false);
-                      setShowProjectsDashboard(false);
-                      setShowSettings(false);
-                      setShowControlHub(false);
-                      setShowVisionModal(false);
-                      setShowCodeDetails(false);
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB] text-left transition-all flex items-center justify-between group cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[#0284C7] dark:text-[#00F0FF]">🏠</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">HOME</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">DASHBOARD</span>
-                  </button>
-
-                  {/* 2. CHAT */}
-                  <button
-                    onClick={() => setShowChat(!showChat)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showChat
-                        ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/50 text-slate-900 dark:text-[#F4F7FB]"
-                        : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                    data-testid="nav-chat-btn"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[#0284C7] dark:text-[#3B82F6]">💬</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#3B82F6]">CHAT</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">{chatMessages.length > 1 ? `${chatMessages.length} MSGS` : "READY"}</span>
-                  </button>
-
-                  {/* 3. MEMORY */}
-                  <button
-                    onClick={() => setShowMemoryDashboard(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showMemoryDashboard ? "bg-purple-50 dark:bg-[#111722] border border-purple-400/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                    data-testid="nav-memory-btn"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[#8B5CF6]">🧠</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#8B5CF6]">MEMORY</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">{memories.length > 0 ? `${memories.length} REC` : "SYNC"}</span>
-                  </button>
-
-                  {/* 4. PROJECTS */}
-                  <button
-                    onClick={() => setShowProjectsDashboard(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showProjectsDashboard ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#3B82F6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                    data-testid="nav-projects-btn"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-blue-600 dark:text-blue-400">📁</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-blue-600 dark:group-hover:text-blue-400">PROJECTS</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">{lastCodeChange ? "ACTIVE" : "LIVE"}</span>
-                  </button>
-
-                  {/* 5. RESEARCH */}
-                  <button
-                    onClick={() => setShowResearchWorkspace(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showResearchWorkspace ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                    data-testid="nav-research-btn"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[#0284C7] dark:text-[#00F0FF]">🔎</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">RESEARCH</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">EVIDENCE</span>
-                  </button>
-
-                  {/* 6. VISION */}
-                  <button
-                    data-testid="nav-vision-btn"
-                    onClick={() => setShowVisionModal(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      continuousScreenEnabled || isScreenSharing
-                        ? "bg-emerald-50 dark:bg-[#111722] border border-emerald-500/40 text-slate-900 dark:text-[#F4F7FB]"
-                        : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className={`text-xs ${continuousScreenEnabled || isScreenSharing ? "text-emerald-500" : "text-slate-400 dark:text-[#8994A6]"}`}>👁</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-emerald-500">VISION</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400">{continuousScreenEnabled || isScreenSharing ? "ACTIVE" : "READY"}</span>
-                  </button>
-
-                  {/* 7. AGENTS */}
-                  <button
-                    data-testid="nav-agents-btn"
-                    onClick={() => setShowAgentWorkspace(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showAgentWorkspace ? "bg-purple-50 dark:bg-[#111722] border border-[#8B5CF6]/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-[#8B5CF6]">🤖</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#8B5CF6]">AGENTS</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-[#8B5CF6]">PIPELINE</span>
-                  </button>
-
-                  {/* 8. CONTROL */}
-                  <button
-                    data-testid="nav-control-btn"
-                    onClick={() => setShowControlHub(true)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                      showControlHub ? "bg-amber-50 dark:bg-[#111722] border border-amber-500/40 text-slate-900 dark:text-[#F4F7FB]" : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-amber-500">⚡</span>
-                      <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-amber-500">CONTROL</span>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">HUB</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
-                <span>SYSTEM</span>
-                <span className="text-[#0284C7] dark:text-[#00F0FF]/90 font-medium">8 MODULES ONLINE</span>
-              </div>
-            </div>
-
-            {/* BOTTOM BOX: SETTINGS (GENERAL, VOICE, SYSTEM, SECURITY, MEMORY, ABOUT) */}
-            <div
-              className="flex-1 min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-3 overflow-y-auto"
-              data-testid="sidebar-settings-panel"
-            >
-              <div className="space-y-2">
-                <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
-                  <div className="flex items-center gap-2">
-                    <SettingsIcon size={12} className="text-[#0284C7] dark:text-[#00F0FF]" />
-                    <span className="text-[11px] font-mono font-bold tracking-wider text-slate-500 dark:text-[#8994A6] uppercase">
-                      SETTINGS
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsSingleSection(false);
-                      setSettingsRequestedTab("general");
-                      setShowSettings(true);
-                    }}
-                    className="text-[10px] font-mono text-[#0284C7] dark:text-[#00F0FF] hover:underline cursor-pointer"
-                    data-testid="sidebar-settings-config-btn"
-                  >
-                    CONFIG
-                  </button>
-                </div>
-
-                <div className="space-y-0.5 text-xs">
-                  {(
-                    [
-                      {
-                        id: "general",
-                        label: "GENERAL",
-                        icon: Power,
-                        badge: themeMode === "light" ? "LIGHT" : "DARK",
-                        iconColor: "text-[#0284C7] dark:text-[#00F0FF]",
-                      },
-                      {
-                        id: "personality",
-                        label: "PERSONALITY",
-                        icon: Sparkles,
-                        badge: (voiceProsody?.mode || "FRIENDLY").toUpperCase(),
-                        iconColor: "text-cyan-500 dark:text-[#00F0FF]",
-                      },
-                      {
-                        id: "voice",
-                        label: "VOICE",
-                        icon: Mic,
-                        badge: settings.wakeWordEnabled ? "WAKE ON" : "READY",
-                        iconColor: "text-sky-500 dark:text-[#38BDF8]",
-                      },
-                      {
-                        id: "system",
-                        label: "SYSTEM",
-                        icon: Cpu,
-                        badge: isRemoteHost ? "CLOUD" : "LOCAL",
-                        iconColor: "text-indigo-500 dark:text-indigo-400",
-                      },
-                      {
-                        id: "security",
-                        label: "SECURITY",
-                        icon: ShieldCheck,
-                        badge: desktopGateInfo?.isConfigured
-                          ? desktopGateInfo.unlocked
-                            ? "UNLOCKED"
-                            : "LOCKED"
-                          : "PROTECTED",
-                        iconColor: "text-emerald-500 dark:text-emerald-400",
-                      },
-                      {
-                        id: "memory",
-                        label: "MEMORY",
-                        icon: Brain,
-                        badge: memories.length > 0 ? `${memories.length} REC` : "ACTIVE",
-                        iconColor: "text-[#8B5CF6]",
-                      },
-                      {
-                        id: "about",
-                        label: "ABOUT",
-                        icon: Info,
-                        badge: "v2.5",
-                        iconColor: "text-slate-500 dark:text-[#8994A6]",
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const Icon = item.icon;
-                    const isActive = showSettings && settingsRequestedTab === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        data-testid={`sidebar-settings-${item.id}-btn`}
-                        onClick={() => {
-                          setSettingsSingleSection(true);
-                          setSettingsRequestedTab(item.id);
-                          setShowSettings(true);
-                        }}
-                        className={`w-full px-2.5 py-1.5 rounded-xl text-left transition-all flex items-center justify-between group cursor-pointer ${
-                          isActive
-                            ? "bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/40 text-slate-900 dark:text-[#F4F7FB]"
-                            : "hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <Icon size={12} className={item.iconColor} />
-                          <span className="font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[11px] group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]">
-                            {item.label}
-                          </span>
-                        </div>
-                        <span className="text-[9px] font-mono text-slate-500 dark:text-[#8994A6]">
-                          {item.badge}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">
-                <span>PREFERENCES</span>
-                <span className="text-[#0284C7] dark:text-[#00F0FF]/90 font-medium">6 SECTIONS</span>
-              </div>
-            </div>
-          </div>
+          <SidebarPanels
+            showChat={showChat}
+            showMemoryDashboard={showMemoryDashboard}
+            showProjectsDashboard={showProjectsDashboard}
+            showResearchWorkspace={showResearchWorkspace}
+            showAgentWorkspace={showAgentWorkspace}
+            showControlHub={showControlHub}
+            showVisionModal={showVisionModal}
+            showSettings={showSettings}
+            settingsRequestedTab={settingsRequestedTab}
+            continuousScreenEnabled={continuousScreenEnabled}
+            isScreenSharing={isScreenSharing}
+            chatMessageCount={chatMessages.length}
+            memoryCount={memories.length}
+            hasLastCodeChange={Boolean(lastCodeChange)}
+            themeMode={themeMode}
+            voiceMode={voiceProsody?.mode}
+            wakeWordEnabled={settings.wakeWordEnabled}
+            isRemoteHost={isRemoteHost}
+            desktopGateInfo={desktopGateInfo}
+            onNavigateHome={() => {
+              setShowChat(false);
+              setShowResearchWorkspace(false);
+              setShowAgentWorkspace(false);
+              setShowMemoryDashboard(false);
+              setShowProjectsDashboard(false);
+              setShowSettings(false);
+              setShowControlHub(false);
+              setShowVisionModal(false);
+              setShowCodeDetails(false);
+            }}
+            onToggleChat={() => setShowChat(!showChat)}
+            onOpenMemory={() => setShowMemoryDashboard(true)}
+            onOpenProjects={() => setShowProjectsDashboard(true)}
+            onOpenResearch={() => setShowResearchWorkspace(true)}
+            onOpenVision={() => setShowVisionModal(true)}
+            onOpenAgents={() => setShowAgentWorkspace(true)}
+            onOpenControl={() => setShowControlHub(true)}
+            onOpenAllSettings={() => {
+              setSettingsSingleSection(false);
+              setSettingsRequestedTab("general");
+              setShowSettings(true);
+            }}
+            onOpenSettingsSection={(tab) => {
+              setSettingsSingleSection(true);
+              setSettingsRequestedTab(tab);
+              setShowSettings(true);
+            }}
+            onCloseMobileSidebar={() => setShowNavigation(false)}
+          />
         )}
 
         {/* CENTER COLUMN: MYRAA AVATAR STAGE */}
         <div
-          className={`col-span-12 ${
+          className={`col-span-1 ${
             showNavigation && showLiveContext
-              ? "md:col-span-6"
-              : showNavigation || showLiveContext
+              ? "md:col-span-5 lg:col-span-6"
+              : showNavigation
               ? "md:col-span-9"
+              : showLiveContext
+              ? "md:col-span-8 lg:col-span-9"
               : "md:col-span-12"
-          } h-full flex flex-col items-center justify-center neural-glass-panel rounded-2xl p-2 sm:p-3 overflow-hidden transition-all duration-300 relative`}
+          } min-h-[300px] sm:min-h-[320px] md:min-h-0 h-full flex flex-col items-center justify-center neural-glass-panel rounded-2xl p-2 sm:p-3 overflow-hidden transition-all duration-300 relative`}
         >
           {/* Holographic Projector Screen Widget (if website opened) */}
           <AnimatePresence>
@@ -2731,329 +2557,48 @@ export default function App() {
 
         {/* RIGHT COLUMN: LIVE CONTEXT PANEL (Neural Glass OS) */}
         {showLiveContext && (
-          <div
-            className="hidden md:flex md:col-span-3 h-full flex-col justify-between neural-glass-panel rounded-2xl p-3.5 overflow-y-auto transition-all duration-300"
-            data-testid="live-context-panel"
-          >
-            <div className="space-y-3">
-              {/* Panel Header */}
-              <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-[#202938]/70">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      isContextPaused
-                        ? "bg-amber-500 shadow-[0_0_6px_#F59E0B]"
-                        : "bg-[#10B981] shadow-[0_0_6px_#10B981] animate-pulse"
-                    }`}
-                  />
-                  <span className="text-xs font-semibold tracking-wide text-slate-900 dark:text-[#F4F7FB]">
-                    Live Context
-                  </span>
-                </div>
-                <span
-                  className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border ${
-                    isContextPaused
-                      ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/30"
-                      : "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
-                  }`}
-                >
-                  {isContextPaused ? "PAUSED" : "LIVE"}
-                </span>
-              </div>
-
-              {/* 1. Current Session */}
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
-                  <Layers size={13} />
-                  <span>Current Session</span>
-                </div>
-
-                <div className="space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
-                      <Monitor size={12} />
-                      <span>Current App</span>
-                    </span>
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-semibold text-slate-900 dark:text-[#F4F7FB] truncate">{liveContext.app}</span>
-                      <span
-                        className={`text-[9px] font-mono font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
-                          isContextPaused
-                            ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
-                            : "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
-                        }`}
-                      >
-                        {isContextPaused ? "PAUSED" : "ACTIVE"}
-                      </span>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
-                      <Folder size={12} />
-                      <span>Current Project</span>
-                    </span>
-                    <span className="font-semibold text-slate-900 dark:text-[#F4F7FB] truncate">
-                      {liveContext.project?.replace(/\bSora\s*AI\b/gi, "Myraa AI").replace(/\bSora\b/gi, "Myraa") || "Myraa AI"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
-                      <Code2 size={12} />
-                      <span>Current File</span>
-                    </span>
-                    <span
-                      className={`font-mono truncate font-medium ${
-                        lastCodeChange?.filePath || liveContext.file
-                          ? "text-[#0284C7] dark:text-[#38BDF8]"
-                          : "text-slate-400 dark:text-[#64748B] italic"
-                      }`}
-                      title={lastCodeChange?.filePath || liveContext.file || "No active file"}
-                    >
-                      {lastCodeChange?.filePath || liveContext.file || "No active file"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
-                      <Target size={12} />
-                      <span>Current Task</span>
-                    </span>
-                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB] truncate">
-                      {resolvedCurrentTask}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6] shrink-0">
-                      <AppWindow size={12} />
-                      <span>Current Window</span>
-                    </span>
-                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB] truncate" title={liveContext.window}>
-                      {liveContext.window}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* 2. Current Activity */}
-              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
-                  <Activity size={13} />
-                  <span>Current Activity</span>
-                </div>
-                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-sky-50/70 dark:bg-[#0F172A]/85 border border-sky-200 dark:border-[#1E3A5F]/70 text-[11px] text-slate-800 dark:text-[#E2E8F0]">
-                  <Pencil size={12} className="text-slate-500 dark:text-[#8994A6] shrink-0" />
-                  <span className="truncate" title={resolvedCurrentActivity}>
-                    {resolvedCurrentActivity}
-                  </span>
-                </div>
-              </div>
-
-              {/* 3. Perception */}
-              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
-                  <Eye size={13} />
-                  <span>Perception</span>
-                </div>
-
-                <div className="space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                      <Monitor size={12} />
-                      <span>Screen Perception</span>
-                    </span>
-                    <span
-                      className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
-                        isContextPaused
-                          ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
-                          : continuousScreenEnabled || isScreenSharing
-                          ? "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
-                          : "text-slate-600 dark:text-[#8994A6] bg-slate-100 dark:bg-[#111722] border-slate-200 dark:border-[#202938]"
-                      }`}
-                    >
-                      {isContextPaused
-                        ? "Paused"
-                        : continuousScreenEnabled || isScreenSharing
-                        ? "Active"
-                        : "Standby"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                      <Clock size={12} />
-                      <span>Last Screen Update</span>
-                    </span>
-                    <span className="font-medium text-slate-900 dark:text-[#F4F7FB]">
-                      {formatLastContextUpdate(liveContext.lastScreenUpdateAt)}
-                    </span>
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                        <BarChart2 size={12} />
-                        <span>Context Confidence</span>
-                      </span>
-                      <span className="font-semibold text-emerald-600 dark:text-[#10B981]">
-                        {liveContext.confidence}
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 dark:text-[#64748B] mt-1 pl-4 leading-snug">
-                      Based on active app, project file, and current task signals.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* 4. Context Sources */}
-              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
-                  <Layers size={13} />
-                  <span>Context Sources</span>
-                </div>
-
-                <div className="space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                      <Link2 size={12} />
-                      <span>Active Sources</span>
-                    </span>
-                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                      {hasContextSynced ? `${liveContext.activeSources} Connected` : "Syncing..."}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                      <Zap size={12} />
-                      <span>Fusion Latency</span>
-                    </span>
-                    <span className="font-semibold text-slate-900 dark:text-[#F4F7FB]">
-                      {liveContext.fusionLatencyMs !== null ? `~${liveContext.fusionLatencyMs} ms` : "—"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-[#8994A6]">
-                      <RefreshCw size={12} />
-                      <span>Context Fusion</span>
-                    </span>
-                    <span
-                      className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
-                        isContextPaused
-                          ? "text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25"
-                          : hasContextSynced
-                          ? "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25"
-                          : "text-sky-700 dark:text-sky-400 bg-sky-500/10 border-sky-500/25"
-                      }`}
-                    >
-                      {isContextRefreshing
-                        ? "Syncing"
-                        : isContextPaused
-                        ? "Paused"
-                        : hasContextSynced
-                        ? "Synced"
-                        : "Connecting"}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* 5. Recent Context */}
-              <div className="pt-2.5 border-t border-slate-200 dark:border-[#202938]/60 space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
-                  <HistoryIcon size={13} />
-                  <span>Recent Context</span>
-                </div>
-
-                {recentContextEvents.length > 0 ? (
-                  <div className="relative pl-4 space-y-2 text-[11px] text-slate-700 dark:text-[#CBD5E1]">
-                    {recentContextEvents.length > 1 && (
-                      <span className="absolute left-[5px] top-1.5 bottom-1.5 w-px bg-emerald-500/40" />
-                    )}
-                    {recentContextEvents.map((evt, idx) => (
-                      <div key={`${evt}-${idx}`} className="relative flex items-center gap-2">
-                        <span className="absolute -left-[14px] w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_5px_#10B981]" />
-                        <span className="truncate">{evt}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-slate-400 dark:text-[#64748B] italic pl-1">
-                    No recent context events
-                  </p>
-                )}
-              </div>
-
-              {lastCodeChange && (
-                <div className="p-2 rounded-xl bg-slate-100 dark:bg-[#111722] border border-slate-200 dark:border-[#202938] space-y-1 text-[10px] font-mono">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-600 dark:text-[#8994A6]">DIFF LINES</span>
-                    <span className="text-amber-600 dark:text-amber-400 font-bold">+{lastCodeChange.linesChanged}</span>
-                  </div>
-                  <p className="text-slate-600 dark:text-[#8994A6] truncate">{lastCodeChange.summary}</p>
-                </div>
-              )}
-            </div>
-
-            {/* Footer Action Buttons */}
-            <div className="pt-3 mt-3 border-t border-slate-200 dark:border-[#202938]/70 flex flex-wrap items-center gap-1.5">
-              <button
-                onClick={() => {
-                  const nextPaused = !isContextPaused;
-                  setIsContextPaused(nextPaused);
-                  setRecentContextEvents((curr) =>
-                    [nextPaused ? "Context paused" : "Context resumed", ...curr].slice(0, 4)
-                  );
-                }}
-                className="flex-1 min-w-[84px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-slate-200 dark:border-[#202938] bg-slate-100/80 dark:bg-[#111722] text-slate-700 dark:text-[#CBD5E1] hover:border-slate-300 dark:hover:border-slate-600 transition cursor-pointer"
-                data-testid="pause-context-btn"
-              >
-                {isContextPaused ? <Play size={11} /> : <Pause size={11} />}
-                <span className="truncate">{isContextPaused ? "Resume" : "Pause Context"}</span>
-              </button>
-
-              <button
-                onClick={() => syncLiveContext(true)}
-                disabled={isContextRefreshing}
-                className="flex-1 min-w-[92px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-[#0284C7]/40 dark:border-[#3B82F6]/50 bg-sky-50/80 dark:bg-[#0F2942]/80 text-[#0284C7] dark:text-[#60A5FA] hover:bg-sky-100 dark:hover:bg-[#173657] transition cursor-pointer disabled:opacity-60"
-                data-testid="refresh-context-btn"
-              >
-                <RefreshCw size={11} className={isContextRefreshing ? "animate-spin" : ""} />
-                <span className="truncate">Refresh Context</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setRecentContextEvents([]);
-                  setLastCodeChange(null);
-                  contextClearedByUserRef.current = true;
-                  setContextClearedByUser(true);
-                }}
-                className="flex-1 min-w-[84px] flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium border border-rose-300/70 dark:border-rose-500/40 bg-rose-50/80 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                data-testid="clear-context-btn"
-              >
-                <Trash2 size={11} />
-                <span className="truncate">Clear Context</span>
-              </button>
-            </div>
-          </div>
+          <LiveContextPanel
+            liveContext={liveContext}
+            devDetails={contextDevDetails}
+            resolvedCurrentTask={resolvedCurrentTask}
+            resolvedCurrentActivity={resolvedCurrentActivity}
+            isContextPaused={isContextPaused}
+            isContextRefreshing={isContextRefreshing}
+            hasContextSynced={hasContextSynced}
+            continuousScreenEnabled={continuousScreenEnabled}
+            isScreenSharing={isScreenSharing}
+            recentContextEvents={recentContextEvents}
+            lastCodeChange={lastCodeChange}
+            formatLastContextUpdate={formatLastContextUpdate}
+            onTogglePause={() => {
+              const nextPaused = !isContextPaused;
+              setIsContextPaused(nextPaused);
+              setRecentContextEvents((curr) =>
+                [nextPaused ? "Context paused" : "Context resumed", ...curr].slice(0, 4)
+              );
+            }}
+            onRefreshContext={() => syncLiveContext(true)}
+            onClearContext={() => {
+              setRecentContextEvents([]);
+              setLastCodeChange(null);
+              contextClearedByUserRef.current = true;
+              setContextClearedByUser(true);
+            }}
+          />
         )}
 
       </main>
 
-      {/* 3. PROACTIVE AI SUGGESTION CARD (Phase 21) & PERCEPTION BAR */}
-      <div className="relative z-20 w-full max-w-3xl mx-auto px-2 py-0.5 shrink-0">
+      {/* 3 & 4. UNIFIED BOTTOM INTERACTION AREA (Notification + Voice/Chat/Vision/Screen Dock) */}
+      <footer className="relative z-30 w-full flex flex-col gap-2 shrink-0" data-testid="bottom-interaction-area">
+        {/* Proactive Suggestion / Workspace Health Notification */}
         <AnimatePresence>
           {proactiveCard ? (
             <motion.div
               initial={{ opacity: 0, y: 10, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.98 }}
-              className="neural-glass-elevated rounded-2xl p-4 border border-slate-200 dark:border-[#202938] shadow-2xl space-y-3 relative backdrop-blur-xl"
+              className="neural-glass-elevated w-full rounded-2xl p-3.5 sm:p-4 border border-slate-200 dark:border-[#202938] shadow-2xl space-y-2.5 relative backdrop-blur-xl"
             >
               {/* Header: ⚡ MYRAA SUGGESTION */}
               <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
@@ -3119,10 +2664,11 @@ export default function App() {
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
-                className="neural-glass-subtle py-2 px-3.5 rounded-xl flex items-center justify-between text-xs font-mono border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6]"
+                className="neural-glass-subtle w-full py-2 px-3 sm:px-3.5 rounded-2xl flex items-center justify-between gap-2 text-xs font-mono border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6]"
+                data-testid="workspace-notification-bar"
               >
-                <div className="flex items-center gap-2 overflow-hidden">
-                  <span className="text-[#0284C7] dark:text-[#00F0FF] animate-pulse">⚡</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[#0284C7] dark:text-[#00F0FF] shrink-0">⚡</span>
                   {lastCodeChange ? (
                     <span className="truncate text-slate-800 dark:text-[#F4F7FB]">
                       MYRAA noticed code modifications in <strong className="text-[#0284C7] dark:text-[#00F0FF]">{lastCodeChange.filePath}</strong> ({lastCodeChange.linesChanged} lines)
@@ -3142,7 +2688,7 @@ export default function App() {
                   {lastCodeChange && (
                     <button
                       onClick={() => setShowCodeDetails(true)}
-                      className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-sky-50 dark:bg-[#111722] border border-sky-300 dark:border-[#202938] text-[#0284C7] dark:text-[#00F0FF] hover:bg-sky-100 dark:hover:bg-[#00F0FF]/10 transition cursor-pointer"
+                      className="text-[10px] font-mono uppercase px-2 py-1 rounded-lg bg-sky-50 dark:bg-[#111722] border border-sky-300 dark:border-[#202938] text-[#0284C7] dark:text-[#00F0FF] hover:bg-sky-100 dark:hover:bg-[#00F0FF]/10 transition cursor-pointer"
                     >
                       View Diff
                     </button>
@@ -3150,7 +2696,7 @@ export default function App() {
                   {contextSuggestions.length > 0 && (
                     <button
                       onClick={() => handleApplySuggestion(contextSuggestions[0].id)}
-                      className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-[#0284C7]/15 border border-[#0284C7]/40 text-[#0284C7] hover:bg-[#0284C7]/25 transition cursor-pointer"
+                      className="text-[10px] font-mono uppercase px-2.5 py-1 rounded-lg bg-[#0284C7]/15 border border-[#0284C7]/40 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#0284C7]/25 transition cursor-pointer"
                     >
                       Apply
                     </button>
@@ -3158,6 +2704,7 @@ export default function App() {
                   <button
                     onClick={() => setDismissNotice(true)}
                     className="text-slate-500 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] text-xs px-1 cursor-pointer"
+                    aria-label="Dismiss notification"
                   >
                     ×
                   </button>
@@ -3166,10 +2713,6 @@ export default function App() {
             )
           )}
         </AnimatePresence>
-      </div>
-
-      {/* 4. BOTTOM INTERACTION DOCK — VOICE AS HERO FEATURE */}
-      <footer className="relative z-30 w-full max-w-3xl mx-auto flex flex-col items-center gap-2 mb-0.5 shrink-0">
 
         {/* Optional Collapsible Text Prompt Bar */}
         <AnimatePresence>
@@ -3179,7 +2722,7 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.98 }}
               onSubmit={handleSendTextMessage}
-              className="w-full max-w-xl flex items-center gap-2 neural-glass-elevated px-3 py-2 rounded-2xl border border-slate-200 dark:border-[#202938] shadow-2xl mb-1"
+              className="w-full flex items-center gap-2 neural-glass-elevated px-3 py-2 rounded-2xl border border-slate-200 dark:border-[#202938] shadow-2xl"
             >
               <input
                 ref={promptInputRef}
@@ -3210,14 +2753,17 @@ export default function App() {
           )}
         </AnimatePresence>
         
-        {/* Floating unified interaction dock */}
-        <div className="neural-glass-dock w-full rounded-2xl p-2 sm:p-2.5 flex items-center justify-between gap-3 shadow-2xl">
+        {/* Unified Interaction Dock */}
+        <div
+          className="neural-glass-dock w-full rounded-2xl p-2 sm:p-2.5 flex items-center justify-between gap-2 sm:gap-3 shadow-2xl"
+          data-testid="bottom-interaction-dock"
+        >
           
           {/* Left: Chat Prompt Toggle */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               onClick={() => setShowChat(!showChat)}
-              className={`p-2 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 showChat
                   ? "bg-[#0284C7]/15 border border-[#0284C7]/60 text-[#0284C7] dark:bg-[#111722] dark:border-[#00F0FF]/50 dark:text-[#00F0FF]"
                   : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
@@ -3233,7 +2779,7 @@ export default function App() {
           {/* Center: HERO VOICE CAPSULE */}
           <button
             onClick={handleToggleConnection}
-            className={`flex-1 max-w-sm sm:max-w-md py-2.5 px-4 sm:px-6 rounded-2xl flex flex-col items-center justify-center transition-all duration-300 cursor-pointer select-none group relative overflow-hidden ${
+            className={`flex-1 min-w-0 max-w-xl mx-auto h-11 sm:h-12 px-3 sm:px-6 rounded-xl flex flex-col items-center justify-center transition-all duration-300 cursor-pointer select-none group relative overflow-hidden ${
               state === "speaking"
                 ? "bg-[#8B5CF6]/15 border border-[#8B5CF6]/70 shadow-[0_0_35px_rgba(139,92,246,0.35)]"
                 : state === "listening"
@@ -3243,10 +2789,11 @@ export default function App() {
                 : "bg-white/90 dark:bg-[#111722]/90 border border-slate-200 dark:border-[#202938] hover:border-[#0284C7]/40 dark:hover:border-[#00F0FF]/40 shadow-lg hover:shadow-[0_0_20px_rgba(2,132,199,0.15)]"
             }`}
             title={state === "disconnected" ? "Tap to speak with MYRAA" : "Tap to pause voice session"}
+            data-testid="talk-to-myraa-btn"
           >
             {/* Top Prompt / Status label */}
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-medium transition-colors">
-              <span className={`text-sm sm:text-base transition-transform group-hover:scale-110 ${
+            <div className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium transition-colors min-w-0 max-w-full">
+              <span className={`text-sm sm:text-base transition-transform group-hover:scale-110 shrink-0 ${
                 state === "speaking" ? "text-[#8B5CF6]" :
                 state === "listening" ? "text-[#0284C7] dark:text-[#00F0FF]" :
                 characterState === "thinking" ? "text-[#0284C7] dark:text-[#3B82F6]" :
@@ -3254,7 +2801,7 @@ export default function App() {
               }`}>
                 🎙
               </span>
-              <span className="text-slate-900 dark:text-[#F4F7FB] font-sans tracking-wide">
+              <span className="text-slate-900 dark:text-[#F4F7FB] font-sans tracking-wide truncate">
                 {state === "speaking"
                   ? "MYRAA is speaking..."
                   : state === "listening"
@@ -3268,7 +2815,7 @@ export default function App() {
             </div>
 
             {/* Bottom State Indicator Pill */}
-            <div className="mt-0.5 flex items-center justify-center text-[10px] sm:text-[11px] font-mono">
+            <div className="flex items-center justify-center text-[10px] sm:text-[11px] font-mono leading-tight">
               {state === "speaking" ? (
                 <span className="flex items-center gap-1.5 text-[#8B5CF6] font-semibold tracking-wider">
                   <span className="tracking-tight text-xs font-bold animate-pulse">)))</span>
@@ -3301,33 +2848,35 @@ export default function App() {
             {/* Vision Pill */}
             <button
               onClick={() => setShowVisionModal(true)}
-              className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 continuousScreenEnabled || isScreenSharing
                   ? "bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-semibold"
                   : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
               }`}
               title="Continuous Vision"
+              data-testid="dock-vision-btn"
             >
-              <Eye size={12} className={continuousScreenEnabled || isScreenSharing ? "text-emerald-500" : "text-slate-500 dark:text-[#8994A6]"} />
+              <Eye size={13} className={continuousScreenEnabled || isScreenSharing ? "text-emerald-500" : "text-slate-500 dark:text-[#8994A6]"} />
               <span className="hidden sm:inline">Vision</span>
             </button>
 
             {/* Screen Pill */}
             <button
               onClick={isScreenSharing ? stopScreenSharing : startScreenSharing}
-              className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 isScreenSharing
                   ? "bg-sky-50 dark:bg-[#00F0FF]/15 border border-sky-400 dark:border-[#00F0FF]/40 text-[#0284C7] dark:text-[#00F0FF] font-semibold"
                   : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
               }`}
               title="Share Screen"
+              data-testid="dock-screen-btn"
             >
-              <Monitor size={12} className={isScreenSharing ? "text-[#0284C7] dark:text-[#00F0FF] animate-pulse" : "text-slate-500 dark:text-[#8994A6]"} />
+              <Monitor size={13} className={isScreenSharing ? "text-[#0284C7] dark:text-[#00F0FF] animate-pulse" : "text-slate-500 dark:text-[#8994A6]"} />
               <span className="hidden sm:inline">Screen</span>
             </button>
 
             {/* Minimalist Waveform visualizer */}
-            <div className="hidden sm:flex items-center gap-0.5 h-6 w-10 justify-center pl-1">
+            <div className="hidden sm:flex items-center gap-0.5 h-6 w-10 justify-center pl-1" aria-label="Audio status visualizer">
               {[10, 20, 14, 24, 16, 8].map((baseH, idx) => {
                 let factor = 0.3;
                 if (state === "speaking") {
@@ -3369,7 +2918,7 @@ export default function App() {
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 10 }}
-              className="neural-glass-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-300 text-xs font-mono max-w-xl w-full"
+              className="neural-glass-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-300 text-xs font-mono w-full"
             >
               <div className="flex items-center gap-2 overflow-hidden">
                 <CircleAlert size={14} className="text-rose-400 shrink-0" />
@@ -3403,6 +2952,7 @@ export default function App() {
         </AnimatePresence>
 
       </footer>
+      </div>
 
       {/* Code Inspector Diff Modal */}
       <AnimatePresence>

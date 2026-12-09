@@ -124,7 +124,20 @@ export class ActiveWindowTracker {
         const rawTitle = resAny?.active_window || resAny?.result?.active_window;
         if (rawTitle && typeof rawTitle === "string" && rawTitle.trim()) {
           const title = rawTitle.trim();
-          const processName = this._inferProcessNameFromTitle(title);
+          const rawProcess = resAny?.process_name || resAny?.result?.process_name;
+          let processName =
+            typeof rawProcess === "string" && rawProcess.trim() && rawProcess.trim().toLowerCase() !== "unknown"
+              ? rawProcess.trim()
+              : "";
+          if (!processName) {
+            const psInfo = await this._probeViaPowerShell().catch(() => null);
+            if (psInfo?.processName && psInfo.processName.toLowerCase() !== "unknown") {
+              processName = psInfo.processName;
+            }
+          }
+          if (!processName) {
+            processName = this._inferProcessNameFromTitle(title);
+          }
           const category = this.classifyWindowCategory(processName, title);
 
           const info: ActiveWindowInfo = {
@@ -249,16 +262,61 @@ export class ActiveWindowTracker {
   }
 
   private async _probeViaPowerShell(): Promise<{ title: string; processName: string } | null> {
+    if (process.platform !== "win32") {
+      return null;
+    }
     const { exec } = await import("child_process");
+    const psScript = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class MyraaActiveWin {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+}
+"@
+$h = [MyraaActiveWin]::GetForegroundWindow()
+if ($h -eq [IntPtr]::Zero) { exit 0 }
+$b = New-Object System.Text.StringBuilder 512
+[void][MyraaActiveWin]::GetWindowText($h, $b, 512)
+[uint32]$procId = 0
+[void][MyraaActiveWin]::GetWindowThreadProcessId($h, [ref]$procId)
+$procName = "unknown"
+if ($procId -gt 0) {
+  $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+  if ($proc -and $proc.ProcessName) { $procName = $proc.ProcessName }
+}
+$title = $b.ToString().Trim()
+if ($title) {
+  Write-Output ("{0}|||{1}" -f $procName, $title)
+}
+`;
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     return new Promise((resolve) => {
-      const cmd = `powershell -NoProfile -Command "Add-Type '@using System; using System.Runtime.InteropServices; public class Win { [DllImport(\\\"user32.dll\\\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\\\"user32.dll\\\")] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count); }'; $h = [Win]::GetForegroundWindow(); $b = New-Object System.Text.StringBuilder 256; [void][Win]::GetWindowText($h, $b, 256); $b.ToString()"`;
-      exec(cmd, { timeout: 1500 }, (error, stdout) => {
-        if (error || !stdout.trim()) {
+      exec(`powershell -NoProfile -EncodedCommand ${encoded}`, { timeout: 2000 }, (error, stdout) => {
+        if (error || !stdout) {
           resolve(null);
           return;
         }
-        const title = stdout.trim();
-        resolve({ title, processName: "unknown" });
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+          resolve(null);
+          return;
+        }
+        const sepIdx = trimmed.indexOf("|||");
+        if (sepIdx === -1) {
+          resolve({ title: trimmed, processName: "unknown" });
+          return;
+        }
+        const processName = trimmed.slice(0, sepIdx).trim() || "unknown";
+        const title = trimmed.slice(sepIdx + 3).trim();
+        if (!title) {
+          resolve(null);
+          return;
+        }
+        resolve({ title, processName });
       });
     });
   }

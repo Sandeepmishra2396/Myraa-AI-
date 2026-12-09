@@ -160,7 +160,7 @@ export const RuntimeStatusIndicator: React.FC = () => {
       <button
         data-testid="runtime-status-pill"
         onClick={() => setShowModal(true)}
-        className={`flex items-center gap-2 px-2.5 py-1 rounded-full text-[11px] font-mono tracking-wider border transition-all cursor-pointer select-none ${
+        className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl text-[10px] sm:text-[11px] font-mono tracking-wider border transition-all cursor-pointer select-none whitespace-nowrap shrink-0 ${
           isAgentWarning
             ? "bg-rose-50 border-rose-300 text-rose-700 hover:border-rose-400 dark:bg-rose-950/40 dark:border-rose-500/40 dark:text-rose-300 dark:hover:border-rose-400"
             : isCloudOffline
@@ -169,9 +169,9 @@ export const RuntimeStatusIndicator: React.FC = () => {
         }`}
         title="View MYRAA Runtime & Diagnostics HUD"
       >
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1.5 whitespace-nowrap">
           <span
-            className={`w-2 h-2 rounded-full ${
+            className={`w-2 h-2 rounded-full shrink-0 ${
               isAgentWarning
                 ? "bg-rose-500 dark:bg-rose-400 animate-pulse"
                 : isCloudOffline
@@ -179,10 +179,10 @@ export const RuntimeStatusIndicator: React.FC = () => {
                 : "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
             }`}
           />
-          <span className="font-semibold text-slate-800 dark:text-white/90">
+          <span className="hidden sm:inline font-semibold text-slate-800 dark:text-white/90">
             {isLocal ? "MYRAA Desktop" : "MYRAA Cloud"}
           </span>
-          <span className="text-slate-400 dark:text-white/40">●</span>
+          <span className="hidden sm:inline text-slate-400 dark:text-white/40">●</span>
           <span
             className={
               isLocal

@@ -298,16 +298,24 @@ export const MyraaCoreVisualizer: React.FC<MyraaCoreVisualizerProps> = ({
         id="myraa-animated-presence"
         ref={presenceRef}
         className="absolute z-10 w-full h-full flex items-center justify-center pointer-events-auto transition-all duration-700"
+        style={avatarMode !== "image" ? { containerType: "size" } : undefined}
       >
         {/* ================================================================ */}
-        {/* AVATAR STAGE: 16:9 landscape frame fills full center area       */}
+        {/* AVATAR STAGE: 16:9 landscape frame fits centered in center area */}
         {/* Avatar image is centered+contained; video/vrm use aspect frame  */}
         {/* ================================================================ */}
-        <div className={`relative ${
-          avatarMode === "image"
-            ? "w-full h-full"
-            : "w-full max-w-full max-h-full aspect-[16/9] flex items-center justify-center"
-        } select-none pointer-events-none`}>
+        <div
+          className={`relative ${
+            avatarMode === "image"
+              ? "w-full h-full"
+              : "max-w-full max-h-full aspect-video flex items-center justify-center"
+          } select-none pointer-events-none`}
+          style={
+            avatarMode !== "image"
+              ? { width: "min(100cqw, calc(100cqh * 16 / 9))", aspectRatio: "16 / 9" }
+              : undefined
+          }
+        >
           {/* Ambient glow aura behind avatar */}
           <div className={`absolute inset-0 blur-[30px] opacity-20 pointer-events-none mix-blend-screen transition-all duration-700 ${
             avatarMode !== "image" ? "rounded-[2rem]" : ""

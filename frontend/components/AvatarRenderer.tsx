@@ -3,6 +3,11 @@ import { MyraaEmotion } from "./MyraaCoreVisualizer";
 import { Avatar3DRenderer } from "./avatar3d/Avatar3DRenderer";
 import { VRMCapabilities } from "./avatar3d/VRMLoader";
 import { MyraAudioSession, LiveState } from "../lib/audio";
+import {
+  AVATAR_VIDEO_SOURCES,
+  resolveAvatarAnimationState,
+  type AvatarAnimationState,
+} from "../lib/avatarState";
 
 export interface AvatarRendererProps {
   characterState: "idle" | "thinking" | "talking" | "sitting" | "walking";
@@ -47,8 +52,17 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
   // Video element refs for MP4 playback
   const idleVideoRef = useRef<HTMLVideoElement | null>(null);
   const thinkingVideoRef = useRef<HTMLVideoElement | null>(null);
-  const talkingVideoRef = useRef<HTMLVideoElement | null>(null);
-  const [videoError, setVideoError] = useState<boolean>(false);
+  const speakingVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastVideoStateRef = useRef<AvatarAnimationState | null>(null);
+  const [videoErrors, setVideoErrors] = useState<Record<AvatarAnimationState, boolean>>({
+    idle: false,
+    thinking: false,
+    speaking: false,
+  });
+  const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
+
+  const activeVideoState = resolveAvatarAnimationState({ liveState, characterState });
+  const activeVideoFailed = videoErrors[activeVideoState];
 
   // 3D state for VRM mode
   const [is3DLoaded, setIs3DLoaded] = useState(false);
@@ -137,8 +151,8 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
     let animId: number;
 
     const getActiveVideo = () => {
-      if (characterState === "talking") return talkingVideoRef.current;
-      if (characterState === "thinking") return thinkingVideoRef.current;
+      if (activeVideoState === "speaking") return speakingVideoRef.current;
+      if (activeVideoState === "thinking") return thinkingVideoRef.current;
       return idleVideoRef.current;
     };
 
@@ -188,22 +202,14 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
   useEffect(() => {
     if (avatarMode !== "video") return;
 
-    const playVideo = (videoEl: HTMLVideoElement | null) => {
-      if (!videoEl) return;
-      try {
-        videoEl.currentTime = 0;
-        const playPromise = videoEl.play();
-        if (playPromise !== undefined) {
-          playPromise.catch((error: any) => {
-            // AbortError occurs naturally when pause() interrupts play() during fast state switches
-            if (error?.name === "AbortError") {
-              return;
-            }
-            console.warn("[AvatarRenderer] Video play failed:", error);
-          });
-        }
-      } catch (err) {}
+    const videoMap: Record<AvatarAnimationState, HTMLVideoElement | null> = {
+      idle: idleVideoRef.current,
+      thinking: thinkingVideoRef.current,
+      speaking: speakingVideoRef.current,
     };
+
+    const isStateTransition = lastVideoStateRef.current !== activeVideoState;
+    lastVideoStateRef.current = activeVideoState;
 
     const pauseVideo = (videoEl: HTMLVideoElement | null) => {
       if (!videoEl) return;
@@ -211,27 +217,78 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
         if (!videoEl.paused) {
           videoEl.pause();
         }
-      } catch (err) {}
+      } catch {}
     };
 
-    if (characterState === "idle" || characterState === "sitting" || characterState === "walking") {
-      playVideo(idleVideoRef.current);
-      pauseVideo(thinkingVideoRef.current);
-      pauseVideo(talkingVideoRef.current);
-    } else if (characterState === "thinking") {
-      playVideo(thinkingVideoRef.current);
-      pauseVideo(idleVideoRef.current);
-      pauseVideo(talkingVideoRef.current);
-    } else if (characterState === "talking") {
-      playVideo(talkingVideoRef.current);
-      pauseVideo(idleVideoRef.current);
-      pauseVideo(thinkingVideoRef.current);
-    }
-  }, [characterState, avatarMode]);
+    const playVideo = (videoEl: HTMLVideoElement | null) => {
+      if (!videoEl) return;
+      try {
+        videoEl.muted = true;
+        if (
+          isStateTransition &&
+          activeVideoState !== "idle" &&
+          videoEl.readyState >= 2 &&
+          videoEl.currentTime > 0
+        ) {
+          videoEl.currentTime = 0;
+        }
+        const playPromise = videoEl.play();
+        if (playPromise !== undefined) {
+          playPromise
+            .then(() => setAutoplayBlocked(false))
+            .catch((error: any) => {
+              if (error?.name === "AbortError") {
+                return;
+              }
+              if (error?.name === "NotAllowedError") {
+                setAutoplayBlocked(true);
+                return;
+              }
+              console.warn("[AvatarRenderer] Video play failed:", error);
+            });
+        }
+      } catch {}
+    };
 
-  const handleVideoError = (videoName: string) => {
+    (Object.keys(videoMap) as AvatarAnimationState[]).forEach((key) => {
+      if (key === activeVideoState) {
+        if (!videoErrors[key]) {
+          playVideo(videoMap[key]);
+        }
+      } else {
+        pauseVideo(videoMap[key]);
+      }
+    });
+  }, [activeVideoState, avatarMode, videoErrors]);
+
+  // Resume playback cleanly on first user interaction if browser blocked autoplay
+  useEffect(() => {
+    if (!autoplayBlocked || avatarMode !== "video") return;
+    const retryPlayback = () => {
+      const target =
+        activeVideoState === "speaking"
+          ? speakingVideoRef.current
+          : activeVideoState === "thinking"
+          ? thinkingVideoRef.current
+          : idleVideoRef.current;
+      if (!target) return;
+      target.muted = true;
+      target
+        .play()
+        .then(() => setAutoplayBlocked(false))
+        .catch(() => {});
+    };
+    window.addEventListener("pointerdown", retryPlayback, { once: true });
+    window.addEventListener("keydown", retryPlayback, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", retryPlayback);
+      window.removeEventListener("keydown", retryPlayback);
+    };
+  }, [autoplayBlocked, activeVideoState, avatarMode]);
+
+  const handleVideoError = (videoName: AvatarAnimationState) => {
     console.warn(`[AvatarRenderer] Failed to load video source for: ${videoName}`);
-    setVideoError(true);
+    setVideoErrors((prev) => (prev[videoName] ? prev : { ...prev, [videoName]: true }));
   };
 
   const handle3DSuccess = (capabilities: VRMCapabilities) => {
@@ -373,23 +430,19 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
       )}
 
       {/* ================================================================ */}
-      {/* 5. MP4 Video Mode (Secondary Engine / Fallback)                   */}
+      {/* 5. MP4 Video Mode                                                */}
       {/* ================================================================ */}
-      {avatarMode === "video" && !videoError && (
+      {avatarMode === "video" && !activeVideoFailed && (
         <div
-          className="relative w-full h-full flex items-center justify-center transition-transform duration-100 ease-out"
-          style={{
-            transform:
-              characterState === "talking"
-                ? "scale(calc(1 + var(--audio-level, 0) * 0.03)) translateY(calc(var(--audio-level, 0) * -6px))"
-                : "scale(1) translateY(0px)",
-          }}
+          className="relative w-full h-full flex items-center justify-center overflow-hidden rounded-[2rem]"
+          data-testid="avatar-video-stage"
+          data-avatar-state={activeVideoState}
         >
           {/* Optional Canvas Chroma-Key Render Layer (Active when enableChromaKey is true) */}
           {enableChromaKey && (
             <canvas
               ref={chromaCanvasRef}
-              className="absolute inset-0 w-full h-full object-contain pointer-events-none z-15 rounded-[2.5rem]"
+              className="absolute inset-0 w-full h-full object-contain pointer-events-none z-15 rounded-[2rem]"
               style={maskStyle}
             />
           )}
@@ -397,17 +450,18 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
           {/* IDLE VIDEO */}
           <video
             ref={idleVideoRef}
-            src="/assets/idle.mp4"
+            src={AVATAR_VIDEO_SOURCES.idle}
             loop
             muted
             playsInline
             autoPlay
             preload="auto"
-            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-700 ease-in-out ${
+            data-testid="avatar-video-idle"
+            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-200 ease-out ${
               enableChromaKey
                 ? "opacity-0 pointer-events-none"
-                : characterState === "idle" || characterState === "sitting" || characterState === "walking"
-                ? "opacity-100 z-10 animate-fade-in"
+                : activeVideoState === "idle"
+                ? "opacity-100 z-10"
                 : "opacity-0 z-0 pointer-events-none"
             }`}
             style={maskStyle}
@@ -417,39 +471,41 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
           {/* THINKING VIDEO */}
           <video
             ref={thinkingVideoRef}
-            src="/assets/thinking.mp4"
+            src={AVATAR_VIDEO_SOURCES.thinking}
             loop
             muted
             playsInline
             preload="auto"
-            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-700 ease-in-out ${
+            data-testid="avatar-video-thinking"
+            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-200 ease-out ${
               enableChromaKey
                 ? "opacity-0 pointer-events-none"
-                : characterState === "thinking"
-                ? "opacity-100 z-10 animate-fade-in"
+                : activeVideoState === "thinking"
+                ? "opacity-100 z-10"
                 : "opacity-0 z-0 pointer-events-none"
             }`}
             style={maskStyle}
             onError={() => handleVideoError("thinking")}
           />
 
-          {/* TALKING VIDEO */}
+          {/* SPEAKING VIDEO */}
           <video
-            ref={talkingVideoRef}
-            src="/assets/talking.mp4"
+            ref={speakingVideoRef}
+            src={AVATAR_VIDEO_SOURCES.speaking}
             loop
             muted
             playsInline
             preload="auto"
-            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-700 ease-in-out ${
+            data-testid="avatar-video-speaking"
+            className={`absolute inset-0 w-full h-full object-contain rounded-[2rem] transition-opacity duration-200 ease-out ${
               enableChromaKey
                 ? "opacity-0 pointer-events-none"
-                : characterState === "talking"
-                ? "opacity-100 z-10 animate-fade-in"
+                : activeVideoState === "speaking"
+                ? "opacity-100 z-10"
                 : "opacity-0 z-0 pointer-events-none"
             }`}
             style={maskStyle}
-            onError={() => handleVideoError("talking")}
+            onError={() => handleVideoError("speaking")}
           />
         </div>
       )}
@@ -482,15 +538,10 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
       {/* 6. FALLBACK LAYER: 2D PNG Avatar                                 */}
       {/*    Active if image/video error is true or when 3D is still loading*/}
       {/* ================================================================ */}
-      {((avatarMode === "image" && imageError) || (avatarMode === "video" && videoError) || (avatarMode === "vrm" && !is3DLoaded)) && (
+      {((avatarMode === "image" && imageError) || (avatarMode === "video" && activeVideoFailed) || (avatarMode === "vrm" && !is3DLoaded)) && (
         <div
-          className="relative w-full h-full flex items-center justify-center transition-all duration-700 ease-in-out pointer-events-none z-15"
-          style={{
-            transform:
-              characterState === "talking"
-                ? "scale(calc(1 + var(--audio-level, 0) * 0.03)) translateY(calc(var(--audio-level, 0) * -6px))"
-                : "scale(1) translateY(0px)",
-          }}
+          className="relative w-full h-full flex items-center justify-center transition-all duration-300 ease-in-out pointer-events-none z-15"
+          data-testid="avatar-fallback-stage"
         >
           {/* IDLE 2D LAYER */}
           <div
