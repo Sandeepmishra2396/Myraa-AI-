@@ -36,6 +36,8 @@ export interface PairedDevice {
   deviceType: DeviceType;
   /** First-class product type. Optional during migration — inferred from deviceType/userAgent if absent. */
   productType?: ProductType;
+  /** Canonical owner operator ID who paired/owns this device (e.g. "local_operator"). */
+  ownerId?: string;
   role: DeviceRole;
   roleExplicit?: boolean;   // True when role was explicitly assigned/recovered from signed claims
   tokenHash: string;        // SHA-256 hash of the issued device token
@@ -55,6 +57,7 @@ export interface PairingSession {
   consumed: boolean;
   consumedByDeviceId?: string;
   createdByIp: string;
+  createdByOwnerId?: string;
   isBootstrap?: boolean;
 }
 

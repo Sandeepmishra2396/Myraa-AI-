@@ -1449,6 +1449,25 @@ export class ConversationManager {
       audioBuffer.clear();
       currentGeminiState = "CLOSED";
       persistContextSnapshot();
+      // Phase 14.2: Clean up session-only RAM temporary learnings on session end
+      import("../companion/SessionContextManager.ts")
+        .then(({ sessionContextManager }) => {
+          const sid =
+            (clientWs as any)?.remoteSession?.sessionId ||
+            (clientWs as any)?.remoteSessionId ||
+            clientSessionId ||
+            activeSessionId ||
+            undefined;
+          const ownerId =
+            (clientWs as any)?.remoteDevice?.identityId ||
+            (clientWs as any)?.remoteSession?.ownerId ||
+            (clientWs as any)?.remoteSession?.identityId ||
+            undefined;
+          if (sid) {
+            sessionContextManager.clearTemporaryLearnings(sid, ownerId);
+          }
+        })
+        .catch(() => {});
       console.log("Client disconnected, closing Gemini session");
       try {
         session?.close();

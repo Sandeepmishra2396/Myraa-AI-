@@ -3,8 +3,11 @@ import { Memory, MemoryCategory } from "../lib/memoryTypes";
 import {
   MemoryApprovalDashboard,
   fetchPendingMemoryProposalsWorkflow,
+  evaluateMemoryMutationResponse,
   type MemoryMutationOutcome,
 } from "./memory/MemoryApprovalDashboard";
+import { KnowledgeLearningPanel } from "./memory/KnowledgeLearningPanel";
+import { History } from "lucide-react";
 import {
   Brain,
   X,
@@ -218,7 +221,7 @@ export function MemoryDashboard({
   onRefreshMemories,
   themeColor,
 }: MemoryDashboardProps) {
-  const [viewMode, setViewMode] = useState<"memories" | "pending_approvals">("memories");
+  const [viewMode, setViewMode] = useState<"memories" | "learning" | "pending_approvals">("memories");
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [mutationBanner, setMutationBanner] = useState<MemoryMutationOutcome | null>(null);
   const [activeCategory, setActiveCategory] = useState<MemoryCategory | "all">("all");
@@ -232,6 +235,10 @@ export function MemoryDashboard({
   const [editText, setEditText] = useState("");
   const [editCategory, setEditCategory] = useState<MemoryCategory>("identity");
   const [expandedProvenance, setExpandedProvenance] = useState<Record<string, boolean>>({});
+  const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
+  const [versionDataByMemory, setVersionDataByMemory] = useState<Record<string, any>>({});
+  const [versionCompareByMemory, setVersionCompareByMemory] = useState<Record<string, any>>({});
+  const [versionLoadingId, setVersionLoadingId] = useState<string | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
 
   // Category Configuration with Aurora Pastel Palettes
@@ -405,6 +412,109 @@ export function MemoryDashboard({
       ...prev,
       [id]: !prev[id],
     }));
+  };
+
+  const fetchMemoryVersionHistory = useCallback(
+    async (memory: Memory) => {
+      setVersionLoadingId(memory.id);
+      try {
+        const headers = getAuthHeaders?.() ?? {};
+        const qs = memory.projectId ? `?projectId=${encodeURIComponent(memory.projectId)}` : "";
+        const res = await fetch(`/api/memories/${encodeURIComponent(memory.id)}/versions${qs}`, {
+          credentials: "same-origin",
+          headers,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setVersionDataByMemory((prev) => ({
+            ...prev,
+            [memory.id]: { error: data?.error || `Failed to load versions (HTTP ${res.status})` },
+          }));
+          return;
+        }
+        setVersionDataByMemory((prev) => ({ ...prev, [memory.id]: data }));
+      } catch (err: any) {
+        setVersionDataByMemory((prev) => ({
+          ...prev,
+          [memory.id]: { error: err?.message || "Failed to load version history" },
+        }));
+      } finally {
+        setVersionLoadingId(null);
+      }
+    },
+    [getAuthHeaders],
+  );
+
+  const toggleVersionHistory = async (memory: Memory) => {
+    const nextOpen = !expandedHistory[memory.id];
+    setExpandedHistory((prev) => ({ ...prev, [memory.id]: nextOpen }));
+    if (nextOpen) {
+      await fetchMemoryVersionHistory(memory);
+    }
+  };
+
+  const handleCompareVersion = async (memory: Memory, targetVersion: number, currentVersion: number) => {
+    try {
+      const headers = getAuthHeaders?.() ?? {};
+      const qs = new URLSearchParams({
+        fromVersion: String(targetVersion),
+        toVersion: String(currentVersion),
+      });
+      if (memory.projectId) qs.set("projectId", memory.projectId);
+      const res = await fetch(
+        `/api/memories/${encodeURIComponent(memory.id)}/versions/compare?${qs.toString()}`,
+        { credentials: "same-origin", headers },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setVersionCompareByMemory((prev) => ({ ...prev, [memory.id]: data }));
+      } else {
+        setVersionCompareByMemory((prev) => ({
+          ...prev,
+          [memory.id]: { error: data?.error || `Comparison failed (HTTP ${res.status})` },
+        }));
+      }
+    } catch (err: any) {
+      setVersionCompareByMemory((prev) => ({
+        ...prev,
+        [memory.id]: { error: err?.message || "Version comparison error" },
+      }));
+    }
+  };
+
+  const handleProposeRollback = async (memory: Memory, targetVersion: number, expectedVersion: number) => {
+    setSubmitting(true);
+    setMutationBanner(null);
+    try {
+      const headers = { "Content-Type": "application/json", ...(getAuthHeaders?.() ?? {}) };
+      const body: Record<string, any> = {
+        targetVersion,
+        expectedVersion,
+        reason: `Operator UI rollback proposal to v${targetVersion}`,
+      };
+      if (memory.projectId) body.projectId = memory.projectId;
+      const res = await fetch(`/api/memories/${encodeURIComponent(memory.id)}/rollback`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      const outcome = evaluateMemoryMutationResponse(res.status, data);
+      setMutationBanner(outcome);
+      if (outcome.outcome === "pending_approval") {
+        await refreshPendingCount();
+      }
+    } catch (err: any) {
+      setMutationBanner({
+        outcome: "error",
+        isCommitted: false,
+        statusCode: 0,
+        message: err?.message || "Failed to propose rollback.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const refreshPendingCount = useCallback(async () => {
@@ -640,6 +750,19 @@ export function MemoryDashboard({
                 </button>
                 <button
                   type="button"
+                  data-testid="memory-tab-learning"
+                  onClick={() => setViewMode("learning")}
+                  className={`px-3 py-1 rounded-xl text-[11px] font-mono transition cursor-pointer flex items-center gap-1 ${
+                    viewMode === "learning"
+                      ? "bg-indigo-600 text-white font-semibold shadow-sm"
+                      : "neural-pill text-slate-700 dark:text-slate-300 hover:text-indigo-700"
+                  }`}
+                >
+                  <Sparkles size={11} />
+                  <span>Learn &amp; Ingest</span>
+                </button>
+                <button
+                  type="button"
                   data-testid="memory-tab-pending-approvals"
                   onClick={() => setViewMode("pending_approvals")}
                   className={`px-3 py-1 rounded-xl text-[11px] font-mono transition cursor-pointer flex items-center gap-1.5 ${
@@ -711,6 +834,14 @@ export function MemoryDashboard({
                     await onRefreshMemories?.();
                     await refreshPendingCount();
                   }}
+                />
+              </div>
+            ) : viewMode === "learning" ? (
+              <div className="flex-1 overflow-y-auto p-4 sm:p-5 scroll-smooth">
+                <KnowledgeLearningPanel
+                  getAuthHeaders={getAuthHeaders}
+                  onPendingCountChange={refreshPendingCount}
+                  onOpenPendingApprovals={() => setViewMode("pending_approvals")}
                 />
               </div>
             ) : (
@@ -1097,8 +1228,16 @@ export function MemoryDashboard({
                                       </span>
                                     )}
                                     <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 font-medium">
-                                      · {formatDate(m.createdAt)}
+                                      · {formatDate(m.createdAt)} · {meta.versionLabel}
                                     </span>
+                                    {m.projectId && (
+                                      <span
+                                        className="text-[8px] font-mono uppercase px-1.5 py-0.2 rounded bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-400/30 font-semibold"
+                                        data-testid={`memory-project-badge-${m.id}`}
+                                      >
+                                        {m.projectId}
+                                      </span>
+                                    )}
                                   </div>
 
                                   {meta.summary && (
@@ -1132,8 +1271,17 @@ export function MemoryDashboard({
                                 </div>
                               </div>
 
-                              {/* Card Action Controls: Edit & Delete */}
+                              {/* Card Action Controls: History, Edit & Delete */}
                               <div className="flex items-center gap-1 shrink-0 opacity-80 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleVersionHistory(m)}
+                                  className="p-1.5 rounded-lg text-slate-500 hover:text-purple-600 hover:bg-purple-500/10 transition cursor-pointer"
+                                  title="Version history & governed rollback"
+                                  data-testid={`version-history-btn-${m.id}`}
+                                >
+                                  <History size={13} />
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => handleStartEdit(m)}
@@ -1154,6 +1302,109 @@ export function MemoryDashboard({
                                 </button>
                               </div>
                             </div>
+
+                            {/* Version History & Rollback Panel */}
+                            {expandedHistory[m.id] && (
+                              <div
+                                data-testid={`version-history-panel-${m.id}`}
+                                className="mt-3 p-3 rounded-xl border border-purple-300/40 dark:border-purple-500/30 bg-purple-50/40 dark:bg-purple-950/20 text-[10px] font-mono space-y-2"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-purple-800 dark:text-purple-300 uppercase">
+                                    Version History (Current: v{m.version ?? 1})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => fetchMemoryVersionHistory(m)}
+                                    className="text-[10px] underline text-purple-700 dark:text-purple-300 cursor-pointer"
+                                  >
+                                    {versionLoadingId === m.id ? "Loading..." : "Refresh"}
+                                  </button>
+                                </div>
+
+                                {versionDataByMemory[m.id]?.error && (
+                                  <div className="text-rose-700 dark:text-rose-300">
+                                    {versionDataByMemory[m.id].error}
+                                  </div>
+                                )}
+
+                                {Array.isArray(versionDataByMemory[m.id]?.versions) &&
+                                versionDataByMemory[m.id].versions.some((v: any) => !v.isCurrent) ? (
+                                  <div className="space-y-1.5">
+                                    {versionDataByMemory[m.id].versions
+                                      .filter((snap: any) => !snap.isCurrent)
+                                      .map((snap: any) => (
+                                        <div
+                                          key={snap.version}
+                                          data-testid={`version-snapshot-${m.id}-v${snap.version}`}
+                                          className="rounded-lg border border-purple-200/60 dark:border-purple-800/50 bg-white/80 dark:bg-slate-900/70 p-2 space-y-1"
+                                        >
+                                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                            <span className="font-bold text-slate-800 dark:text-slate-200">
+                                              v{snap.version} · {formatDate(snap.capturedAt)}
+                                              {snap.approvedBy ? ` · Approved by ${snap.approvedBy}` : ""}
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                              <button
+                                                type="button"
+                                                data-testid={`compare-version-btn-${m.id}-v${snap.version}`}
+                                                onClick={() => handleCompareVersion(m, snap.version, m.version ?? 1)}
+                                                className="px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-800 dark:text-indigo-200 font-bold cursor-pointer"
+                                              >
+                                                Compare
+                                              </button>
+                                              <button
+                                                type="button"
+                                                data-testid={`propose-rollback-btn-${m.id}-v${snap.version}`}
+                                                disabled={submitting}
+                                                onClick={() => handleProposeRollback(m, snap.version, m.version ?? 1)}
+                                                className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                                              >
+                                                Propose Rollback
+                                              </button>
+                                            </div>
+                                          </div>
+                                          <div className="text-slate-700 dark:text-slate-300 font-sans">
+                                            {snap.text}
+                                          </div>
+                                        </div>
+                                      ))}
+                                  </div>
+                                ) : (
+                                  !versionDataByMemory[m.id]?.error && (
+                                    <div className="text-slate-500">
+                                      No prior immutable snapshots recorded yet for this memory.
+                                    </div>
+                                  )
+                                )}
+
+                                {versionCompareByMemory[m.id] && !versionCompareByMemory[m.id].error && (
+                                  <div
+                                    data-testid={`version-compare-panel-${m.id}`}
+                                    className="rounded-lg border border-indigo-300/60 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30 p-2 space-y-1"
+                                  >
+                                    <div className="font-bold text-indigo-800 dark:text-indigo-200">
+                                      Comparison: v{versionCompareByMemory[m.id].fromVersion} vs v
+                                      {versionCompareByMemory[m.id].toVersion}
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+                                      <div className="rounded bg-rose-50/80 dark:bg-rose-950/30 p-1.5">
+                                        <span className="font-bold block">
+                                          Before (v{versionCompareByMemory[m.id].fromVersion})
+                                        </span>
+                                        {versionCompareByMemory[m.id].before?.text || "—"}
+                                      </div>
+                                      <div className="rounded bg-emerald-50/80 dark:bg-emerald-950/30 p-1.5">
+                                        <span className="font-bold block">
+                                          Current (v{versionCompareByMemory[m.id].toVersion})
+                                        </span>
+                                        {versionCompareByMemory[m.id].after?.text || m.text}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                             {/* Provenance Disclosure ("Why does MYRAA know this?") */}
                             <div className="mt-3 pt-2 border-t border-[#38bdf8]/15 dark:border-[#202938]">

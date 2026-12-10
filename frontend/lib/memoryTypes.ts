@@ -121,12 +121,21 @@ export type MemoryVerificationStatus =
 /** Access and governance boundary scope. */
 export type MemoryScope = "owner" | "project" | "session" | "device";
 
+/** Epistemic origin distinguishing direct user claims, AI inferences, project observations, and external verifications. */
+export type EpistemicOrigin =
+  | "user_stated"
+  | "ai_inferred"
+  | "externally_verified"
+  | "project_observed";
+
 /** Structured provenance for source tracking. */
 export interface MemorySourceProvenance {
   sourceType: string;
   reference?: string;
   evidence?: string;
   extractedAt?: string;
+  epistemicOrigin?: EpistemicOrigin;
+  contentHash?: string;
 }
 
 /** Explicit graph references and supersession relations. */
@@ -242,6 +251,24 @@ export interface Memory {
 
   /** Optional governance approval request and proof metadata. */
   governanceReference?: MemoryGovernanceReference;
+
+  /** Phase 14.5 — Bounded immutable previous-version content snapshots. */
+  versionHistory?: Array<{
+    version: number;
+    capturedAt: string;
+    snapshotHash: string;
+    text: string;
+    category: string;
+    summary?: string;
+    importance: MemoryImportance;
+    confidence: MemoryConfidence;
+    tags?: string[];
+    status: MemoryStatus;
+    updatedAt: string;
+    capturedReason?: string;
+    capturedBy?: string;
+    approvedBy?: string;
+  }>;
 
   /** Phase 13.3 — Backend-authoritative freshness assessment metadata. */
   freshness?: MemoryFreshnessMetadata;

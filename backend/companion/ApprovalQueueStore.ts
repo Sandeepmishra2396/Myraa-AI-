@@ -31,6 +31,8 @@ export interface PersistedRequestMeta {
   expectedVersion?: number;
   resolvedCategory?: string;
   originBootId?: string;
+  originDeviceId?: string;
+  originAuthType?: "operator" | "remote_device";
 }
 
 export interface PersistedQueueEntry {

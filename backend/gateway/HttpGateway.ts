@@ -253,6 +253,7 @@ const READ_ONLY_ROLES = new Set(["guest", "read_only"]);
 
 interface AuthenticatedHttpContext {
   identityId: string;
+  ownerId?: string;
   role: string;
   sessionId?: string;
   deviceId?: string;
@@ -479,6 +480,12 @@ async function requireOperatorSessionMiddleware(req: any, res: any, next: () => 
     return;
   }
   const session = result.session;
+  if (session.identityId.startsWith("device:") || session.identityId.startsWith("standalone:")) {
+    res.status(403).json({
+      error: "FORBIDDEN_REMOTE_DEVICE_SESSION: Desktop operator session required.",
+    });
+    return;
+  }
   const isStepUp = Boolean(
     session.isStepUpAuthenticated &&
       session.stepUpExpiresAt &&
@@ -570,33 +577,40 @@ async function requireAuthenticatedClient(req: any, res: any, next: () => void):
   }
 
   // 1. Try desktop operator access token (myraa_at_...)
+  // Note: Device-bound access tokens (identityId "device:..." / "standalone:...") belong to
+  // remote/companion devices and MUST route through RemoteSecurityCoordinator (Branch 2).
   if (token.startsWith("myraa_at_")) {
     const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
     const opAuth = identityAuthManager.validateAccessToken(token, ip);
     if (opAuth.valid && opAuth.session) {
       const session = opAuth.session;
-      const isStepUp = Boolean(
-        session.isStepUpAuthenticated &&
-          session.stepUpExpiresAt &&
-          Date.now() < session.stepUpExpiresAt,
-      );
-      req.operatorSession = session;
-      req.authContext = {
-        identityId: session.identityId,
-        role: session.role,
-        sessionId: session.sessionId,
-        deviceId: session.deviceId,
-        ipAddress: ip,
-        isLocal,
-        isStepUpAuthenticated: isStepUp,
-        authType: "operator",
-      } satisfies AuthenticatedHttpContext;
-      next();
+      const isRemoteDeviceSession =
+        session.identityId.startsWith("device:") || session.identityId.startsWith("standalone:");
+      if (!isRemoteDeviceSession) {
+        const isStepUp = Boolean(
+          session.isStepUpAuthenticated &&
+            session.stepUpExpiresAt &&
+            Date.now() < session.stepUpExpiresAt,
+        );
+        req.operatorSession = session;
+        req.authContext = {
+          identityId: session.identityId,
+          ownerId: session.identityId,
+          role: session.role,
+          sessionId: session.sessionId,
+          deviceId: session.deviceId,
+          ipAddress: ip,
+          isLocal,
+          isStepUpAuthenticated: isStepUp,
+          authType: "operator",
+        } satisfies AuthenticatedHttpContext;
+        next();
+        return;
+      }
+    } else if (!opAuth.error?.startsWith("SESSION_NOT_FOUND")) {
+      res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
       return;
     }
-
-    res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
-    return;
   }
 
   // 2. Try paired remote device credential
@@ -618,8 +632,16 @@ async function requireAuthenticatedClient(req: any, res: any, next: () => void):
         remoteAuth.session?.stepUpExpiresAt &&
         Date.now() < remoteAuth.session.stepUpExpiresAt,
     );
+    const isStandaloneDevice =
+      remoteAuth.device.id.startsWith("mob_standalone_") ||
+      remoteAuth.device.id.startsWith("myraa_standalone_") ||
+      remoteAuth.device.id.startsWith("mob_");
+    const canonicalOwnerId = isStandaloneDevice
+      ? remoteAuth.device.id
+      : (remoteAuth.device.ownerId || "local_operator");
     req.authContext = {
       identityId: remoteAuth.device.id,
+      ownerId: canonicalOwnerId,
       role: remoteAuth.device.role,
       sessionId: remoteAuth.session?.sessionId,
       deviceId: remoteAuth.device.id,
@@ -1054,7 +1076,7 @@ export function createHttpApp(): express.Application {
 
   // ── Phase 2 Memory Routes (additive — secured) ──
 
-  // GET /api/memories/search?q=&category=&importance=&confidence=&limit=
+  // GET /api/memories/search?q=&category=&importance=&confidence=&limit=&projectId=&projectInclusionPolicy=
   app.get("/api/memories/search", requireAuthenticatedClient, async (req: any, res) => {
     try {
       const { memoryManager } = await import("../memory/MemoryManager.ts");
@@ -1067,7 +1089,46 @@ export function createHttpApp(): express.Application {
         limit,
         includeArchived,
         includeNeedsRevalidation,
+        projectId: requestedProjectId,
+        projectInclusionPolicy: requestedPolicy,
       } = req.query as Record<string, string>;
+
+      let validatedPolicy: "strict_project_only" | "include_owner_global" | undefined;
+      if (requestedPolicy !== undefined) {
+        if (requestedPolicy === "strict_project_only" || requestedPolicy === "include_owner_global") {
+          validatedPolicy = requestedPolicy;
+        } else {
+          return res.status(400).json({ error: "Invalid projectInclusionPolicy value." });
+        }
+      }
+
+      let resolvedProjectName: string | undefined;
+      let resolvedProjectAliases: string[] | undefined;
+      if (requestedProjectId && requestedProjectId.trim().length > 0) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: requestedProjectId.trim(),
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectName = projScope.projectName;
+          resolvedProjectAliases = [projScope.projectId, projScope.projectName];
+        }
+      }
 
       const isLocalOperator = req.authContext?.authType === "operator";
       const results = await memoryManager.searchMemories({
@@ -1081,8 +1142,12 @@ export function createHttpApp(): express.Application {
         includeNeedsRevalidation: includeNeedsRevalidation !== "false",
         ownerId: isLocalOperator && req.authContext?.role === "admin" ? undefined : req.authContext?.identityId,
         includeShared: true,
-        isExternal: false,
+        isExternal: req.authContext?.isLocal === false,
         isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
+        ...(resolvedProjectName
+          ? { projectId: resolvedProjectName, projectAliases: resolvedProjectAliases }
+          : {}),
+        ...(validatedPolicy ? { projectInclusionPolicy: validatedPolicy } : {}),
       });
       const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
       const visible = filterSensitiveMemoriesForCaller(results, req.authContext);
@@ -1255,6 +1320,345 @@ export function createHttpApp(): express.Application {
     }
   });
 
+  // GET /api/memories/:id/versions — bounded immutable version history (owner/project/step-up isolated)
+  app.get("/api/memories/:id/versions", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/memories/:id/versions"))) return;
+
+      const { id } = req.params;
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
+          ? req.query.projectId.trim()
+          : undefined;
+      let resolvedProjectId: string | undefined;
+      if (requestedProjectId) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: requestedProjectId,
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectId = projScope.projectName;
+        }
+      }
+
+      const { memoryManager } = await import("../memory/MemoryManager.ts");
+      const { memoryStore } = await import("../memory/MemoryStore.ts");
+      const { MemoryLifecycleEngine } = await import("../memory/MemoryLifecycleEngine.ts");
+      const { memoryLifecycleHistory } = await import("../memory/MemoryLifecycleHistory.ts");
+      const { approvedMemoryPersistenceAdapter } = await import(
+        "../memory/ApprovedMemoryPersistenceAdapter.ts"
+      );
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+
+      const activeStore =
+        (memoryManager as any)._store ||
+        (approvedMemoryPersistenceAdapter as any)?.store ||
+        memoryStore;
+      const engine = new MemoryLifecycleEngine(activeStore, memoryLifecycleHistory);
+
+      const isLocalAdmin = Boolean(
+        req.authContext?.authType === "operator" &&
+          req.authContext?.isLocal === true &&
+          req.authContext?.role === "admin",
+      );
+      const result = await engine.getVersionHistory(id, {
+        actorId: isLocalAdmin ? undefined : req.authContext?.identityId,
+        actorRole: req.authContext?.role,
+        projectId: resolvedProjectId,
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
+      });
+
+      const { sanitized } = outputDataFirewall.sanitizeResult(result, {
+        toolName: "memory_versions",
+        sessionId: req.authContext?.sessionId,
+        ipAddress: req.authContext?.ipAddress,
+      });
+      res.json(sanitized);
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      if (msg.includes("MEMORY_NOT_FOUND")) return res.status(404).json({ error: msg });
+      if (msg.includes("STEP_UP_REQUIRED")) {
+        return res.status(403).json({ error: msg, stepUpRequired: true });
+      }
+      if (msg.includes("UNAUTHORIZED_") || msg.includes("PROJECT_SCOPE_CONFLICT") || msg.includes("FORBIDDEN_ROLE")) {
+        return res.status(403).json({ error: msg });
+      }
+      res.status(500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  // GET /api/memories/:id/versions/compare — current-vs-previous (or arbitrary vA vs vB) version comparison
+  app.get("/api/memories/:id/versions/compare", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/memories/:id/versions/compare"))) {
+        return;
+      }
+
+      const { id } = req.params;
+      const fromVersionRaw = req.query?.fromVersion;
+      const toVersionRaw = req.query?.toVersion;
+      const fromVersion =
+        fromVersionRaw !== undefined && String(fromVersionRaw).trim() !== ""
+          ? Number(fromVersionRaw)
+          : undefined;
+      const toVersion =
+        toVersionRaw !== undefined && String(toVersionRaw).trim() !== ""
+          ? Number(toVersionRaw)
+          : undefined;
+      if (
+        (fromVersion !== undefined && (!Number.isFinite(fromVersion) || fromVersion < 1)) ||
+        (toVersion !== undefined && (!Number.isFinite(toVersion) || toVersion < 1))
+      ) {
+        return res.status(400).json({ error: "Invalid fromVersion or toVersion parameter." });
+      }
+
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
+          ? req.query.projectId.trim()
+          : undefined;
+      let resolvedProjectId: string | undefined;
+      if (requestedProjectId) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: requestedProjectId,
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectId = projScope.projectName;
+        }
+      }
+
+      const { memoryManager } = await import("../memory/MemoryManager.ts");
+      const { memoryStore } = await import("../memory/MemoryStore.ts");
+      const { MemoryLifecycleEngine } = await import("../memory/MemoryLifecycleEngine.ts");
+      const { memoryLifecycleHistory } = await import("../memory/MemoryLifecycleHistory.ts");
+      const { approvedMemoryPersistenceAdapter } = await import(
+        "../memory/ApprovedMemoryPersistenceAdapter.ts"
+      );
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+
+      const activeStore =
+        (memoryManager as any)._store ||
+        (approvedMemoryPersistenceAdapter as any)?.store ||
+        memoryStore;
+      const engine = new MemoryLifecycleEngine(activeStore, memoryLifecycleHistory);
+
+      const isLocalAdmin = Boolean(
+        req.authContext?.authType === "operator" &&
+          req.authContext?.isLocal === true &&
+          req.authContext?.role === "admin",
+      );
+      const comparison = await engine.compareVersions(id, {
+        fromVersion,
+        toVersion,
+        actorId: isLocalAdmin ? undefined : req.authContext?.identityId,
+        actorRole: req.authContext?.role,
+        projectId: resolvedProjectId,
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
+      });
+
+      const { sanitized } = outputDataFirewall.sanitizeResult(comparison, {
+        toolName: "memory_version_compare",
+        sessionId: req.authContext?.sessionId,
+        ipAddress: req.authContext?.ipAddress,
+      });
+      res.json(sanitized);
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      if (msg.includes("MEMORY_NOT_FOUND") || msg.includes("ROLLBACK_VERSION_NOT_FOUND")) {
+        return res.status(404).json({ error: msg });
+      }
+      if (msg.includes("SNAPSHOT_TAMPERED")) {
+        return res.status(422).json({ error: msg, blocked: true });
+      }
+      if (msg.includes("STEP_UP_REQUIRED")) {
+        return res.status(403).json({ error: msg, stepUpRequired: true });
+      }
+      if (msg.includes("UNAUTHORIZED_") || msg.includes("PROJECT_SCOPE_CONFLICT") || msg.includes("FORBIDDEN_ROLE")) {
+        return res.status(403).json({ error: msg });
+      }
+      res.status(500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  // POST /api/memories/:id/rollback — propose governed rollback to immutable version snapshot (NEVER direct write)
+  app.post("/api/memories/:id/rollback", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/memories/:id/rollback"))) return;
+
+      const body = req.body || {};
+      if (
+        body.approved === true ||
+        body.isStepUpAuthenticated === true ||
+        body.autoApprove === true ||
+        body.bypassApproval === true ||
+        body.ownerId !== undefined ||
+        body.actorId !== undefined ||
+        body.role !== undefined
+      ) {
+        return res.status(403).json({
+          error: "SPOOFED_TRUST_REJECTED: Approval, role, owner, and step-up trust fields must be authenticated server-side.",
+        });
+      }
+
+      const { id } = req.params;
+      const targetVersion =
+        body.targetVersion !== undefined && body.targetVersion !== null
+          ? Number(body.targetVersion)
+          : undefined;
+      const expectedVersion =
+        body.expectedVersion !== undefined && body.expectedVersion !== null
+          ? Number(body.expectedVersion)
+          : undefined;
+      if (
+        (targetVersion !== undefined && (!Number.isFinite(targetVersion) || targetVersion < 1)) ||
+        (expectedVersion !== undefined && (!Number.isFinite(expectedVersion) || expectedVersion < 1))
+      ) {
+        return res.status(400).json({ error: "Invalid targetVersion or expectedVersion." });
+      }
+
+      const requestedProjectId =
+        typeof body.projectId === "string" && body.projectId.trim().length > 0
+          ? body.projectId.trim()
+          : undefined;
+      let resolvedProjectId: string | undefined;
+      if (requestedProjectId) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: requestedProjectId,
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectId = projScope.projectName;
+        }
+      }
+
+      const { memoryManager } = await import("../memory/MemoryManager.ts");
+      const { memoryStore } = await import("../memory/MemoryStore.ts");
+      const { MemoryLifecycleEngine } = await import("../memory/MemoryLifecycleEngine.ts");
+      const { memoryLifecycleHistory } = await import("../memory/MemoryLifecycleHistory.ts");
+      const { approvedMemoryPersistenceAdapter } = await import(
+        "../memory/ApprovedMemoryPersistenceAdapter.ts"
+      );
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+
+      const activeStore =
+        (memoryManager as any)._store ||
+        (approvedMemoryPersistenceAdapter as any)?.store ||
+        memoryStore;
+      const engine = new MemoryLifecycleEngine(activeStore, memoryLifecycleHistory);
+
+      const isLocalAdmin = Boolean(
+        req.authContext?.authType === "operator" &&
+          req.authContext?.isLocal === true &&
+          req.authContext?.role === "admin",
+      );
+      const result = await engine.proposeRollback(id, {
+        targetVersion,
+        expectedVersion,
+        actorId: isLocalAdmin ? undefined : req.authContext.identityId,
+        actorRole: req.authContext.role,
+        sessionId: req.authContext.sessionId,
+        projectId: resolvedProjectId,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
+      });
+
+      if (!result.success) {
+        const err = result.error || "Rollback proposal failed.";
+        if (err.includes("MEMORY_NOT_FOUND") || err.includes("ROLLBACK_VERSION_NOT_FOUND")) {
+          return res.status(404).json({ error: err });
+        }
+        if (err.includes("STALE_RECORD_CONFLICT")) {
+          return res.status(409).json({ error: err });
+        }
+        if (err.includes("SNAPSHOT_TAMPERED") || err.includes("VALIDATION_FAILED")) {
+          return res.status(422).json({ error: err, blocked: true });
+        }
+        if (
+          err.includes("UNAUTHORIZED_") ||
+          err.includes("FORBIDDEN_ROLE") ||
+          err.includes("PROJECT_SCOPE_CONFLICT") ||
+          err.includes("CATEGORY_DOWNGRADE_FORBIDDEN")
+        ) {
+          return res.status(403).json({ error: err });
+        }
+        if (err.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: err, blocked: true });
+        if (err.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: err, blocked: true });
+        return res.status(400).json({ error: err });
+      }
+
+      const { sanitized } = outputDataFirewall.sanitizeResult(
+        {
+          ok: true,
+          status: "pending_approval",
+          action: "ROLLBACK",
+          requestId: result.requestId,
+          memoryId: result.memoryId,
+          fromVersion: result.fromVersion,
+          targetVersion: result.targetVersion,
+          comparison: result.comparison,
+          message: `Rollback proposal to v${result.targetVersion} created. Awaiting operator confirmation.`,
+        },
+        {
+          toolName: "memory_rollback_propose",
+          sessionId: req.authContext?.sessionId,
+          ipAddress: req.authContext?.ipAddress,
+        },
+      );
+      res.status(202).json(sanitized);
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
+      if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
+      res.status(500).json({ error: sanitizeError(msg) });
+    }
+  });
+
   // GET /api/memories/lifecycle-history — durable lifecycle events (caller/owner/step-up isolated)
   app.get("/api/memories/lifecycle-history", requireAuthenticatedClient, async (req: any, res) => {
     try {
@@ -1315,18 +1719,99 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // GET /api/memories/context?maxChars=2000&q= — get ranked context string
+  // GET /api/memories/context?maxChars=2000&q=&projectId=&useAdaptive=true&includeTemporary=true
   app.get("/api/memories/context", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { memoryManager } = await import("../memory/MemoryManager.ts");
       const maxChars = req.query.maxChars ? parseInt(req.query.maxChars as string, 10) : 2000;
-      const query = req.query.q as string | undefined;
-      const context = await memoryManager.getRelevantContext({
-        query,
-        contextCharBudget: maxChars,
-        touchLastAccessed: false, // read-only via REST
+      const query = (req.query.q as string) || "";
+      const useAdaptive =
+        req.query.useAdaptive === "true" ||
+        req.query.includeTemporary === "true" ||
+        typeof req.query.projectId === "string";
+
+      if (!useAdaptive) {
+        const { memoryManager } = await import("../memory/MemoryManager.ts");
+        const context = await memoryManager.getRelevantContext({
+          query: query || undefined,
+          contextCharBudget: maxChars,
+          touchLastAccessed: false, // read-only via REST
+        });
+        return res.json({ context, charCount: context.length });
+      }
+
+      const requestedProjectId =
+        typeof req.query.projectId === "string" && req.query.projectId.trim().length > 0
+          ? req.query.projectId.trim()
+          : undefined;
+      let resolvedProjectName: string | undefined;
+      let resolvedProjectAliases: string[] | undefined;
+      if (requestedProjectId) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: requestedProjectId,
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectName = projScope.projectName;
+          resolvedProjectAliases = Array.from(
+            new Set([projScope.projectId, projScope.projectName].filter(Boolean)),
+          );
+        }
+      }
+
+      const inclusionPolicy =
+        req.query.projectInclusionPolicy === "include_owner_global"
+          ? "include_owner_global"
+          : resolvedProjectName
+            ? "strict_project_only"
+            : undefined;
+
+      const { adaptiveContextRetriever } = await import("../companion/AdaptiveContextRetriever.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const assembled = await adaptiveContextRetriever.retrieveAndAssembleContext({
+        query: query || "learned knowledge rules preferences",
+        ownerId: req.authContext?.identityId,
+        sessionId: req.authContext?.sessionId || `http_${req.authContext?.identityId}`,
+        projectName: resolvedProjectName,
+        projectAliases: resolvedProjectAliases,
+        projectInclusionPolicy: inclusionPolicy,
+        contextCharBudget: Number.isFinite(maxChars) ? Math.max(200, Math.min(maxChars, 12000)) : 2000,
+        isExternal: req.authContext?.isLocal === false,
+        isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
+        includeKnowledgeGraph: true,
       });
-      res.json({ context, charCount: context.length });
+
+      const { sanitized } = outputDataFirewall.sanitizeResult(
+        {
+          context: assembled.assembledCard,
+          charCount: assembled.assembledCard.length,
+          memories: assembled.memories,
+          temporaryLearnings: assembled.session?.temporaryLearnings ?? [],
+          knowledgeGraphSummary: assembled.knowledgeGraph?.graphContextSummary ?? "",
+          projectId: resolvedProjectName,
+          diagnostics: assembled.diagnostics,
+        },
+        {
+          toolName: "memory_context_adaptive",
+          sessionId: req.authContext?.sessionId,
+          ipAddress: req.authContext?.ipAddress,
+        },
+      );
+      res.json(sanitized);
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
@@ -1533,6 +2018,185 @@ export function createHttpApp(): express.Application {
       res.status(201).json({ success: true, document: doc });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  // Phase 14.6 — Safe Governed Document Ingestion -> Knowledge Proposals (NEVER direct memory/KG/vector writes)
+  const handleDocumentLearnError = (res: any, e: any) => {
+    const msg = e?.message || String(e);
+    if (msg.includes("EMERGENCY_STOP_ACTIVE")) return res.status(503).json({ error: msg, blocked: true });
+    if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) return res.status(423).json({ error: msg, blocked: true });
+    if (msg.includes("FILE_TOO_LARGE")) return res.status(413).json({ error: msg, blocked: true });
+    if (msg.includes("FILE_NOT_FOUND")) return res.status(404).json({ error: msg });
+    if (
+      msg.includes("PATH_TRAVERSAL_BLOCKED") ||
+      msg.includes("SSRF_BLOCKED") ||
+      msg.includes("UNAUTHORIZED_") ||
+      msg.includes("FORBIDDEN_ROLE") ||
+      msg.includes("PROJECT_")
+    ) {
+      return res.status(403).json({ error: msg, blocked: true });
+    }
+    if (
+      msg.includes("DLP_SECRET_REJECTED") ||
+      msg.includes("PROMPT_INJECTION_BLOCKED") ||
+      msg.includes("MALICIOUS_DOCUMENT_BLOCKED") ||
+      msg.includes("UNSUPPORTED_DOCUMENT_FORMAT") ||
+      msg.includes("INVALID_DOCUMENT_FORMAT") ||
+      msg.includes("INVALID_PATH") ||
+      msg.includes("VALIDATION_FAILED")
+    ) {
+      return res.status(422).json({ error: msg, blocked: true });
+    }
+    return res.status(500).json({ error: sanitizeError(msg) });
+  };
+
+  const prepareDocumentLearnRequest = async (req: any, res: any, routeName: string) => {
+    if (!assertWriteRoleAllowed(req, res)) return null;
+    if (!(await assertSystemNotHalted(res, req.authContext.identityId, routeName))) return null;
+
+    const body = req.body || {};
+    if (
+      body.approved === true ||
+      body.isStepUpAuthenticated === true ||
+      body.autoApprove === true ||
+      body.bypassApproval === true ||
+      body.ownerId !== undefined ||
+      body.actorId !== undefined ||
+      body.role !== undefined
+    ) {
+      res.status(403).json({
+        error: "SPOOFED_TRUST_REJECTED: Approval, role, owner, and step-up trust fields must be authenticated server-side.",
+        blocked: true,
+      });
+      return null;
+    }
+
+    let resolvedProjectId: string | undefined;
+    let resolvedProjectName: string | undefined;
+    const requestedProject =
+      typeof body.projectId === "string" && body.projectId.trim().length > 0
+        ? body.projectId.trim()
+        : undefined;
+    if (requestedProject) {
+      const { resolveAuthoritativeProjectScope } = await import(
+        "../projects/ProjectContinuityResolver.ts"
+      );
+      const projScope = await resolveAuthoritativeProjectScope({
+        requestedProject,
+        ownerId: req.authContext?.identityId,
+        actorRole: req.authContext?.role,
+        isLocal: req.authContext?.isLocal !== false,
+        allowActiveFallback: false,
+      });
+      if (projScope.status === "rejected") {
+        const status =
+          projScope.errorCode === "PROJECT_UNAUTHORIZED"
+            ? 403
+            : projScope.errorCode === "PROJECT_NOT_FOUND"
+              ? 404
+              : 400;
+        res.status(status).json({ error: projScope.reason, errorCode: projScope.errorCode });
+        return null;
+      }
+      if (projScope.status === "resolved") {
+        resolvedProjectId = projScope.projectName;
+        resolvedProjectName = projScope.projectName;
+      }
+    }
+
+    const { memoryManager } = await import("../memory/MemoryManager.ts");
+    return {
+      body,
+      commonOpts: {
+        ownerId: req.authContext.identityId,
+        actorRole: req.authContext.role,
+        sessionId: req.authContext.sessionId || `http_${req.authContext.identityId}`,
+        projectId: resolvedProjectId,
+        projectName: resolvedProjectName,
+        isStepUpAuthenticated: Boolean(req.authContext.isStepUpAuthenticated),
+        temporaryOnly: body.temporaryOnly === true,
+        maxProposals: typeof body.maxProposals === "number" ? body.maxProposals : undefined,
+        memoryManagerOverride: memoryManager,
+      },
+    };
+  };
+
+  const sendDocumentLearnResponse = async (req: any, res: any, result: any, toolName: string) => {
+    const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+    const statusCode = result.status === "pending_approval" ? 202 : 200;
+    const { sanitized } = outputDataFirewall.sanitizeResult(
+      {
+        ...result,
+        requests: undefined,
+        requestIds: Array.isArray(result.requests) ? result.requests.map((r: any) => r.id) : [],
+      },
+      {
+        toolName,
+        sessionId: req.authContext?.sessionId,
+        ipAddress: req.authContext?.ipAddress,
+      },
+    );
+    res.status(statusCode).json(sanitized);
+  };
+
+  app.post("/api/knowledge/learn/file", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const prepared = await prepareDocumentLearnRequest(req, res, "/api/knowledge/learn/file");
+      if (!prepared) return;
+      const { documentLearningBridge } = await import("../knowledge/DocumentLearningBridge.ts");
+      const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
+      const filePath = prepared.body.path;
+      if (!filePath || typeof filePath !== "string") {
+        return res.status(400).json({ error: "Missing 'path' parameter in request body." });
+      }
+      const result = await documentLearningBridge.ingestFileToProposals({
+        filePath,
+        workspaceRoot: knowledgeManager.getWorkspaceRoot(),
+        ...prepared.commonOpts,
+      });
+      await sendDocumentLearnResponse(req, res, result, "knowledge_learn_file");
+    } catch (e: any) {
+      handleDocumentLearnError(res, e);
+    }
+  });
+
+  app.post("/api/knowledge/learn/document", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const prepared = await prepareDocumentLearnRequest(req, res, "/api/knowledge/learn/document");
+      if (!prepared) return;
+      const { documentLearningBridge } = await import("../knowledge/DocumentLearningBridge.ts");
+      const { content, contentBase64, documentName, format, fileExtension } = prepared.body;
+      const result = await documentLearningBridge.ingestContentToProposals({
+        content,
+        contentBase64,
+        documentName: typeof documentName === "string" && documentName.trim() ? documentName : "document.md",
+        format,
+        fileExtension,
+        ...prepared.commonOpts,
+      });
+      await sendDocumentLearnResponse(req, res, result, "knowledge_learn_document");
+    } catch (e: any) {
+      handleDocumentLearnError(res, e);
+    }
+  });
+
+  app.post("/api/knowledge/learn/url", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const prepared = await prepareDocumentLearnRequest(req, res, "/api/knowledge/learn/url");
+      if (!prepared) return;
+      const { documentLearningBridge } = await import("../knowledge/DocumentLearningBridge.ts");
+      const targetUrl = prepared.body.url;
+      if (!targetUrl || typeof targetUrl !== "string") {
+        return res.status(400).json({ error: "Missing 'url' parameter in request body." });
+      }
+      const result = await documentLearningBridge.ingestUrlToProposals({
+        url: targetUrl,
+        ...prepared.commonOpts,
+      });
+      await sendDocumentLearnResponse(req, res, result, "knowledge_learn_url");
+    } catch (e: any) {
+      handleDocumentLearnError(res, e);
     }
   });
 
@@ -1989,7 +2653,7 @@ export function createHttpApp(): express.Application {
         if (opAuth.session.role !== "admin") {
           return res.status(403).json({ error: "Forbidden: Only admins can generate device pairing codes." });
         }
-        const codeInfo = pairingManager.generatePairCode(ip);
+        const codeInfo = pairingManager.generatePairCode(ip, opAuth.session.identityId);
         return res.status(201).json(codeInfo);
       }
 
@@ -2003,14 +2667,14 @@ export function createHttpApp(): express.Application {
         if (auth.device.role !== "admin") {
           return res.status(403).json({ error: "Forbidden: Only admins can generate device pairing codes." });
         }
-        const codeInfo = pairingManager.generatePairCode(ip);
+        const codeInfo = pairingManager.generatePairCode(ip, auth.device.ownerId || "local_operator");
         return res.status(201).json(codeInfo);
       }
 
       // 3. Atomic First-Device Bootstrap (when zero devices exist in database)
       const devices = await remoteStore.listDevices();
       if (devices.length === 0) {
-        const bootstrapCode = await pairingManager.generateBootstrapPairCode(ip);
+        const bootstrapCode = await pairingManager.generateBootstrapPairCode(ip, "local_operator");
         return res.status(201).json(bootstrapCode);
       }
 
@@ -2537,12 +3201,13 @@ export function createHttpApp(): express.Application {
         : authCtx;
       const categoryFiltered = filterSensitiveMemoriesForCaller(memories, effectiveAuthCtx);
       const permitted = categoryFiltered.filter((m) => {
-        const ownerId = (m as any).ownerId as string | undefined;
+        const memOwnerId = (m as any).ownerId as string | undefined;
         if (
-          ownerId &&
-          ownerId !== "default" &&
-          ownerId !== "system" &&
-          ownerId !== authCtx.identityId &&
+          memOwnerId &&
+          memOwnerId !== "default" &&
+          memOwnerId !== "system" &&
+          memOwnerId !== authCtx.identityId &&
+          (!authCtx.ownerId || memOwnerId !== authCtx.ownerId) &&
           !isLocalAdmin
         ) {
           return false;
@@ -2570,7 +3235,8 @@ export function createHttpApp(): express.Application {
       if (!assertWriteRoleAllowed(req, res)) return;
       if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/remote/memory"))) return;
 
-      const deviceId = req.authContext.identityId;
+      const deviceId = req.authContext.deviceId || req.authContext.identityId;
+      const canonicalOwnerId = req.authContext.ownerId || req.authContext.identityId;
       const isLocal = req.authContext.authType === "operator";
 
       const { category, text, key, importance, confidence, source, expiresAt, clientMutationId } = req.body || {};
@@ -2599,6 +3265,7 @@ export function createHttpApp(): express.Application {
           confidence,
           source: source ?? (isLocal ? "system_generated" : "user_explicit"),
           expiresAt,
+          ownerId: canonicalOwnerId,
           deviceId,
           deviceType: isLocal ? "desktop" : "android",
           clientMutationId,
@@ -2606,9 +3273,13 @@ export function createHttpApp(): express.Application {
         reason: "Remote companion memory creation",
         confidence: typeof confidence === "number" ? confidence : 0.85,
         source: isLocal ? "system_generated" : "user_explicit",
-        userId: deviceId,
+        userId: canonicalOwnerId,
         provenance: `device:${deviceId}`,
         sessionId: req.authContext.sessionId,
+        actorRole: req.authContext.role,
+        isStepUpAuthenticated: req.authContext.isStepUpAuthenticated,
+        originDeviceId: deviceId,
+        originAuthType: req.authContext.authType,
       } as any);
 
       res.status(202).json({
@@ -2634,9 +3305,11 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/memory/search — Search shared memories
   app.get("/api/remote/memory/search", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const deviceId = req.authContext.identityId;
+      const deviceId = req.authContext.deviceId || req.authContext.identityId;
+      const canonicalOwnerId = req.authContext.ownerId || req.authContext.identityId;
       const role = req.authContext.role;
       const isLocal = req.authContext.authType === "operator";
+      const isLocalAdmin = Boolean(req.authContext.authType === "operator" && req.authContext.isLocal && role === "admin");
       const secContext = {
         identityId: deviceId,
         role: role as any,
@@ -2667,7 +3340,10 @@ export function createHttpApp(): express.Application {
           limit: limit ? parseInt(limit, 10) : 20,
           includeArchived: includeArchived === "true",
           includeNeedsRevalidation: includeNeedsRevalidation !== "false",
-          ownerId: isLocal && role === "admin" ? undefined : deviceId,
+          ownerId: isLocalAdmin ? undefined : canonicalOwnerId,
+          ownerAliases: isLocalAdmin
+            ? undefined
+            : Array.from(new Set([deviceId, "default", "system"].filter(Boolean))),
           includeShared: true,
           isExternal: false,
           isStepUpAuthenticated: Boolean(req.authContext?.isStepUpAuthenticated),
@@ -2697,7 +3373,8 @@ export function createHttpApp(): express.Application {
       if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/remote/memory/:id"))) return;
 
       const { id } = req.params;
-      const deviceId = req.authContext.identityId;
+      const deviceId = req.authContext.deviceId || req.authContext.identityId;
+      const canonicalOwnerId = req.authContext.ownerId || req.authContext.identityId;
       const isLocal = req.authContext.authType === "operator";
 
       const {
@@ -2716,6 +3393,17 @@ export function createHttpApp(): express.Application {
       const existing = await memoryManager.getMemory(id);
       if (!existing) {
         return res.status(404).json({ error: "Memory not found." });
+      }
+      if (
+        existing.ownerId &&
+        existing.ownerId !== "default" &&
+        existing.ownerId !== "system" &&
+        existing.ownerId !== canonicalOwnerId &&
+        existing.ownerId !== deviceId
+      ) {
+        return res.status(403).json({
+          error: `UNAUTHORIZED_MEMORY_OWNER: Device is not authorized to update memory '${id}'.`,
+        });
       }
 
       const { isDlpClean } = await import("../memory/SharedMemoryManager.ts");
@@ -2747,9 +3435,13 @@ export function createHttpApp(): express.Application {
         reason: "Remote companion memory update",
         confidence: 0.85,
         source: isLocal ? "system_generated" : "user_explicit",
-        userId: deviceId,
+        userId: canonicalOwnerId,
         provenance: `device:${deviceId}`,
         sessionId: req.authContext.sessionId,
+        actorRole: req.authContext.role,
+        isStepUpAuthenticated: req.authContext.isStepUpAuthenticated,
+        originDeviceId: deviceId,
+        originAuthType: req.authContext.authType,
         expectedVersion: expectedVersion ?? clientVersion ?? existing.version,
       } as any);
 
@@ -2781,13 +3473,25 @@ export function createHttpApp(): express.Application {
       if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/remote/memory/:id"))) return;
 
       const { id } = req.params;
-      const deviceId = req.authContext.identityId;
+      const deviceId = req.authContext.deviceId || req.authContext.identityId;
+      const canonicalOwnerId = req.authContext.ownerId || req.authContext.identityId;
       const isLocal = req.authContext.authType === "operator";
 
       const { memoryManager } = await import("../memory/MemoryManager.ts");
       const existing = await memoryManager.getMemory(id);
       if (!existing) {
         return res.status(404).json({ error: "Memory not found." });
+      }
+      if (
+        existing.ownerId &&
+        existing.ownerId !== "default" &&
+        existing.ownerId !== "system" &&
+        existing.ownerId !== canonicalOwnerId &&
+        existing.ownerId !== deviceId
+      ) {
+        return res.status(403).json({
+          error: `UNAUTHORIZED_MEMORY_OWNER: Device is not authorized to delete memory '${id}'.`,
+        });
       }
 
       const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
@@ -2804,9 +3508,13 @@ export function createHttpApp(): express.Application {
         reason: `Remote companion memory deletion for ${id}`,
         confidence: 0.85,
         source: isLocal ? "system_generated" : "user_explicit",
-        userId: deviceId,
+        userId: canonicalOwnerId,
         provenance: `device:${deviceId}`,
         sessionId: req.authContext.sessionId,
+        actorRole: req.authContext.role,
+        isStepUpAuthenticated: req.authContext.isStepUpAuthenticated,
+        originDeviceId: deviceId,
+        originAuthType: req.authContext.authType,
         expectedVersion: req.body?.expectedVersion ?? existing.version,
       } as any);
 
@@ -2834,8 +3542,9 @@ export function createHttpApp(): express.Application {
       if (!assertWriteRoleAllowed(req, res)) return;
       if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/remote/memory/sync"))) return;
 
-      // Never trust client-supplied deviceId for actor attribution
-      const deviceId = req.authContext.identityId;
+      // Never trust client-supplied deviceId or ownerId for actor attribution
+      const deviceId = req.authContext.deviceId || req.authContext.identityId;
+      const canonicalOwnerId = req.authContext.ownerId || req.authContext.identityId;
       const isLocal = req.authContext.authType === "operator";
 
       const { mutations } = req.body || {};
@@ -2877,6 +3586,17 @@ export function createHttpApp(): express.Application {
         if ((action === "UPDATE" || action === "DELETE") && mut.memoryId) {
           const existing = await memoryManager.getMemory(mut.memoryId);
           if (existing) {
+            if (
+              existing.ownerId &&
+              existing.ownerId !== "default" &&
+              existing.ownerId !== "system" &&
+              existing.ownerId !== canonicalOwnerId &&
+              existing.ownerId !== deviceId
+            ) {
+              return res.status(403).json({
+                error: `UNAUTHORIZED_MEMORY_OWNER: Device is not authorized to mutate memory '${mut.memoryId}'.`,
+              });
+            }
             existingCategory = existing.category;
             if (expectedVersion === undefined) expectedVersion = existing.version;
           }
@@ -2888,15 +3608,20 @@ export function createHttpApp(): express.Application {
             id: mut.memoryId,
             ...mutPayload,
             ...(existingCategory ? { category: existingCategory } : {}),
+            ...(action === "CREATE" ? { ownerId: canonicalOwnerId } : {}),
             deviceId,
             deviceType: isLocal ? "desktop" : "android",
           },
           reason: `Batch sync offline mutation (${action})`,
           confidence: 0.85,
           source: isLocal ? "system_generated" : "user_explicit",
-          userId: deviceId,
+          userId: canonicalOwnerId,
           provenance: `sync:${deviceId}`,
           sessionId: req.authContext.sessionId,
+          actorRole: req.authContext.role,
+          isStepUpAuthenticated: req.authContext.isStepUpAuthenticated,
+          originDeviceId: deviceId,
+          originAuthType: req.authContext.authType,
           expectedVersion,
         } as any);
         proposals.push(proposal.id);
@@ -7925,7 +8650,10 @@ export function createHttpApp(): express.Application {
         body.approved === true ||
         body.isStepUpAuthenticated === true ||
         body.autoApprove === true ||
-        body.bypassApproval === true
+        body.bypassApproval === true ||
+        body.ownerId !== undefined ||
+        body.actorId !== undefined ||
+        body.role !== undefined
       ) {
         const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
         securityAuditLogger.logEvent({
@@ -7938,23 +8666,47 @@ export function createHttpApp(): express.Application {
           },
           target: { resource: "/api/brain/learn" },
           decision: "BLOCK",
-          reason: "SPOOFED_TRUST_REJECTED: Client supplied privilege/approval flags in /api/brain/learn body.",
+          reason: "SPOOFED_TRUST_REJECTED: Client supplied privilege/identity/approval fields in /api/brain/learn body.",
           riskLevel: "HIGH",
         });
         res.status(403).json({
           ok: false,
-          error: "SPOOFED_TRUST_REJECTED: Approval and step-up trust flags must be authenticated server-side.",
+          error: "SPOOFED_TRUST_REJECTED: Approval, role, owner, and step-up trust fields must be authenticated server-side.",
         });
         return;
       }
 
-      const { utterance, category: requestedCategory, key: requestedKey, userId: requestedUserId } = body;
+      const {
+        utterance,
+        category: requestedCategory,
+        key: requestedKey,
+        userId: requestedUserId,
+        projectId: bodyProjectId,
+        projectName: bodyProjectName,
+        useActiveProject,
+        scope: requestedScope,
+      } = body;
       if (!utterance || typeof utterance !== "string") {
         res.status(400).json({ error: "Missing required string 'utterance'" });
         return;
       }
       if (requestedCategory !== undefined && !ALLOWED_BRAIN_CATEGORIES.has(String(requestedCategory))) {
         res.status(400).json({ ok: false, error: `Invalid category '${String(requestedCategory)}'.` });
+        return;
+      }
+
+      if (
+        typeof bodyProjectId === "string" &&
+        bodyProjectId.trim().length > 0 &&
+        typeof bodyProjectName === "string" &&
+        bodyProjectName.trim().length > 0 &&
+        bodyProjectId.trim().toLowerCase() !== bodyProjectName.trim().toLowerCase()
+      ) {
+        res.status(400).json({
+          ok: false,
+          errorCode: "INVALID_PROJECT_INPUT",
+          error: "Conflicting projectId and projectName supplied.",
+        });
         return;
       }
 
@@ -7976,6 +8728,49 @@ export function createHttpApp(): express.Application {
             error: "STEP_UP_REQUIRED: Cross-user brain mutation requires genuine step-up verification.",
           });
           return;
+        }
+      }
+
+      const requestedProject =
+        typeof bodyProjectId === "string" && bodyProjectId.trim().length > 0
+          ? bodyProjectId.trim()
+          : typeof bodyProjectName === "string" && bodyProjectName.trim().length > 0
+            ? bodyProjectName.trim()
+            : undefined;
+      const wantsProjectResolution = Boolean(
+        requestedProject || useActiveProject === true || requestedScope === "project",
+      );
+
+      let resolvedProjectId: string | undefined;
+      let resolvedProjectName: string | undefined;
+      if (wantsProjectResolution) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject,
+          ownerId: targetUserId,
+          actorRole: caller.authCtx.role,
+          isLocal: caller.authCtx.isLocal !== false,
+          allowActiveFallback: Boolean(useActiveProject === true || requestedScope === "project"),
+          requireActiveProject: Boolean(useActiveProject === true || requestedScope === "project"),
+        });
+        if (projScope.status === "rejected") {
+          const httpCode =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(httpCode).json({
+            ok: false,
+            errorCode: projScope.errorCode,
+            error: projScope.reason,
+          });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectId = projScope.projectId;
+          resolvedProjectName = projScope.projectName;
         }
       }
 
@@ -8002,11 +8797,195 @@ export function createHttpApp(): express.Application {
       const {
         learningSignalDetector,
         preferenceExtractor,
+        promptKnowledgeExtractor,
         mapCognitiveCategoryToCanonical,
         isSensitiveCognitiveRecord,
       } = await import("../brain/index.ts");
-      const detectedSignal = learningSignalDetector.detectSignal(utterance);
+      const learningIntent = learningSignalDetector.classifyLearningIntent(utterance);
+      const detectedSignal = learningIntent.signal;
       const extracted = detectedSignal ? preferenceExtractor.extractMemory(detectedSignal) : null;
+      const hasExplicitStructure =
+        requestedCategory !== undefined || (typeof requestedKey === "string" && requestedKey.trim().length > 0);
+
+      // Strict RAM-only temporary learning route (NEVER calls GoverningMemoryGate or disk)
+      if (body.temporaryOnly === true || learningIntent.intent === "temporary_learning") {
+        const { sessionContextManager } = await import("../companion/SessionContextManager.ts");
+        const requestedTtlMs =
+          typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs)
+            ? body.ttlMs
+            : learningIntent.ttlMs;
+        const temporaryItem = sessionContextManager.addTemporaryLearning({
+          sessionId: caller.authCtx.sessionId || `http_${caller.authCtx.identityId}`,
+          ownerId: targetUserId,
+          key:
+            typeof requestedKey === "string" && requestedKey.trim().length > 0
+              ? requestedKey.trim()
+              : extracted?.key,
+          category: String(requestedCategory || extracted?.category || "temporary_rule"),
+          content: extracted?.text || learningIntent.extractedStatement || utterance.trim(),
+          ttlMs: requestedTtlMs,
+          sourceUtterance: utterance.trim(),
+        });
+        return res.status(200).json({
+          ok: true,
+          status: "temporary_stored",
+          intent: "temporary_learning",
+          persistentWrite: false,
+          temporaryItem,
+          learningIntent,
+          ...(resolvedProjectId ? { projectId: resolvedProjectId, projectName: resolvedProjectName } : {}),
+          message: "Temporary session learning stored in RAM only.",
+        });
+      }
+
+      if (!hasExplicitStructure) {
+        if (learningIntent.intent === "learning_history") {
+          return res.status(200).json({
+            ok: true,
+            status: "read_only",
+            intent: "learning_history",
+            persistentWrite: false,
+            historyEndpoint: "/api/memories/lifecycle-history",
+            learningIntent,
+            message: "Read-only learning history requested; no memory write created.",
+          });
+        }
+        if (learningIntent.intent === "knowledge_rollback") {
+          const explicitMemoryId =
+            typeof body.memoryId === "string" && body.memoryId.trim().length > 0
+              ? body.memoryId.trim()
+              : undefined;
+          const explicitTargetVersion =
+            body.targetVersion !== undefined && body.targetVersion !== null
+              ? Number(body.targetVersion)
+              : undefined;
+          if (!explicitMemoryId) {
+            return res.status(200).json({
+              ok: true,
+              status: "deferred",
+              intent: "knowledge_rollback",
+              persistentWrite: false,
+              deferredToPhase: "14.5",
+              rollbackEndpoint: "/api/memories/:id/rollback",
+              versionsEndpoint: "/api/memories/:id/versions",
+              learningIntent,
+              message:
+                "Specify a memoryId (or use POST /api/memories/:id/rollback after inspecting /versions) to propose a governed rollback.",
+            });
+          }
+
+          const { memoryManager } = await import("../memory/MemoryManager.ts");
+          const { memoryStore } = await import("../memory/MemoryStore.ts");
+          const { MemoryLifecycleEngine } = await import("../memory/MemoryLifecycleEngine.ts");
+          const { memoryLifecycleHistory } = await import("../memory/MemoryLifecycleHistory.ts");
+          const { approvedMemoryPersistenceAdapter } = await import(
+            "../memory/ApprovedMemoryPersistenceAdapter.ts"
+          );
+          const activeStore =
+            (memoryManager as any)._store ||
+            (approvedMemoryPersistenceAdapter as any)?.store ||
+            memoryStore;
+          const engine = new MemoryLifecycleEngine(activeStore, memoryLifecycleHistory);
+          const rb = await engine.proposeRollback(explicitMemoryId, {
+            targetVersion: explicitTargetVersion,
+            expectedVersion:
+              body.expectedVersion !== undefined ? Number(body.expectedVersion) : undefined,
+            actorId: caller.isLocalAdmin ? undefined : caller.authCtx.identityId,
+            actorRole: caller.authCtx.role,
+            sessionId: caller.authCtx.sessionId,
+            projectId: resolvedProjectName,
+            reason: utterance.trim(),
+            isStepUpAuthenticated: caller.hasGenuineStepUp,
+          });
+          if (!rb.success) {
+            const errMsg = rb.error || "Rollback proposal failed.";
+            if (errMsg.includes("MEMORY_NOT_FOUND") || errMsg.includes("ROLLBACK_VERSION_NOT_FOUND")) {
+              return res.status(404).json({ ok: false, error: errMsg });
+            }
+            if (errMsg.includes("STALE_RECORD_CONFLICT")) {
+              return res.status(409).json({ ok: false, error: errMsg });
+            }
+            if (
+              errMsg.includes("UNAUTHORIZED_") ||
+              errMsg.includes("FORBIDDEN_ROLE") ||
+              errMsg.includes("PROJECT_SCOPE_CONFLICT")
+            ) {
+              return res.status(403).json({ ok: false, error: errMsg });
+            }
+            return res.status(422).json({ ok: false, error: errMsg });
+          }
+          return res.status(202).json({
+            ok: true,
+            status: "pending_approval",
+            intent: "knowledge_rollback",
+            action: "ROLLBACK",
+            persistentWrite: false,
+            requestId: rb.requestId,
+            memoryId: rb.memoryId,
+            fromVersion: rb.fromVersion,
+            targetVersion: rb.targetVersion,
+            comparison: rb.comparison,
+            learningIntent,
+            message: `Rollback proposal to v${rb.targetVersion} created. Awaiting human confirmation.`,
+          });
+        }
+        if (learningIntent.intent === "normal_chat" || learningIntent.intent === "task_instruction") {
+          return res.status(200).json({
+            ok: true,
+            status: "ignored",
+            intent: learningIntent.intent,
+            persistentWrite: false,
+            learningIntent,
+            message: "Normal chat or single-task instructions do not create memory proposals.",
+          });
+        }
+
+        const multiClauseCount = promptKnowledgeExtractor.splitAtomicStatements(utterance).length;
+        if (!detectedSignal || multiClauseCount > 1) {
+          const extractionResult = await promptKnowledgeExtractor.extractAndPropose({
+            utterance,
+            intent:
+              learningIntent.intent === "knowledge_update"
+                ? "knowledge_update"
+                : "persistent_learning",
+            extractedStatement: learningIntent.extractedStatement,
+            signal: detectedSignal,
+            ownerId: targetUserId,
+            projectId: resolvedProjectId,
+            projectName: resolvedProjectName,
+            sessionId: caller.authCtx.sessionId,
+            actorRole: caller.authCtx.role,
+            isStepUpAuthenticated: caller.hasGenuineStepUp,
+            sourceChannel: "rest_brain_learn",
+          });
+
+          if (extractionResult.proposedCount === 0) {
+            return res.status(422).json({
+              ok: false,
+              status: "validation_failed",
+              intent: learningIntent.intent,
+              rejectedCandidates: extractionResult.rejectedCandidates,
+              error: "VALIDATION_FAILED: No valid knowledge candidates could be proposed.",
+            });
+          }
+
+          return res.status(202).json({
+            ok: true,
+            status: "pending_approval",
+            intent: learningIntent.intent,
+            extractionMode: extractionResult.extractionMode,
+            requestId: extractionResult.requests[0].id,
+            requestIds: extractionResult.requests.map((r) => r.id),
+            proposalsCount: extractionResult.proposedCount,
+            proposals: extractionResult.proposals,
+            rejectedCandidates: extractionResult.rejectedCandidates,
+            comparisons: extractionResult.comparisons,
+            learningIntent,
+            ...(resolvedProjectId ? { projectId: resolvedProjectId, projectName: resolvedProjectName } : {}),
+            message: "Structured knowledge proposals queued. Awaiting operator confirmation.",
+          });
+        }
+      }
 
       const cogCategory = (requestedCategory || extracted?.category || "preference") as any;
       const cogKey =
@@ -8036,6 +9015,9 @@ export function createHttpApp(): express.Application {
           key: cogKey,
           text: extracted?.text || utterance.trim(),
           source: "user_explicit",
+          ...(resolvedProjectId
+            ? { projectId: resolvedProjectId, memoryScope: "project" as const }
+            : { memoryScope: "owner" as const }),
           cognitiveMeta: {
             category: cogCategory,
             key: cogKey,
@@ -8056,12 +9038,18 @@ export function createHttpApp(): express.Application {
         actorRole: caller.authCtx.role,
         provenance: "HttpGateway.POST /api/brain/learn",
         sessionId: caller.authCtx.sessionId,
+        ...(resolvedProjectId
+          ? { projectId: resolvedProjectId, memoryScope: "project" as const }
+          : { memoryScope: "owner" as const }),
         isStepUpAuthenticated: caller.hasGenuineStepUp,
       } as any);
 
       res.status(202).json({
         ok: true,
         status: "pending_approval",
+        intent: learningIntent.intent,
+        learningIntent,
+        ...(resolvedProjectId ? { projectId: resolvedProjectId, projectName: resolvedProjectName } : {}),
         requestId: proposal.id,
         message: "Brain learning proposal queued. Awaiting operator confirmation.",
       });
@@ -8076,6 +9064,40 @@ export function createHttpApp(): express.Application {
         return res.status(403).json({ ok: false, error: msg });
       }
       res.status(500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  // GET /api/brain/temporary-learnings — list non-expired RAM-only session learnings for active caller session
+  app.get("/api/brain/temporary-learnings", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
+      const { sessionContextManager } = await import("../companion/SessionContextManager.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const sid = caller.authCtx.sessionId || `http_${caller.authCtx.identityId}`;
+      const items = sessionContextManager.getTemporaryLearnings(sid, caller.authCtx.identityId);
+      const sanitized = outputDataFirewall.sanitizeResult(items, {
+        toolName: "GET /api/brain/temporary-learnings",
+        sessionId: caller.authCtx.sessionId,
+        ipAddress: caller.authCtx.ipAddress,
+      }).sanitized;
+      res.status(200).json({ ok: true, temporaryLearnings: sanitized });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to list temporary learnings") });
+    }
+  });
+
+  // DELETE /api/brain/temporary-learnings — expire/clear active caller's RAM-only session learnings immediately
+  app.delete("/api/brain/temporary-learnings", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const caller = validateBrainCallerContext(req, res);
+      if (!caller) return;
+      const { sessionContextManager } = await import("../companion/SessionContextManager.ts");
+      const sid = caller.authCtx.sessionId || `http_${caller.authCtx.identityId}`;
+      const clearedCount = sessionContextManager.clearTemporaryLearnings(sid, caller.authCtx.identityId);
+      res.status(200).json({ ok: true, clearedCount, persistentWrite: false });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to clear temporary learnings") });
     }
   });
 

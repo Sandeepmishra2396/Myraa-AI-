@@ -28,6 +28,18 @@ import type { EnhancedMemory, MemoryVerificationStatus } from "./MemoryTypes.ts"
 import { MemoryStore, memoryStore } from "./MemoryStore.ts";
 import { MemoryLifecycleHistory, memoryLifecycleHistory } from "./MemoryLifecycleHistory.ts";
 import type { GoverningMemoryGate } from "../companion/GoverningMemoryGate.ts";
+import {
+  compareMemoryVersions,
+  findSnapshotByVersion,
+  getLatestPreviousSnapshot,
+  listMemoryVersions,
+  verifyMemorySnapshotIntegrity,
+  type MemoryVersionComparison,
+  type MemoryVersionSummaryEntry,
+} from "./MemoryVersioning.ts";
+
+const SENSITIVE_LIFECYCLE_CATEGORIES = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+const READ_ONLY_LIFECYCLE_ROLES = new Set(["guest", "read_only"]);
 
 // ---------------------------------------------------------------------------
 // Lifecycle transition definitions
@@ -40,7 +52,8 @@ export type LifecycleAction =
   | "RESTORE"
   | "ARCHIVE"
   | "MARK_CONTRADICTED"
-  | "DELETE";
+  | "DELETE"
+  | "ROLLBACK";
 
 /** Valid state transitions: fromStatus → Set of allowed toStatuses */
 const VALID_TRANSITIONS: Partial<Record<string, Set<string>>> = {
@@ -72,6 +85,10 @@ export interface LifecycleOperationResult {
   requestId?: string;
   /** ID of the written lifecycle history event (when committed). */
   lifecycleEventId?: string;
+  /** Phase 14.5 rollback metadata when proposing ROLLBACK. */
+  fromVersion?: number;
+  targetVersion?: number;
+  comparison?: MemoryVersionComparison;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +621,204 @@ export class MemoryLifecycleEngine {
   }
 
   /**
+   * List bounded version snapshots and current version for an authorized owner/project.
+   */
+  async getVersionHistory(
+    id: string,
+    opts: {
+      actorId?: string;
+      actorRole?: string;
+      projectId?: string;
+      isStepUpAuthenticated?: boolean;
+    } = {},
+  ): Promise<{ memoryId: string; currentVersion: number; versions: MemoryVersionSummaryEntry[] }> {
+    const memory = await this._getMemory(id);
+    if (!memory) {
+      throw new Error(`MEMORY_NOT_FOUND: Memory '${id}' not found.`);
+    }
+    this._assertAccess(memory, opts, true);
+    return {
+      memoryId: id,
+      currentVersion: memory.version ?? 1,
+      versions: listMemoryVersions(memory),
+    };
+  }
+
+  /**
+   * Compare two versions (defaults to latest previous snapshot vs current) with integrity check.
+   */
+  async compareVersions(
+    id: string,
+    opts: {
+      fromVersion?: number;
+      toVersion?: number;
+      actorId?: string;
+      actorRole?: string;
+      projectId?: string;
+      isStepUpAuthenticated?: boolean;
+    } = {},
+  ): Promise<MemoryVersionComparison> {
+    const memory = await this._getMemory(id);
+    if (!memory) {
+      throw new Error(`MEMORY_NOT_FOUND: Memory '${id}' not found.`);
+    }
+    this._assertAccess(memory, opts, true);
+    return compareMemoryVersions(memory, {
+      fromVersion: opts.fromVersion,
+      toVersion: opts.toVersion,
+    });
+  }
+
+  /**
+   * Phase 14.5 — Propose a governed rollback to an immutable previous-content snapshot.
+   * Never writes directly to MemoryStore; routes exclusively through GoverningMemoryGate
+   * with expectedVersion locking and mandatory human approval.
+   */
+  async proposeRollback(
+    id: string,
+    opts: {
+      targetVersion?: number;
+      expectedVersion?: number;
+      actorId?: string;
+      actorRole?: string;
+      sessionId?: string;
+      projectId?: string;
+      reason?: string;
+      isStepUpAuthenticated?: boolean;
+    } = {},
+  ): Promise<LifecycleOperationResult> {
+    const memory = await this._getMemory(id);
+    if (!memory) {
+      return {
+        success: false,
+        memoryId: id,
+        action: "ROLLBACK",
+        fromStatus: "unknown",
+        error: `MEMORY_NOT_FOUND: Memory '${id}' not found.`,
+      };
+    }
+
+    try {
+      if (opts.actorRole && READ_ONLY_LIFECYCLE_ROLES.has(opts.actorRole.toLowerCase())) {
+        throw new Error(
+          `FORBIDDEN_ROLE: Role '${opts.actorRole}' is not permitted to propose memory rollback.`,
+        );
+      }
+      this._assertAccess(memory, opts, false);
+
+      const currentVersion = memory.version ?? 1;
+      if (opts.expectedVersion !== undefined && opts.expectedVersion !== currentVersion) {
+        throw new Error(
+          `STALE_RECORD_CONFLICT: Memory '${id}' version mismatch for rollback. Expected ${opts.expectedVersion}, found ${currentVersion}.`,
+        );
+      }
+
+      const snapshot =
+        opts.targetVersion !== undefined
+          ? findSnapshotByVersion(memory, opts.targetVersion)
+          : getLatestPreviousSnapshot(memory);
+
+      if (!snapshot) {
+        throw new Error(
+          opts.targetVersion !== undefined
+            ? `ROLLBACK_VERSION_NOT_FOUND: Version snapshot v${opts.targetVersion} not found for memory '${id}'.`
+            : `ROLLBACK_VERSION_NOT_FOUND: Memory '${id}' has no previous version snapshot to rollback to.`,
+        );
+      }
+
+      if (!verifyMemorySnapshotIntegrity(snapshot)) {
+        throw new Error(
+          `SNAPSHOT_TAMPERED: Version snapshot v${snapshot.version} for memory '${id}' failed cryptographic integrity check.`,
+        );
+      }
+
+      const curSensitive =
+        SENSITIVE_LIFECYCLE_CATEGORIES.has(String(memory.category || "").toLowerCase()) ||
+        SENSITIVE_LIFECYCLE_CATEGORIES.has(String(memory.cognitiveMeta?.category || "").toLowerCase());
+      const snapSensitive =
+        SENSITIVE_LIFECYCLE_CATEGORIES.has(String(snapshot.category || "").toLowerCase()) ||
+        SENSITIVE_LIFECYCLE_CATEGORIES.has(String(snapshot.cognitiveMeta?.category || "").toLowerCase());
+      if (curSensitive && !snapSensitive) {
+        throw new Error(
+          `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot rollback sensitive category '${memory.category}' to '${snapshot.category}'.`,
+        );
+      }
+
+      if (memory.projectId && snapshot.projectId && memory.projectId !== snapshot.projectId) {
+        throw new Error(
+          `PROJECT_SCOPE_CONFLICT: Cannot rollback memory '${id}' across project boundary ('${memory.projectId}' vs '${snapshot.projectId}').`,
+        );
+      }
+
+      const comparison = compareMemoryVersions(memory, {
+        fromVersion: snapshot.version,
+        toVersion: currentVersion,
+      });
+
+      const gate = await this._getGate();
+      const req = await gate.requestWrite({
+        action: "ROLLBACK",
+        proposedMemory: {
+          id,
+          category: snapshot.category,
+          text: snapshot.text,
+          key: snapshot.key,
+          summary: snapshot.summary,
+          importance: snapshot.importance,
+          confidence: snapshot.confidence,
+          tags: snapshot.tags,
+          status: snapshot.status,
+          ...(memory.projectId ?? snapshot.projectId
+            ? { projectId: memory.projectId ?? snapshot.projectId }
+            : {}),
+          ...(memory.memoryScope ?? snapshot.memoryScope
+            ? { memoryScope: memory.memoryScope ?? snapshot.memoryScope }
+            : {}),
+          ...(snapshot.cognitiveMeta ? { cognitiveMeta: { ...snapshot.cognitiveMeta } } : {}),
+        },
+        rollbackMeta: {
+          targetVersion: snapshot.version,
+          fromVersion: currentVersion,
+          snapshotHash: snapshot.snapshotHash,
+        },
+        reason:
+          opts.reason ??
+          `MemoryLifecycleEngine.proposeRollback: revert '${id}' from v${currentVersion} to v${snapshot.version}.`,
+        confidence: 0.95,
+        source: "user_explicit",
+        userId: opts.actorId ?? memory.ownerId ?? "local_operator",
+        actorRole: opts.actorRole,
+        sessionId: opts.sessionId,
+        provenance: "MemoryLifecycleEngine.proposeRollback",
+        expectedVersion: currentVersion,
+        isStepUpAuthenticated: opts.isStepUpAuthenticated,
+      });
+
+      return {
+        success: true,
+        memoryId: id,
+        action: "ROLLBACK",
+        fromStatus: memory.status,
+        toStatus: snapshot.status,
+        applied: req.approved === true,
+        pendingApproval: req.approved !== true,
+        requestId: req.id,
+        fromVersion: currentVersion,
+        targetVersion: snapshot.version,
+        comparison,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        memoryId: id,
+        action: "ROLLBACK",
+        fromStatus: memory.status,
+        error: err?.message,
+      };
+    }
+  }
+
+  /**
    * Record a lifecycle history entry once a pending lifecycle proposal has been externally approved.
    * Safe for duplicate calls when `idempotencyKey` is provided.
    */
@@ -630,6 +845,46 @@ export class MemoryLifecycleEngine {
   }
 
   // ── Private helpers ───────────────────────────────────────────────────────
+
+  private _assertAccess(
+    memory: EnhancedMemory,
+    opts: { actorId?: string; projectId?: string; isStepUpAuthenticated?: boolean },
+    requireStepUpForSensitive: boolean,
+  ): void {
+    if (
+      memory.ownerId &&
+      memory.ownerId !== "default" &&
+      memory.ownerId !== "system" &&
+      opts.actorId &&
+      opts.actorId !== memory.ownerId
+    ) {
+      throw new Error(
+        `UNAUTHORIZED_MEMORY_OWNER: Actor '${opts.actorId}' is not authorized to access memory '${memory.id}'.`,
+      );
+    }
+    if (opts.projectId && memory.projectId && memory.projectId !== opts.projectId) {
+      throw new Error(
+        `PROJECT_SCOPE_CONFLICT: Memory '${memory.id}' does not belong to project '${opts.projectId}'.`,
+      );
+    }
+    if (opts.projectId && !memory.projectId) {
+      throw new Error(
+        `PROJECT_SCOPE_CONFLICT: Unscoped memory '${memory.id}' is not scoped to project '${opts.projectId}'.`,
+      );
+    }
+    if (requireStepUpForSensitive) {
+      const cat = String(memory.category || "").toLowerCase();
+      const cogCat = String(memory.cognitiveMeta?.category || "").toLowerCase();
+      if (
+        (SENSITIVE_LIFECYCLE_CATEGORIES.has(cat) || SENSITIVE_LIFECYCLE_CATEGORIES.has(cogCat)) &&
+        !opts.isStepUpAuthenticated
+      ) {
+        throw new Error(
+          `STEP_UP_REQUIRED: Reading version history of sensitive memory '${memory.id}' requires step-up authentication.`,
+        );
+      }
+    }
+  }
 
   private async _getMemory(id: string): Promise<EnhancedMemory | undefined> {
     const all = await this._store.load();

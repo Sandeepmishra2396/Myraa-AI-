@@ -137,4 +137,12 @@ export type {
 } from "./KnowledgeGraphTypes.ts";
 
 // Phase 4 — Document RAG
-export { KnowledgeManager } from "./KnowledgeManager.ts";
+export { KnowledgeManager, knowledgeManager } from "./KnowledgeManager.ts";
+export {
+  DocumentLearningBridge,
+  documentLearningBridge,
+  type DocumentIngestionCommonOptions,
+  type DocumentLearningResult,
+  type DocumentSectionChunk,
+  type SupportedDocumentFileType,
+} from "./DocumentLearningBridge.ts";

@@ -289,10 +289,18 @@ export function matchesMemoryAccessScope(
   }
 
   if (effectiveOwner) {
+    const allowedOwners = new Set<string>([effectiveOwner]);
+    if (!isExternal && Array.isArray(opts.ownerAliases)) {
+      for (const alias of opts.ownerAliases) {
+        if (typeof alias === "string" && alias.trim()) {
+          allowedOwners.add(alias.trim());
+        }
+      }
+    }
     const memOwner = typeof memory.ownerId === "string" ? memory.ownerId.trim() : "";
     const allowShared = !isExternal && opts.includeShared !== false;
     if (memOwner) {
-      if (memOwner !== effectiveOwner) return false;
+      if (!allowedOwners.has(memOwner)) return false;
     } else if (!allowShared) {
       return false;
     }
@@ -306,10 +314,34 @@ export function matchesMemoryAccessScope(
   }
 
   if (opts.projectId) {
-    const memProj = typeof memory.projectId === "string" ? memory.projectId.trim().toLowerCase() : "";
-    if (memProj && memProj !== opts.projectId.trim().toLowerCase()) {
-      return false;
+    const allowedProjects = new Set<string>([opts.projectId.trim().toLowerCase()]);
+    if (Array.isArray(opts.projectAliases)) {
+      for (const alias of opts.projectAliases) {
+        if (typeof alias === "string" && alias.trim()) {
+          allowedProjects.add(alias.trim().toLowerCase());
+        }
+      }
     }
+    const memProj = typeof memory.projectId === "string" ? memory.projectId.trim().toLowerCase() : "";
+    if (memProj) {
+      if (!allowedProjects.has(memProj)) {
+        return false;
+      }
+    } else if (
+      opts.projectInclusionPolicy === "strict_project_only" ||
+      memory.memoryScope === "project"
+    ) {
+      return false;
+    } else if (opts.projectInclusionPolicy === "include_owner_global") {
+      // Unscoped non-project memories are only included for explicit owner-global policy
+      // when owner isolation holds (or shared local access is explicitly allowed above).
+      const memOwner = typeof memory.ownerId === "string" ? memory.ownerId.trim() : "";
+      if (!effectiveOwner && !memOwner && opts.includeShared === false) {
+        return false;
+      }
+    }
+  } else if (opts.projectInclusionPolicy === "strict_project_only") {
+    return false;
   }
 
   // Enforce device-scoped isolation when caller or memory specifies device scope
@@ -480,18 +512,26 @@ function computeUnifiedRelevance(params: {
   let projectRelevanceScore = 0;
   const targetProject = opts.projectId?.trim().toLowerCase();
   if (targetProject) {
+    const allowedProjects = new Set<string>([targetProject]);
+    if (Array.isArray(opts.projectAliases)) {
+      for (const alias of opts.projectAliases) {
+        if (typeof alias === "string" && alias.trim()) {
+          allowedProjects.add(alias.trim().toLowerCase());
+        }
+      }
+    }
     const memProj = memory.projectId?.trim().toLowerCase();
     const textLower = memory.text.normalize("NFKC").toLowerCase();
-    const tagMatch = (memory.tags || []).some((t) => t.trim().toLowerCase() === targetProject);
-    const entityMatch = (memory.entityRefs || []).some((e) => e.name.trim().toLowerCase() === targetProject);
-    if (memProj && memProj === targetProject) {
+    const tagMatch = (memory.tags || []).some((t) => allowedProjects.has(t.trim().toLowerCase()));
+    const entityMatch = (memory.entityRefs || []).some((e) => allowedProjects.has(e.name.trim().toLowerCase()));
+    if (memProj && allowedProjects.has(memProj)) {
       projectRelevanceScore = opts.projectConfidence === "inferred" ? 1.5 : 2.0;
     } else if (tagMatch || entityMatch || textLower.includes(targetProject)) {
       projectRelevanceScore = 1.25;
     } else if (opts.knownProjectNames && opts.knownProjectNames.length > 0) {
       const mentionsOtherProject = opts.knownProjectNames.some((other) => {
         const oLower = other.trim().toLowerCase();
-        return oLower && oLower !== targetProject && textLower.includes(oLower);
+        return oLower && !allowedProjects.has(oLower) && textLower.includes(oLower);
       });
       if (mentionsOtherProject) {
         projectRelevanceScore = -2.5;

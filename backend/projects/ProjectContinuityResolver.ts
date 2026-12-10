@@ -744,5 +744,252 @@ export class ProjectContinuityResolver {
   }
 }
 
+export interface AuthoritativeProjectScopeRequest {
+  requestedProject?: string;
+  ownerId?: string;
+  actorRole?: string;
+  isLocal?: boolean;
+  allowActiveFallback?: boolean;
+  requireActiveProject?: boolean;
+  projectStoreOverride?: ProjectStore;
+}
+
+export type AuthoritativeProjectScopeResult =
+  | { status: "none"; reason: string }
+  | {
+      status: "resolved";
+      projectId: string;
+      projectName: string;
+      project: ProjectContext;
+      source: "explicit" | "active";
+    }
+  | {
+      status: "rejected";
+      errorCode:
+        | "INVALID_PROJECT_INPUT"
+        | "PROJECT_NOT_FOUND"
+        | "PROJECT_AMBIGUOUS"
+        | "PROJECT_UNAUTHORIZED";
+      reason: string;
+    };
+
+function isCallerAuthorizedForProject(
+  project: ProjectContext,
+  ownerId: string | undefined,
+  isLocal: boolean,
+): boolean {
+  const cleanOwner = ownerId?.trim() || undefined;
+  const projOwner = typeof project.ownerId === "string" ? project.ownerId.trim() : "";
+  const allowedList = Array.isArray(project.authorizedOwnerIds)
+    ? project.authorizedOwnerIds.map((o) => String(o).trim()).filter(Boolean)
+    : [];
+
+  if (!isLocal && !cleanOwner) {
+    return false;
+  }
+
+  if (projOwner) {
+    if (!cleanOwner) return false;
+    return cleanOwner === projOwner || allowedList.includes(cleanOwner);
+  }
+
+  if (allowedList.length > 0) {
+    return Boolean(cleanOwner && allowedList.includes(cleanOwner));
+  }
+
+  return true;
+}
+
+/**
+ * Shared authoritative project-resolution helper for Brain Learning and Memory scope paths.
+ * Validates project existence and ownership against ProjectStore, rejects arbitrary or
+ * ambiguous project names, and handles missing/ambiguous active projects safely.
+ */
+export async function resolveAuthoritativeProjectScope(
+  opts: AuthoritativeProjectScopeRequest = {},
+): Promise<AuthoritativeProjectScopeResult> {
+  const store = opts.projectStoreOverride ?? projectStore;
+  const isLocal = opts.isLocal !== false;
+  const cleanOwner = opts.ownerId?.trim() || undefined;
+
+  const storeData = await store.load();
+  const allProjects = Array.isArray(storeData.projects) ? storeData.projects : [];
+
+  const rawRequested = typeof opts.requestedProject === "string" ? opts.requestedProject.trim() : "";
+  if (rawRequested) {
+    if (
+      rawRequested.length > 200 ||
+      rawRequested.includes("\0") ||
+      rawRequested.includes("..") ||
+      /[\\/]/.test(rawRequested)
+    ) {
+      return {
+        status: "rejected",
+        errorCode: "INVALID_PROJECT_INPUT",
+        reason: "Project identifier contains invalid characters or path traversal sequences.",
+      };
+    }
+
+    const scan = contentSanitizer.scanForPromptInjection(rawRequested, {
+      source: "resolveAuthoritativeProjectScope",
+    });
+    if (scan.hasInjectionAttempt) {
+      return {
+        status: "rejected",
+        errorCode: "INVALID_PROJECT_INPUT",
+        reason: "Project identifier failed prompt-injection safety validation.",
+      };
+    }
+
+    const needle = rawRequested.toLowerCase();
+    const exactMatches = allProjects.filter(
+      (p) => p.id.trim().toLowerCase() === needle || p.name.trim().toLowerCase() === needle,
+    );
+
+    if (exactMatches.length === 1) {
+      const match = exactMatches[0];
+      if (!isCallerAuthorizedForProject(match, cleanOwner, isLocal)) {
+        return {
+          status: "rejected",
+          errorCode: "PROJECT_UNAUTHORIZED",
+          reason: `Caller is not authorized to access project '${match.name}'.`,
+        };
+      }
+      return {
+        status: "resolved",
+        projectId: match.id,
+        projectName: match.name,
+        project: match,
+        source: "explicit",
+      };
+    }
+
+    if (exactMatches.length > 1) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_AMBIGUOUS",
+        reason: `Multiple registered projects match '${rawRequested}'. Specify exact projectId.`,
+      };
+    }
+
+    const partialMatches = allProjects.filter(
+      (p) =>
+        p.id.trim().toLowerCase().includes(needle) ||
+        p.name.trim().toLowerCase().includes(needle),
+    );
+    if (partialMatches.length === 1) {
+      const match = partialMatches[0];
+      if (!isCallerAuthorizedForProject(match, cleanOwner, isLocal)) {
+        return {
+          status: "rejected",
+          errorCode: "PROJECT_UNAUTHORIZED",
+          reason: `Caller is not authorized to access project '${match.name}'.`,
+        };
+      }
+      return {
+        status: "resolved",
+        projectId: match.id,
+        projectName: match.name,
+        project: match,
+        source: "explicit",
+      };
+    }
+    if (partialMatches.length > 1) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_AMBIGUOUS",
+        reason: `Ambiguous project reference '${rawRequested}'. Multiple projects matched.`,
+      };
+    }
+
+    return {
+      status: "rejected",
+      errorCode: "PROJECT_NOT_FOUND",
+      reason: `Project '${rawRequested}' is not registered in ProjectStore.`,
+    };
+  }
+
+  if (opts.allowActiveFallback === false || !isLocal) {
+    if (opts.requireActiveProject) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_NOT_FOUND",
+        reason: "No explicit project specified and active fallback is not permitted.",
+      };
+    }
+    return { status: "none", reason: "No explicit project specified." };
+  }
+
+  const activeId = typeof storeData.activeProjectId === "string" ? storeData.activeProjectId.trim() : "";
+  if (activeId) {
+    const activeProject = allProjects.find((p) => p.id === activeId);
+    if (!activeProject) {
+      if (opts.requireActiveProject) {
+        return {
+          status: "rejected",
+          errorCode: "PROJECT_NOT_FOUND",
+          reason: `Active project '${activeId}' was not found in ProjectStore.`,
+        };
+      }
+      return { status: "none", reason: "Active project ID was not found in ProjectStore." };
+    }
+    if (!isCallerAuthorizedForProject(activeProject, cleanOwner, isLocal)) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_UNAUTHORIZED",
+        reason: `Caller is not authorized to access active project '${activeProject.name}'.`,
+      };
+    }
+    return {
+      status: "resolved",
+      projectId: activeProject.id,
+      projectName: activeProject.name,
+      project: activeProject,
+      source: "active",
+    };
+  }
+
+  if (allProjects.length === 1) {
+    const soleProject = allProjects[0];
+    if (!isCallerAuthorizedForProject(soleProject, cleanOwner, isLocal)) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_UNAUTHORIZED",
+        reason: `Caller is not authorized to access project '${soleProject.name}'.`,
+      };
+    }
+    return {
+      status: "resolved",
+      projectId: soleProject.id,
+      projectName: soleProject.name,
+      project: soleProject,
+      source: "active",
+    };
+  }
+
+  if (allProjects.length > 1) {
+    if (opts.requireActiveProject) {
+      return {
+        status: "rejected",
+        errorCode: "PROJECT_AMBIGUOUS",
+        reason: "Multiple projects exist with no activeProjectId set.",
+      };
+    }
+    return {
+      status: "none",
+      reason: "Active project is ambiguous (multiple projects exist without activeProjectId).",
+    };
+  }
+
+  if (opts.requireActiveProject) {
+    return {
+      status: "rejected",
+      errorCode: "PROJECT_NOT_FOUND",
+      reason: "No projects are registered in ProjectStore.",
+    };
+  }
+  return { status: "none", reason: "No registered projects available." };
+}
+
 /** Module-level singleton. */
 export const projectContinuityResolver = new ProjectContinuityResolver();

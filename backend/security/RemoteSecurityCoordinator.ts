@@ -558,6 +558,7 @@ export class RemoteSecurityCoordinator {
         id: did,
         name: userAgent?.includes("Android") ? "Android Companion" : "Paired Companion",
         deviceType: userAgent?.includes("Android") ? "mobile" : "browser",
+        ownerId: "local_operator",
         role: resolvedRole,
         roleExplicit: true,
         tokenHash: "",

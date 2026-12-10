@@ -10,4 +10,5 @@ export * from "./DeduplicationEngine.ts";
 export * from "./ContradictionResolver.ts";
 export * from "./CognitiveMemoryStore.ts";
 export * from "./AdaptivePromptSynthesizer.ts";
+export * from "./PromptKnowledgeExtractor.ts";
 export * from "./CognitiveLearningCoordinator.ts";

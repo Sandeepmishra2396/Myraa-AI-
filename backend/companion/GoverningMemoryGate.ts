@@ -51,6 +51,8 @@ import type {
   GovernanceProof,
   GovernanceProofPayload,
 } from "./GoverningMemoryTypes.ts";
+import { memoryQualityValidator } from "../memory/MemoryQualityValidator.ts";
+import { KNOWLEDGE_CATEGORIES } from "../memory/MemoryTypes.ts";
 
 // Module-private signing capability claimed once at module initialization (FINDING-AUD-02).
 // NEVER exported or exposed outside GoverningMemoryGate.
@@ -60,6 +62,49 @@ const MAX_PENDING_PROPOSALS = 500;
 const MAX_TERMINAL_HISTORY = 500;
 const SENSITIVE_CATEGORIES = new Set(["identity", "credentials", "behavior", "command_pattern"]);
 const READ_ONLY_ROLES = new Set(["guest", "read_only"]);
+const ALLOWED_OPERATOR_EDIT_FIELDS = new Set([
+  "text",
+  "summary",
+  "key",
+  "category",
+  "knowledgeType",
+  "importance",
+  "confidence",
+  "confidenceScore",
+  "tags",
+  "structuredAttributes",
+  "expiresAt",
+  "cognitiveMeta",
+]);
+const IMMUTABLE_PROPOSAL_FIELDS = new Set([
+  "id",
+  "ownerId",
+  "userId",
+  "projectId",
+  "memoryScope",
+  "sessionId",
+  "deviceId",
+  "governanceReference",
+  "source",
+  "provenance",
+  "createdAt",
+  "version",
+  "verificationStatus",
+  "relationships",
+  "mergeSourceId",
+  "supersededBy",
+  "supersedes",
+]);
+const FORBIDDEN_EDIT_TRUST_FIELDS = new Set([
+  "approved",
+  "isStepUpAuthenticated",
+  "autoApprove",
+  "bypassApproval",
+  "actorId",
+  "role",
+  "payloadHash",
+  "oneTimeToken",
+]);
 
 export interface GoverningMemoryGateOptions {
   /** Path to durable encrypted queue file. Omit in isolated unit tests for RAM-only mode. */
@@ -413,10 +458,26 @@ export class GoverningMemoryGate {
       );
     }
 
-    // Strict session binding check when proposal was bound to a sessionId in the current boot/instance
+    // Strict session binding check when proposal was bound to a sessionId in the current boot/instance.
+    // Paired cross-device proposals submitted by a remote device may be reviewed/approved/rejected
+    // only by an authenticated desktop operator session sharing the exact canonical ownerId.
     const meta = this._requestMeta.get(request.id);
     const sameBoot = !meta?.originBootId || meta.originBootId === this._instanceBootId;
-    if (sameBoot && meta?.sessionId && context.sessionId !== meta.sessionId) {
+    const originAuthType = meta?.originAuthType || request.originAuthType;
+    const originDeviceId = meta?.originDeviceId || request.originDeviceId;
+    const isAuthorizedCrossDeviceOperator = Boolean(
+      originAuthType === "remote_device" &&
+        originDeviceId &&
+        context.isOperatorSession === true &&
+        request.userId &&
+        request.userId === context.actorId,
+    );
+    if (
+      sameBoot &&
+      meta?.sessionId &&
+      context.sessionId !== meta.sessionId &&
+      !isAuthorizedCrossDeviceOperator
+    ) {
       securityAuditLogger.logEvent({
         eventType: "TOOL_BLOCKED",
         actor: {
@@ -443,7 +504,7 @@ export class GoverningMemoryGate {
     action: MemoryWriteAction,
     proposedMemory: Partial<EnhancedMemory>,
   ): Promise<{ target?: EnhancedMemory; source?: EnhancedMemory }> {
-    if (!["UPDATE", "DELETE", "ARCHIVE", "MERGE"].includes(action)) {
+    if (!["UPDATE", "DELETE", "ARCHIVE", "MERGE", "ROLLBACK"].includes(action)) {
       return {};
     }
     const targetId = proposedMemory?.id;
@@ -485,7 +546,8 @@ export class GoverningMemoryGate {
       action === "UPDATE" ||
       action === "DELETE" ||
       action === "ARCHIVE" ||
-      action === "MERGE"
+      action === "MERGE" ||
+      action === "ROLLBACK"
     ) {
       const { target, source } = loaded ?? (await this._loadExistingTargetAndSource(action, proposedMemory));
       const existingCats = [
@@ -517,7 +579,23 @@ export class GoverningMemoryGate {
     if (!proposedMemory) return;
     const fieldsToInspect = [
       { name: "text", value: proposedMemory.text },
+      { name: "summary", value: proposedMemory.summary },
       { name: "key", value: proposedMemory.key },
+      { name: "confidenceBasis", value: proposedMemory.confidenceBasis },
+      {
+        name: "tags",
+        value: Array.isArray(proposedMemory.tags)
+          ? proposedMemory.tags.filter((t) => typeof t === "string").join(", ")
+          : undefined,
+      },
+      {
+        name: "structuredAttributes",
+        value:
+          proposedMemory.structuredAttributes &&
+          typeof proposedMemory.structuredAttributes === "object"
+            ? JSON.stringify(proposedMemory.structuredAttributes)
+            : undefined,
+      },
       { name: "cognitiveMeta.key", value: proposedMemory.cognitiveMeta?.key },
       { name: "cognitiveMeta.rawSignal", value: proposedMemory.cognitiveMeta?.rawSignal },
       {
@@ -572,6 +650,299 @@ export class GoverningMemoryGate {
     }
   }
 
+  private async _prepareOperatorEdit(
+    request: MemoryWriteRequest,
+    payloadOverride: Partial<EnhancedMemory>,
+    effectiveContext: MemoryApprovalContext,
+    loadedExisting: { target?: EnhancedMemory; source?: EnhancedMemory },
+  ): Promise<{ editedProposed: Partial<EnhancedMemory>; changedFields: string[] } | null> {
+    if (request.action !== "CREATE" && request.action !== "UPDATE") {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: effectiveContext.actorId,
+          role: effectiveContext.role,
+          ipAddress: effectiveContext.ipAddress || "127.0.0.1",
+          sessionId: effectiveContext.sessionId,
+        },
+        target: { resource: "memories.json" },
+        decision: "BLOCK",
+        reason: `EDIT_FORBIDDEN: Proposal editing is not permitted for action '${request.action}'.`,
+        riskLevel: "HIGH",
+        metadata: { requestId: request.id, action: request.action },
+      });
+      throw new Error(
+        `EDIT_FORBIDDEN: Proposal editing is only permitted for CREATE and UPDATE actions (received '${request.action}').`,
+      );
+    }
+
+    if (!payloadOverride || typeof payloadOverride !== "object" || Array.isArray(payloadOverride)) {
+      throw new Error("VALIDATION_FAILED: modifiedMemory must be a plain object.");
+    }
+
+    const base = (request.proposedMemory || {}) as Record<string, any>;
+    const sanitizedPatch: Record<string, any> = {};
+    const changedFields: string[] = [];
+
+    for (const key of Object.keys(payloadOverride)) {
+      const rawVal = (payloadOverride as Record<string, any>)[key];
+      if (rawVal === undefined) continue;
+
+      if (FORBIDDEN_EDIT_TRUST_FIELDS.has(key)) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: {
+            identityId: effectiveContext.actorId,
+            role: effectiveContext.role,
+            ipAddress: effectiveContext.ipAddress || "127.0.0.1",
+            sessionId: effectiveContext.sessionId,
+          },
+          target: { resource: "memories.json" },
+          decision: "BLOCK",
+          reason: `EDIT_FORBIDDEN: Client supplied forbidden trust/governance field '${key}' in modifiedMemory.`,
+          riskLevel: "CRITICAL",
+          metadata: { requestId: request.id, field: key },
+        });
+        throw new Error(
+          `EDIT_FORBIDDEN: Forbidden governance or trust field '${key}' cannot be modified by caller.`,
+        );
+      }
+
+      if (IMMUTABLE_PROPOSAL_FIELDS.has(key)) {
+        const existingVal =
+          key === "ownerId" && base[key] === undefined ? request.userId : base[key];
+        const same = JSON.stringify(rawVal) === JSON.stringify(existingVal);
+        if (!same) {
+          securityAuditLogger.logEvent({
+            eventType: "TOOL_BLOCKED",
+            actor: {
+              identityId: effectiveContext.actorId,
+              role: effectiveContext.role,
+              ipAddress: effectiveContext.ipAddress || "127.0.0.1",
+              sessionId: effectiveContext.sessionId,
+            },
+            target: { resource: "memories.json" },
+            decision: "BLOCK",
+            reason: `EDIT_FORBIDDEN: Operator attempted to modify immutable proposal field '${key}'.`,
+            riskLevel: "HIGH",
+            metadata: { requestId: request.id, field: key },
+          });
+          throw new Error(
+            `EDIT_FORBIDDEN: Immutable field '${key}' cannot be modified via proposal editing.`,
+          );
+        }
+        continue;
+      }
+
+      if (!ALLOWED_OPERATOR_EDIT_FIELDS.has(key)) {
+        throw new Error(`EDIT_FORBIDDEN: Field '${key}' is not an editable memory field.`);
+      }
+
+      if (key === "text") {
+        if (typeof rawVal !== "string" || rawVal.length > 8000) {
+          throw new Error("VALIDATION_FAILED: Edited memory text must be a string <= 8000 characters.");
+        }
+        const trimmed = rawVal.trim();
+        if (trimmed !== base.text) {
+          sanitizedPatch.text = trimmed;
+          changedFields.push("text");
+        }
+      } else if (key === "summary") {
+        if (rawVal === null) {
+          if (base.summary !== undefined) {
+            sanitizedPatch.summary = undefined;
+            changedFields.push("summary");
+          }
+        } else if (typeof rawVal !== "string" || rawVal.length > 1000) {
+          throw new Error("VALIDATION_FAILED: Edited summary must be a string <= 1000 characters.");
+        } else {
+          const trimmed = rawVal.trim();
+          const nextSummary = trimmed.length > 0 ? trimmed : undefined;
+          if (nextSummary !== base.summary) {
+            sanitizedPatch.summary = nextSummary;
+            changedFields.push("summary");
+          }
+        }
+      } else if (key === "key") {
+        if (typeof rawVal !== "string" || rawVal.length > 300) {
+          throw new Error("VALIDATION_FAILED: Edited key must be a string <= 300 characters.");
+        }
+        const trimmed = rawVal.trim();
+        if (trimmed.length === 0) {
+          throw new Error("VALIDATION_FAILED: Edited key must not be empty.");
+        }
+        if (trimmed !== base.key) {
+          sanitizedPatch.key = trimmed;
+          changedFields.push("key");
+        }
+      } else if (key === "category") {
+        if (typeof rawVal !== "string" || rawVal.trim().length === 0 || rawVal.trim().length > 64) {
+          throw new Error("VALIDATION_FAILED: Edited category must be a non-empty string <= 64 characters.");
+        }
+        const normalizedCat = rawVal.trim().toLowerCase();
+        if (normalizedCat !== String(base.category || "").toLowerCase()) {
+          sanitizedPatch.category = normalizedCat;
+          changedFields.push("category");
+        }
+      } else if (key === "knowledgeType") {
+        if (typeof rawVal !== "string" || !(KNOWLEDGE_CATEGORIES as readonly string[]).includes(rawVal)) {
+          throw new Error(`VALIDATION_FAILED: Invalid knowledgeType '${String(rawVal)}'.`);
+        }
+        if (rawVal !== base.knowledgeType) {
+          sanitizedPatch.knowledgeType = rawVal;
+          changedFields.push("knowledgeType");
+        }
+      } else if (key === "importance" || key === "confidence") {
+        if (rawVal !== "low" && rawVal !== "medium" && rawVal !== "high") {
+          throw new Error(`VALIDATION_FAILED: Edited ${key} must be 'low', 'medium', or 'high'.`);
+        }
+        if (rawVal !== base[key]) {
+          sanitizedPatch[key] = rawVal;
+          changedFields.push(key);
+        }
+      } else if (key === "confidenceScore") {
+        if (typeof rawVal !== "number" || !Number.isFinite(rawVal) || rawVal < 0 || rawVal > 1) {
+          throw new Error("VALIDATION_FAILED: Edited confidenceScore must be a finite number between 0 and 1.");
+        }
+        if (rawVal !== base.confidenceScore) {
+          sanitizedPatch.confidenceScore = rawVal;
+          changedFields.push("confidenceScore");
+        }
+      } else if (key === "tags") {
+        if (!Array.isArray(rawVal) || rawVal.length > 32) {
+          throw new Error("VALIDATION_FAILED: Edited tags must be an array of at most 32 strings.");
+        }
+        const normalizedTags: string[] = [];
+        for (const item of rawVal) {
+          if (typeof item !== "string") {
+            throw new Error("VALIDATION_FAILED: Every tag must be a string.");
+          }
+          const t = item.trim();
+          if (t.length > 0 && t.length <= 80 && !normalizedTags.includes(t)) {
+            normalizedTags.push(t);
+          }
+        }
+        if (JSON.stringify(normalizedTags) !== JSON.stringify(base.tags || [])) {
+          sanitizedPatch.tags = normalizedTags;
+          changedFields.push("tags");
+        }
+      } else if (key === "structuredAttributes") {
+        if (rawVal !== null && (typeof rawVal !== "object" || Array.isArray(rawVal))) {
+          throw new Error("VALIDATION_FAILED: structuredAttributes must be a plain object.");
+        }
+        if (JSON.stringify(rawVal) !== JSON.stringify(base.structuredAttributes)) {
+          sanitizedPatch.structuredAttributes = rawVal === null ? undefined : rawVal;
+          changedFields.push("structuredAttributes");
+        }
+      } else if (key === "expiresAt") {
+        if (rawVal !== null && (typeof rawVal !== "string" || Number.isNaN(new Date(rawVal).getTime()))) {
+          throw new Error("VALIDATION_FAILED: expiresAt must be a valid ISO8601 timestamp.");
+        }
+        if (rawVal !== base.expiresAt) {
+          sanitizedPatch.expiresAt = rawVal === null ? undefined : rawVal;
+          changedFields.push("expiresAt");
+        }
+      } else if (key === "cognitiveMeta") {
+        if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) {
+          throw new Error("VALIDATION_FAILED: cognitiveMeta must be a plain object.");
+        }
+        const mergedMeta = { ...(base.cognitiveMeta || {}), ...rawVal };
+        if (JSON.stringify(mergedMeta) !== JSON.stringify(base.cognitiveMeta)) {
+          sanitizedPatch.cognitiveMeta = mergedMeta;
+          changedFields.push("cognitiveMeta");
+        }
+      }
+    }
+
+    if (changedFields.length === 0) {
+      return null;
+    }
+
+    // Enforce sensitive-category downgrade protection across existing target, source, and pre-edit proposal
+    const existingSensitiveCat = [
+      loadedExisting.target?.category ? String(loadedExisting.target.category).toLowerCase() : undefined,
+      loadedExisting.target?.cognitiveMeta?.category
+        ? String(loadedExisting.target.cognitiveMeta.category).toLowerCase()
+        : undefined,
+      loadedExisting.source?.category ? String(loadedExisting.source.category).toLowerCase() : undefined,
+      loadedExisting.source?.cognitiveMeta?.category
+        ? String(loadedExisting.source.cognitiveMeta.category).toLowerCase()
+        : undefined,
+      base.category ? String(base.category).toLowerCase() : undefined,
+      base.cognitiveMeta?.category ? String(base.cognitiveMeta.category).toLowerCase() : undefined,
+    ].find((c) => Boolean(c && SENSITIVE_CATEGORIES.has(c)));
+
+    const nextCategory = sanitizedPatch.category
+      ? String(sanitizedPatch.category).toLowerCase()
+      : undefined;
+    const nextCogCategory = sanitizedPatch.cognitiveMeta?.category
+      ? String(sanitizedPatch.cognitiveMeta.category).toLowerCase()
+      : undefined;
+
+    if (
+      existingSensitiveCat &&
+      ((nextCategory && !SENSITIVE_CATEGORIES.has(nextCategory)) ||
+        (nextCogCategory && !SENSITIVE_CATEGORIES.has(nextCogCategory)))
+    ) {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: effectiveContext.actorId,
+          role: effectiveContext.role,
+          ipAddress: effectiveContext.ipAddress || "127.0.0.1",
+          sessionId: effectiveContext.sessionId,
+        },
+        target: { resource: "memories.json" },
+        decision: "BLOCK",
+        reason: `CATEGORY_DOWNGRADE_FORBIDDEN: Rejected operator edit attempt to downgrade sensitive category '${existingSensitiveCat}'.`,
+        riskLevel: "CRITICAL",
+        metadata: { requestId: request.id, action: request.action },
+      });
+      throw new Error(
+        `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot downgrade sensitive category '${existingSensitiveCat}' via proposal edit.`,
+      );
+    }
+
+    const editedProposed: Partial<EnhancedMemory> = {
+      ...(request.proposedMemory || {}),
+      ...sanitizedPatch,
+    };
+
+    // Re-run full DLP secret screening & prompt-injection detection on the edited payload
+    this._screenMemoryContent(
+      editedProposed,
+      effectiveContext.actorId,
+      effectiveContext.sessionId,
+      "operator_proposal_edit",
+    );
+
+    // Re-run MemoryQualityValidator on the edited payload
+    const validation = memoryQualityValidator.validateMemory(editedProposed);
+    if (!validation.valid) {
+      const errorMessages = validation.issues
+        .filter((i) => i.severity === "error")
+        .map((i) => i.message)
+        .join(" ");
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: effectiveContext.actorId,
+          role: effectiveContext.role,
+          ipAddress: effectiveContext.ipAddress || "127.0.0.1",
+          sessionId: effectiveContext.sessionId,
+        },
+        target: { resource: "memories.json" },
+        decision: "BLOCK",
+        reason: `VALIDATION_FAILED: Edited proposal rejected by MemoryQualityValidator.`,
+        riskLevel: "MEDIUM",
+        metadata: { requestId: request.id, changedFields },
+      });
+      throw new Error(`VALIDATION_FAILED: ${errorMessages || "Edited memory failed quality validation."}`);
+    }
+
+    return { editedProposed, changedFields };
+  }
+
   /**
    * Deterministic canonical serialization and SHA-256 hash generation for payloads.
    */
@@ -596,10 +967,14 @@ export class GoverningMemoryGate {
     userId?: string;
     provenance?: string;
     sessionId?: string;
+    originDeviceId?: string;
+    originAuthType?: "operator" | "remote_device";
     expectedVersion?: number;
     actorRole?: string;
     isStepUpAuthenticated?: boolean;
     idempotencyKey?: string;
+    dedupHint?: MemoryWriteRequest["dedupHint"];
+    rollbackMeta?: MemoryWriteRequest["rollbackMeta"];
   }): Promise<MemoryWriteRequest> {
     const userId = params.userId || "default";
     this._assertSystemActive(userId, "requestWrite");
@@ -622,8 +997,8 @@ export class GoverningMemoryGate {
     const resolvedCategory = await this._resolveEffectiveCategory(action, params.proposedMemory, loadedExisting);
 
     // Block explicit attempts to downgrade an existing sensitive target/source memory (including command_pattern)
-    // to a non-sensitive category during UPDATE or MERGE.
-    if (action === "UPDATE" || action === "MERGE") {
+    // to a non-sensitive category during UPDATE, MERGE, or ROLLBACK.
+    if (action === "UPDATE" || action === "MERGE" || action === "ROLLBACK") {
       const explicitProposedCat = params.proposedMemory.category
         ? String(params.proposedMemory.category).toLowerCase()
         : undefined;
@@ -659,6 +1034,59 @@ export class GoverningMemoryGate {
         });
         throw new Error(
           `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot downgrade sensitive category '${existingSensitiveCat}' to '${params.proposedMemory.category}'.`,
+        );
+      }
+    }
+
+    if (action === "ROLLBACK") {
+      const targetId = params.proposedMemory?.id;
+      const rbMeta = params.rollbackMeta;
+      if (!targetId || !rbMeta || typeof params.expectedVersion !== "number") {
+        throw new Error(
+          "VALIDATION_FAILED: ROLLBACK requires target proposedMemory.id, rollbackMeta, and expectedVersion.",
+        );
+      }
+      if (!loadedExisting.target) {
+        throw new Error(`MEMORY_NOT_FOUND: Target memory '${targetId}' not found for rollback.`);
+      }
+      const liveTarget = loadedExisting.target;
+      const liveVersion = liveTarget.version ?? 1;
+      if (liveVersion !== params.expectedVersion) {
+        throw new Error(
+          `STALE_RECORD_CONFLICT: Memory '${targetId}' version mismatch for rollback. Expected ${params.expectedVersion}, found ${liveVersion}.`,
+        );
+      }
+      const { findSnapshotByVersion, verifyMemorySnapshotIntegrity } = await import(
+        "../memory/MemoryVersioning.ts"
+      );
+      const snap = findSnapshotByVersion(liveTarget, rbMeta.targetVersion);
+      if (!snap) {
+        throw new Error(
+          `ROLLBACK_VERSION_NOT_FOUND: Version snapshot v${rbMeta.targetVersion} not found for memory '${targetId}'.`,
+        );
+      }
+      if (!verifyMemorySnapshotIntegrity(snap) || snap.snapshotHash !== rbMeta.snapshotHash) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: {
+            identityId: userId,
+            role: (params.actorRole as any) || "standard",
+            ipAddress: "127.0.0.1",
+            sessionId: params.sessionId,
+          },
+          target: { resource: "memories.json" },
+          decision: "BLOCK",
+          reason: `SNAPSHOT_TAMPERED: Snapshot integrity failed while proposing rollback for '${targetId}' v${rbMeta.targetVersion}.`,
+          riskLevel: "CRITICAL",
+          metadata: { memoryId: targetId, targetVersion: rbMeta.targetVersion },
+        });
+        throw new Error(
+          `SNAPSHOT_TAMPERED: Version snapshot v${rbMeta.targetVersion} for memory '${targetId}' failed integrity verification.`,
+        );
+      }
+      if (liveTarget.projectId && snap.projectId && liveTarget.projectId !== snap.projectId) {
+        throw new Error(
+          `PROJECT_SCOPE_CONFLICT: Cannot propose rollback across different projects ('${liveTarget.projectId}' vs '${snap.projectId}').`,
         );
       }
     }
@@ -780,7 +1208,11 @@ export class GoverningMemoryGate {
       confidenceBasis: resolvedConfidenceBasis,
       verificationStatus: resolvedVerificationStatus,
       ...(resolvedRelationships !== undefined ? { relationships: resolvedRelationships } : {}),
+      ...(params.originDeviceId ? { originDeviceId: params.originDeviceId } : {}),
+      ...(params.originAuthType ? { originAuthType: params.originAuthType } : {}),
       ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+      ...(params.dedupHint ? {} : {}),
+      ...(params.rollbackMeta ? { rollbackMeta: { ...params.rollbackMeta } } : {}),
       oneTimeToken,
       expiresAt,
     };
@@ -794,13 +1226,22 @@ export class GoverningMemoryGate {
       expectedVersion: params.expectedVersion,
       resolvedCategory,
       originBootId: this._instanceBootId,
+      ...(params.originDeviceId ? { originDeviceId: params.originDeviceId } : {}),
+      ...(params.originAuthType ? { originAuthType: params.originAuthType } : {}),
     };
 
-    // Phase 12.9 + Phase 13.7: Detect multilingual semantic duplicates or conflicts so
+    // Phase 12.9 + Phase 13.7 + Phase 14.3: Detect multilingual semantic duplicates or conflicts so
     // uncertain merges, consolidation proposals, and contradictions always route to human review.
     let requiresConflictOrMergeReview =
       action === "MERGE" ||
+      action === "ROLLBACK" ||
       (typeof params.provenance === "string" && params.provenance.startsWith("MemoryConsolidationEngine."));
+    if (params.dedupHint) {
+      request.dedupHint = { ...params.dedupHint };
+      if (params.dedupHint.requiresHumanReview) {
+        requiresConflictOrMergeReview = true;
+      }
+    }
     if ((action === "CREATE" || action === "UPDATE") && normalizedProposed.text) {
       try {
         const { findSimilarSemantic } = await import("../memory/MemoryDeduplicator.ts");
@@ -812,7 +1253,8 @@ export class GoverningMemoryGate {
         const dedup = await findSimilarSemantic(
           existingMemories,
           {
-            id: normalizedProposed.id,
+            // When updating an existing record without a caller dedupHint, allow comparing against target if CREATE; keep existing exclusion if UPDATE
+            id: action === "UPDATE" ? undefined : normalizedProposed.id,
             category: resolvedCategory || (normalizedProposed.category as string) || "fact",
             text: normalizedProposed.text,
             key: normalizedProposed.key,
@@ -836,10 +1278,10 @@ export class GoverningMemoryGate {
             match: dedup.match,
             matchedMemoryId: dedup.existing.id,
             similarityScore: Number(dedup.score.toFixed(4)),
-            requiresHumanReview: needsHuman,
-            reason: dedup.reason,
+            requiresHumanReview: needsHuman || Boolean(params.dedupHint?.requiresHumanReview),
+            reason: dedup.reason || params.dedupHint?.reason,
           };
-          if (needsHuman) {
+          if (needsHuman || params.dedupHint?.requiresHumanReview) {
             requiresConflictOrMergeReview = true;
           }
         }
@@ -1042,13 +1484,31 @@ export class GoverningMemoryGate {
       // FINDING-AUD-05: Strict context, RBAC, actor ownership, and session ownership checks
       const effectiveContext = this._assertActorCanMutate(request, context, "approve");
 
-      // SEC-P1-01 §7 + FINDING-AUD-07: Sensitive category step-up check
-      // Checks both proposed category AND live target record category on UPDATE/DELETE/ARCHIVE/MERGE.
+      // SEC-P1-01 §7 + FINDING-AUD-07 + Phase 14.4: Sensitive category step-up check
+      // Checks existing proposal, live target record, AND post-edit category BEFORE consuming token.
       const meta = this._requestMeta.get(requestId);
+      const loadedExisting = await this._loadExistingTargetAndSource(
+        request.action,
+        request.proposedMemory,
+      );
       const effectiveCategory =
-        (await this._resolveEffectiveCategory(request.action, request.proposedMemory)) ||
+        (await this._resolveEffectiveCategory(request.action, request.proposedMemory, loadedExisting)) ||
         meta?.resolvedCategory;
-      if (effectiveCategory && SENSITIVE_CATEGORIES.has(effectiveCategory)) {
+      const overrideCat =
+        payloadOverride && typeof payloadOverride === "object" && (payloadOverride as any).category
+          ? String((payloadOverride as any).category).toLowerCase()
+          : undefined;
+      const overrideCogCat =
+        payloadOverride &&
+        typeof payloadOverride === "object" &&
+        (payloadOverride as any).cognitiveMeta?.category
+          ? String((payloadOverride as any).cognitiveMeta.category).toLowerCase()
+          : undefined;
+      const requiresStepUp =
+        (effectiveCategory && SENSITIVE_CATEGORIES.has(effectiveCategory)) ||
+        (overrideCat && SENSITIVE_CATEGORIES.has(overrideCat)) ||
+        (overrideCogCat && SENSITIVE_CATEGORIES.has(overrideCogCat));
+      if (requiresStepUp) {
         if (!effectiveContext.isStepUpAuthenticated) {
           throw new Error("STEP_UP_REQUIRED: Sensitive memory category requires step-up authentication.");
         }
@@ -1080,33 +1540,10 @@ export class GoverningMemoryGate {
         throw new Error("PAYLOAD_TAMPERED: Invalid or mismatched approval token.");
       }
 
-      // SEC-P1-01 §5: Immediately invalidate token after successful comparison
-      request.oneTimeToken = "";
-
-      // Tamper resistance: check payload hash against override
-      if (payloadOverride) {
-        const overrideHash = this.computePayloadHash(payloadOverride);
-        if (overrideHash !== request.payloadHash) {
-          securityAuditLogger.logEvent({
-            eventType: "TOOL_BLOCKED",
-            actor: {
-              identityId: effectiveContext.actorId,
-              role: effectiveContext.role,
-              ipAddress: effectiveContext.ipAddress,
-              sessionId: effectiveContext.sessionId,
-            },
-            target: { resource: "memories.json" },
-            decision: "BLOCK",
-            reason: "MEMORY_WRITE_TAMPERED: Payload hash mismatch against override",
-            riskLevel: "HIGH",
-            metadata: { requestId, expected: request.payloadHash, actual: overrideHash },
-          });
-          throw new Error("PAYLOAD_TAMPERED: Payload hash mismatch. The proposed memory was modified after request.");
-        }
-      }
-
+      // Tamper resistance FIRST: always verify integrity of stored proposal BEFORE accepting edits
       const currentHash = this.computePayloadHash(request.proposedMemory);
       if (currentHash !== request.payloadHash) {
+        request.oneTimeToken = "";
         securityAuditLogger.logEvent({
           eventType: "TOOL_BLOCKED",
           actor: {
@@ -1124,7 +1561,117 @@ export class GoverningMemoryGate {
         throw new Error("PAYLOAD_TAMPERED: Proposed memory payload does not match canonical request hash.");
       }
 
-      // Mint GovernanceProof and persist through Tier 3 Approved Persistence
+      // Phase 14.4: Validate, sanitize, and re-verify authenticated operator edit (DLP, injection, quality, immutability)
+      // BEFORE invalidating oneTimeToken or mutating proposedMemory so validation failures fail closed cleanly.
+      let preparedEdit: { editedProposed: Partial<EnhancedMemory>; changedFields: string[] } | null = null;
+      if (payloadOverride !== undefined) {
+        preparedEdit = await this._prepareOperatorEdit(
+          request,
+          payloadOverride,
+          effectiveContext,
+          loadedExisting,
+        );
+      }
+
+      // SEC-P1-01 §5: Immediately invalidate token now that authorization, integrity, and edit validation passed
+      request.oneTimeToken = "";
+
+      if (preparedEdit) {
+        const previousHash = request.payloadHash;
+        const editedProposed = preparedEdit.editedProposed;
+        const newHash = this.computePayloadHash(editedProposed);
+
+        // Recompute duplicate/conflict analysis for edited content
+        if (editedProposed.text) {
+          try {
+            const { findSimilarSemantic } = await import("../memory/MemoryDeduplicator.ts");
+            const { memoryVectorIndex } = await import("../memory/MemoryVectorIndex.ts");
+            const { memoryStore } = await import("../memory/MemoryStore.ts");
+            const existingMemories = this._memoryManager
+              ? await this._memoryManager.load()
+              : await memoryStore.load();
+            const dedup = await findSimilarSemantic(
+              existingMemories,
+              {
+                id: request.action === "UPDATE" ? undefined : editedProposed.id,
+                category: String(editedProposed.category || effectiveCategory || "fact"),
+                text: editedProposed.text,
+                key: editedProposed.key,
+                ownerId: editedProposed.ownerId || request.userId,
+                projectId: editedProposed.projectId,
+                summary: editedProposed.summary,
+                knowledgeType: editedProposed.knowledgeType,
+                verificationStatus: editedProposed.verificationStatus,
+                source: request.source,
+                confidence: editedProposed.confidence,
+                confidenceScore: editedProposed.confidenceScore,
+                memoryScope: editedProposed.memoryScope,
+                sessionId: meta?.sessionId,
+                deviceId: editedProposed.deviceId,
+              },
+              { vectorIndex: memoryVectorIndex },
+            );
+            if (dedup.match !== "none" && dedup.existing) {
+              const needsHuman = dedup.match === "conflict" || dedup.match === "similar";
+              request.dedupHint = {
+                match: dedup.match,
+                matchedMemoryId: dedup.existing.id,
+                similarityScore: Number(dedup.score.toFixed(4)),
+                requiresHumanReview: needsHuman,
+                reason: dedup.reason,
+              };
+            } else {
+              delete request.dedupHint;
+            }
+          } catch {
+            // Dedup refresh is advisory — never block validated approval
+          }
+        }
+
+        request.editHistory = [
+          ...(Array.isArray(request.editHistory) ? request.editHistory : []),
+          {
+            editedAt: new Date().toISOString(),
+            editedBy: effectiveContext.actorId,
+            changedFields: preparedEdit.changedFields,
+            previousPayloadHash: previousHash,
+            newPayloadHash: newHash,
+          },
+        ];
+        request.proposedMemory = editedProposed;
+        request.payloadHash = newHash;
+        if (meta && editedProposed.category) {
+          meta.resolvedCategory = String(editedProposed.category).toLowerCase();
+        }
+        try {
+          this._persistQueue();
+        } catch {
+          /* persist best-effort before proof mint; terminal state persists after commit */
+        }
+
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_CONFIRMED",
+          actor: {
+            identityId: effectiveContext.actorId,
+            role: effectiveContext.role,
+            ipAddress: effectiveContext.ipAddress,
+            sessionId: effectiveContext.sessionId,
+          },
+          target: { resource: "memories.json" },
+          decision: "ALLOW",
+          reason: `MEMORY_PROPOSAL_EDITED: Authenticated operator edited pending proposal '${requestId}' prior to approval commit.`,
+          riskLevel: "LOW",
+          metadata: {
+            requestId,
+            changedFields: preparedEdit.changedFields,
+            previousPayloadHash: previousHash,
+            newPayloadHash: newHash,
+            action: request.action,
+          },
+        });
+      }
+
+      // Mint GovernanceProof and persist through Tier 3 Approved Persistence (bound to updated payloadHash)
       const proof = this._mintGovernanceProof(request);
       let saved: EnhancedMemory;
       try {
@@ -1189,6 +1736,11 @@ export class GoverningMemoryGate {
           memoryId: saved?.id,
           action: request.action,
           proofId: proof.payload.proofId,
+          requesterOwnerId: request.userId,
+          ...(meta?.originDeviceId || request.originDeviceId
+            ? { originDeviceId: meta?.originDeviceId || request.originDeviceId }
+            : {}),
+          ...(meta?.sessionId ? { requesterSessionId: meta.sessionId } : {}),
         },
       });
 
@@ -1272,7 +1824,15 @@ export class GoverningMemoryGate {
           ? `MEMORY_WRITE_CANCELLED: ${reason}`
           : `MEMORY_WRITE_REJECTED: ${reason}`,
       riskLevel: "LOW",
-      metadata: { requestId, reason, status: targetStatus },
+      metadata: {
+        requestId,
+        reason,
+        status: targetStatus,
+        requesterOwnerId: request.userId,
+        ...(this._requestMeta.get(requestId)?.originDeviceId || request.originDeviceId
+          ? { originDeviceId: this._requestMeta.get(requestId)?.originDeviceId || request.originDeviceId }
+          : {}),
+      },
     });
 
     return true;

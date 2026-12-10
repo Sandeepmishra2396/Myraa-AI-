@@ -85,6 +85,8 @@ const SENSITIVE_BROADCAST_CATEGORIES = new Set(["identity", "credentials", "beha
 
 export interface WsBroadcastRecipientContext {
   identityId?: string;
+  ownerId?: string;
+  ownerAliases?: string[];
   role?: string;
   isLocal?: boolean;
   isStepUpAuthenticated?: boolean;
@@ -185,11 +187,16 @@ export function filterMemoriesForWsBroadcast<T extends Partial<EnhancedMemory>>(
 
     // 2. Ownership boundary check
     const ownerId = (mem as any).ownerId as string | undefined;
+    const ownerAliasMatch = Boolean(
+      (recipient.ownerId && ownerId === recipient.ownerId) ||
+        (Array.isArray(recipient.ownerAliases) && ownerId && recipient.ownerAliases.includes(ownerId)),
+    );
     if (
       ownerId &&
       ownerId !== "default" &&
       ownerId !== "system" &&
       ownerId !== recipient.identityId &&
+      !ownerAliasMatch &&
       !isLocalAdmin
     ) {
       continue;
@@ -441,10 +448,20 @@ export class SharedMemoryManager {
     // 2. Notify remote session manager with strict per-client ownership/category/DLP filtering
     try {
       const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
+      const { remoteStore } = await import("../remote/RemoteStore.ts");
       const sessions = remoteSessionManager.getActiveSessions();
       for (const s of sessions) {
         const client = remoteSessionManager.getClientForDevice(s.deviceId);
         if (!client || !client.ws || client.ws.readyState !== 1) continue;
+
+        const storedDev = await remoteStore.getDevice(s.deviceId).catch(() => undefined);
+        const isStandalone =
+          s.deviceId.startsWith("mob_standalone_") ||
+          s.deviceId.startsWith("myraa_standalone_") ||
+          s.deviceId.startsWith("mob_");
+        const resolvedDevOwner = isStandalone
+          ? s.deviceId
+          : (storedDev?.ownerId || "local_operator");
 
         const isStepUp = Boolean(
           (s as any).isStepUpAuthenticated &&
@@ -452,6 +469,7 @@ export class SharedMemoryManager {
         );
         const clientSafeMemories = filterMemoriesForWsBroadcast(memories, {
           identityId: s.deviceId,
+          ownerId: resolvedDevOwner,
           role: (s as any).role || "standard",
           isLocal: Boolean((s as any).isLocal),
           isStepUpAuthenticated: isStepUp,

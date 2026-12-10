@@ -50,6 +50,7 @@ import * as MemoryPersistenceContext from "../../backend/memory/MemoryPersistenc
 import { MemoryStore, memoryStore } from "../../backend/memory/MemoryStore.ts";
 import { MemoryManager, memoryManager } from "../../backend/memory/MemoryManager.ts";
 import { SharedMemoryManager } from "../../backend/memory/SharedMemoryManager.ts";
+import { EmbeddingEngine } from "../../backend/knowledge/EmbeddingEngine.ts";
 import type { EnhancedMemory } from "../../backend/memory/MemoryTypes.ts";
 import { MemoryDashboard } from "../../frontend/components/MemoryDashboard.tsx";
 
@@ -319,12 +320,28 @@ describe("Phase 13.11 — Brain Integration E2E Acceptance & Cross-Surface Valid
       } as any,
     });
 
-    const res = await retriever.retrieveAndAssembleContext({
-      query: "Orion queue worker architecture",
-      ownerId: "user_alice",
-      projectName: "orion",
-      contextCharBudget: 2500,
-    });
+    const getModeSpy = vi
+      .spyOn(EmbeddingEngine.prototype, "getMode")
+      .mockReturnValue("deterministic_fallback");
+    const embedBatchSpy = vi
+      .spyOn(EmbeddingEngine.prototype, "embedBatch")
+      .mockImplementation(async function (this: EmbeddingEngine, texts: string[]) {
+        (this as any)._lastCallUsedFallback = true;
+        return texts.map((t) => this.generateDeterministicVector(t));
+      });
+
+    let res: Awaited<ReturnType<AdaptiveContextRetriever["retrieveAndAssembleContext"]>>;
+    try {
+      res = await retriever.retrieveAndAssembleContext({
+        query: "Orion queue worker architecture",
+        ownerId: "user_alice",
+        projectName: "orion",
+        contextCharBudget: 2500,
+      });
+    } finally {
+      getModeSpy.mockRestore();
+      embedBatchSpy.mockRestore();
+    }
 
     expect(res.diagnostics.usedFallback).toBe(true);
     expect(res.diagnostics.retrievalMode).toBe("deterministic_fallback");

@@ -44,8 +44,8 @@ interface PersistenceSession {
   readonly expiresAt: number;
 }
 
-const VALID_ACTIONS = new Set(["CREATE", "UPDATE", "ARCHIVE", "MERGE", "DELETE"]);
-const MUTATION_ACTIONS_REQUIRING_TARGET = new Set(["UPDATE", "ARCHIVE", "MERGE", "DELETE"]);
+const VALID_ACTIONS = new Set(["CREATE", "UPDATE", "ARCHIVE", "MERGE", "DELETE", "ROLLBACK"]);
+const MUTATION_ACTIONS_REQUIRING_TARGET = new Set(["UPDATE", "ARCHIVE", "MERGE", "DELETE", "ROLLBACK"]);
 const MAX_PROOF_TTL_MS = 65_000; // 60s nominal + 5s clock tolerance
 
 /**

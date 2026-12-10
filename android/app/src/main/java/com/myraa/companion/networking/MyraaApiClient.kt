@@ -337,7 +337,10 @@ class MyraaApiClient(
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i)
                     if (obj != null) {
-                        list.add(com.myraa.companion.capabilities.SharedMemoryItem.fromJson(obj))
+                        val parsed = com.myraa.companion.capabilities.SharedMemoryItem.fromJson(obj)
+                        if (parsed.isActiveCanonical()) {
+                            list.add(parsed)
+                        }
                     }
                 }
                 list
@@ -349,7 +352,8 @@ class MyraaApiClient(
     }
 
     /**
-     * Create a shared memory in Core.
+     * Create a shared memory proposal in Core.
+     * Aligns HTTP 202 { status: "pending_approval", requestId } with SharedMemoryItem.status = "pending_approval".
      */
     suspend fun createSharedMemory(
         host: String,
@@ -382,6 +386,22 @@ class MyraaApiClient(
                 if (!response.isSuccessful) return@withContext null
                 val str = response.body?.string() ?: return@withContext null
                 val obj = JSONObject(str)
+                val statusStr = obj.optString("status", "")
+                if (response.code == 202 || statusStr == "pending_approval") {
+                    val reqId = obj.optString("requestId", "")
+                    return@withContext com.myraa.companion.capabilities.SharedMemoryItem(
+                        id = reqId.ifBlank { "pending_remote" },
+                        category = category,
+                        text = text,
+                        key = key,
+                        importance = importance,
+                        confidence = confidence,
+                        source = "user_explicit",
+                        deviceType = "android",
+                        status = "pending_approval",
+                        requestId = reqId.ifBlank { null }
+                    )
+                }
                 com.myraa.companion.capabilities.SharedMemoryItem.fromJson(obj)
             }
         } catch (e: Exception) {

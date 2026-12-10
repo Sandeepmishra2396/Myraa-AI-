@@ -22,20 +22,34 @@ class SharedMemoryAdapter(
         private const val TAG = "SharedMemoryAdapter"
     }
 
-    // In-memory cache of latest server-synced memories
+    // In-memory cache of latest server-synced canonical active memories ONLY
     private val _cachedMemories = mutableListOf<SharedMemoryItem>()
+    // Separate queue/cache for unapproved pending_approval proposals (NEVER returned as active memories)
+    private val _pendingProposals = mutableListOf<SharedMemoryItem>()
 
     fun updateCache(memories: List<SharedMemoryItem>) {
+        val activeCanonical = memories.filter { it.isActiveCanonical() }
+        val pendingOnly = memories.filter { it.status == "pending_approval" }
         synchronized(_cachedMemories) {
             _cachedMemories.clear()
-            _cachedMemories.addAll(memories)
+            _cachedMemories.addAll(activeCanonical)
         }
-        Log.i(TAG, "Updated local memory cache: ${_cachedMemories.size} memories.")
+        synchronized(_pendingProposals) {
+            _pendingProposals.clear()
+            _pendingProposals.addAll(pendingOnly)
+        }
+        Log.i(TAG, "Updated local memory cache: ${activeCanonical.size} active memories, ${pendingOnly.size} pending proposals.")
     }
 
     fun getCachedMemories(): List<SharedMemoryItem> {
         synchronized(_cachedMemories) {
-            return _cachedMemories.toList()
+            return _cachedMemories.filter { it.isActiveCanonical() }
+        }
+    }
+
+    fun getPendingProposals(): List<SharedMemoryItem> {
+        synchronized(_pendingProposals) {
+            return _pendingProposals.toList()
         }
     }
 
@@ -49,19 +63,34 @@ class SharedMemoryAdapter(
 
         return try {
             when (action) {
-                "get" -> {
+                "pending" -> {
+                    synchronized(_pendingProposals) {
+                        AndroidCapabilityResult.success(
+                            SharedMemoryResult(
+                                success = true,
+                                action = "pending",
+                                status = "pending_approval",
+                                pendingApproval = _pendingProposals.isNotEmpty(),
+                                pendingProposals = _pendingProposals.toList()
+                            ).toJsonObject()
+                        )
+                    }
+                }
+
+                "get", "recall" -> {
                     val id = args.optString("id", "")
                     synchronized(_cachedMemories) {
+                        val activeList = _cachedMemories.filter { it.isActiveCanonical() }
                         if (id.isNotBlank()) {
-                            val match = _cachedMemories.find { it.id == id }
+                            val match = activeList.find { it.id == id }
                             if (match != null) {
                                 AndroidCapabilityResult.success(SharedMemoryResult(true, "get", memory = match).toJsonObject())
                             } else {
-                                AndroidCapabilityResult.failure("Memory '$id' not found in local cache.")
+                                AndroidCapabilityResult.failure("Memory '$id' not found in active local cache.")
                             }
                         } else {
                             AndroidCapabilityResult.success(
-                                SharedMemoryResult(true, "get", memories = _cachedMemories.toList()).toJsonObject()
+                                SharedMemoryResult(true, "get", memories = activeList).toJsonObject()
                             )
                         }
                     }
@@ -72,18 +101,20 @@ class SharedMemoryAdapter(
                     val category = args.optString("category", "").lowercase()
 
                     synchronized(_cachedMemories) {
-                        val filtered = _cachedMemories.filter { mem ->
-                            val matchesCat = category.isBlank() || mem.category.lowercase() == category
-                            val matchesQ = query.isBlank() || mem.text.lowercase().contains(query) || (mem.key?.lowercase()?.contains(query) == true)
-                            matchesCat && matchesQ
-                        }
+                        val filtered = _cachedMemories
+                            .filter { it.isActiveCanonical() }
+                            .filter { mem ->
+                                val matchesCat = category.isBlank() || mem.category.lowercase() == category
+                                val matchesQ = query.isBlank() || mem.text.lowercase().contains(query) || (mem.key?.lowercase()?.contains(query) == true)
+                                matchesCat && matchesQ
+                            }
                         AndroidCapabilityResult.success(
                             SharedMemoryResult(true, "search", memories = filtered).toJsonObject()
                         )
                     }
                 }
 
-                "create" -> {
+                "create", "remember" -> {
                     val category = args.optString("category", "fact")
                     val rawText = args.optString("text", "")
                     if (rawText.isBlank()) {
@@ -108,8 +139,10 @@ class SharedMemoryAdapter(
 
                     memoryQueue.enqueue(op)
 
-                    val tempItem = SharedMemoryItem(
-                        id = "temp_${UUID.randomUUID().toString().substring(0, 8)}",
+                    // Align with backend GoverningMemoryGate: unapproved creations remain
+                    // in pending_approval and MUST NOT be exposed in active _cachedMemories.
+                    val pendingItem = SharedMemoryItem(
+                        id = "pending_${UUID.randomUUID().toString().substring(0, 8)}",
                         category = category,
                         text = sanitizedText,
                         key = op.key,
@@ -122,19 +155,22 @@ class SharedMemoryAdapter(
                         createdAt = timestamp,
                         updatedAt = timestamp,
                         clientMutationId = mutationId,
-                        status = "active"
+                        status = "pending_approval"
                     )
 
-                    synchronized(_cachedMemories) {
-                        _cachedMemories.add(tempItem)
+                    synchronized(_pendingProposals) {
+                        _pendingProposals.add(pendingItem)
                     }
 
                     AndroidCapabilityResult.success(
                         SharedMemoryResult(
                             success = true,
                             action = "create",
-                            memory = tempItem,
-                            appliedCount = 1
+                            memory = pendingItem,
+                            appliedCount = 0,
+                            status = "pending_approval",
+                            pendingApproval = true,
+                            pendingProposals = listOf(pendingItem)
                         ).toJsonObject()
                     )
                 }
@@ -170,7 +206,9 @@ class SharedMemoryAdapter(
                         SharedMemoryResult(
                             success = true,
                             action = "update",
-                            appliedCount = 1
+                            appliedCount = 0,
+                            status = "pending_approval",
+                            pendingApproval = true
                         ).toJsonObject()
                     )
                 }
@@ -193,26 +231,28 @@ class SharedMemoryAdapter(
 
                     memoryQueue.enqueue(op)
 
-                    synchronized(_cachedMemories) {
-                        _cachedMemories.removeAll { it.id == id }
-                    }
-
                     AndroidCapabilityResult.success(
                         SharedMemoryResult(
                             success = true,
                             action = "delete",
-                            appliedCount = 1
+                            appliedCount = 0,
+                            status = "pending_approval",
+                            pendingApproval = true
                         ).toJsonObject()
                     )
                 }
 
                 "sync" -> {
                     val pending = memoryQueue.peekAll()
+                    val activeCount = synchronized(_cachedMemories) { _cachedMemories.count { it.isActiveCanonical() } }
+                    val pendingApprovalCount = synchronized(_pendingProposals) { _pendingProposals.size }
                     AndroidCapabilityResult.success(
                         JSONObject().apply {
                             put("success", true)
                             put("action", "sync")
                             put("pendingCount", pending.size)
+                            put("pendingApprovalCount", pendingApprovalCount)
+                            put("activeCount", activeCount)
                         }
                     )
                 }

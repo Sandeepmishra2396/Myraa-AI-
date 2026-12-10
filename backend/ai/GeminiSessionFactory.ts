@@ -313,11 +313,50 @@ governingMemoryGate.onApprovedCommit((saved, request) =>
 export interface LiveTurnBrainResult {
   processed: boolean;
   deduplicated: boolean;
-  learningAction: "created" | "reinforced" | "superseded" | "ignored" | "blocked";
+  learningAction:
+    | "created"
+    | "reinforced"
+    | "superseded"
+    | "proposed"
+    | "ignored"
+    | "blocked"
+    | "temporary_stored"
+    | "deferred"
+    | "read_only";
+  learningIntent?: import("../brain/CognitiveTypes.ts").LearningIntentType;
+  resolvedProjectId?: string;
+  resolvedProjectName?: string;
   turnContextCard: string;
   contextInjected: boolean;
   kgNodeCount: number;
   kgEdgeCount: number;
+}
+
+const _recentHandledLearningTurns = new Map<string, number>();
+
+function markHandledLearningTurn(sessionId: string, text: string, nowMs = Date.now()): void {
+  const key = `${sessionId}::${text.trim().toLowerCase()}`;
+  _recentHandledLearningTurns.set(key, nowMs);
+  if (_recentHandledLearningTurns.size > 256) {
+    for (const [k, ts] of _recentHandledLearningTurns.entries()) {
+      if (nowMs - ts > 60_000 || _recentHandledLearningTurns.size > 256) {
+        _recentHandledLearningTurns.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+function wasRecentlyHandledAsLearningTurn(sessionId: string, text: string, nowMs = Date.now()): boolean {
+  const key = `${sessionId}::${text.trim().toLowerCase()}`;
+  const ts = _recentHandledLearningTurns.get(key);
+  if (!ts) return false;
+  if (nowMs - ts > 60_000) {
+    _recentHandledLearningTurns.delete(key);
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -467,9 +506,41 @@ export async function processCompletedLiveUserTurn(params: {
     /* live continuity tracking is best-effort */
   }
 
-  // 2. Run CognitiveLearningCoordinator under strict server-bound actor context
-  //    (GoverningMemoryGate enforces human approval — AI never self-approves writes)
-  let learningAction: "created" | "reinforced" | "superseded" | "ignored" | "blocked" = "ignored";
+  // 2. Resolve authoritative project scope & run CognitiveLearningCoordinator
+  //    (GoverningMemoryGate enforces human approval — temporary learning uses RAM only)
+  let resolvedProjectId: string | undefined;
+  let resolvedProjectName: string | undefined;
+  try {
+    const { resolveAuthoritativeProjectScope } = await import("../projects/ProjectContinuityResolver.ts");
+    let scopeRes = await resolveAuthoritativeProjectScope({
+      requestedProject: activeProject,
+      ownerId: scope.ownerId,
+      actorRole: scope.role,
+      isLocal: scope.isLocal,
+      allowActiveFallback: !scope.isExternal,
+    });
+    // If OS window fusion supplied an unregistered window name, retry active ProjectStore fallback
+    if (scopeRes.status === "rejected" && scopeRes.errorCode === "PROJECT_NOT_FOUND" && activeProject) {
+      scopeRes = await resolveAuthoritativeProjectScope({
+        ownerId: scope.ownerId,
+        actorRole: scope.role,
+        isLocal: scope.isLocal,
+        allowActiveFallback: !scope.isExternal,
+      });
+    }
+    if (scopeRes.status === "resolved") {
+      resolvedProjectId = scopeRes.projectId;
+      resolvedProjectName = scopeRes.projectName;
+      activeProject = scopeRes.projectName;
+    } else if (scopeRes.status === "rejected") {
+      activeProject = undefined;
+    }
+  } catch {
+    /* authoritative project lookup best-effort */
+  }
+
+  let learningAction: LiveTurnBrainResult["learningAction"] = "ignored";
+  let learningIntent: LiveTurnBrainResult["learningIntent"];
   if (!scope.isExternal || scope.ownerId) {
     try {
       const { cognitiveLearningCoordinator } = await import("../brain/index.ts");
@@ -479,8 +550,23 @@ export async function processCompletedLiveUserTurn(params: {
         sessionId: effectiveSessionId,
         actorRole: scope.role,
         isStepUpAuthenticated: scope.isStepUpAuthenticated,
+        isExternal: scope.isExternal,
+        ...(resolvedProjectId ? { projectId: resolvedProjectId, projectName: resolvedProjectName } : {}),
       });
       learningAction = learnRes.action;
+      learningIntent = learnRes.intentClassification.intent;
+      if (learnRes.resolvedProjectId) resolvedProjectId = learnRes.resolvedProjectId;
+      if (learnRes.resolvedProjectName) resolvedProjectName = learnRes.resolvedProjectName;
+
+      if (
+        learnRes.action !== "ignored" ||
+        learnRes.intentClassification.isExplicitLearningRequest ||
+        learnRes.intentClassification.intent === "temporary_learning" ||
+        learnRes.intentClassification.intent === "learning_history" ||
+        learnRes.intentClassification.intent === "knowledge_rollback"
+      ) {
+        markHandledLearningTurn(effectiveSessionId, cleanText);
+      }
     } catch {
       // Blocked writes (e.g. readonly role, DLP rejection, prompt injection) stay failed-closed
       learningAction = "blocked";
@@ -496,10 +582,15 @@ export async function processCompletedLiveUserTurn(params: {
   let preRetrievedKg: { graphContextSummary: string; relevantNodeCount: number; relevantEdgeCount: number } | undefined;
   try {
     const { adaptiveContextRetriever } = await import("../companion/AdaptiveContextRetriever.ts");
+    const projectAliases =
+      resolvedProjectId && resolvedProjectName && resolvedProjectId !== resolvedProjectName
+        ? [resolvedProjectId]
+        : undefined;
     const adaptive = await adaptiveContextRetriever.retrieveAndAssembleContext({
       query: cleanText,
       sessionId: effectiveSessionId,
-      projectName: activeProject,
+      projectName: resolvedProjectName || activeProject,
+      projectAliases,
       ownerId: scope.ownerId,
       deviceId: scope.deviceId,
       isExternal: scope.isExternal,
@@ -710,6 +801,9 @@ export async function processCompletedLiveUserTurn(params: {
     processed: true,
     deduplicated: false,
     learningAction,
+    ...(learningIntent ? { learningIntent } : {}),
+    ...(resolvedProjectId ? { resolvedProjectId } : {}),
+    ...(resolvedProjectName ? { resolvedProjectName } : {}),
     turnContextCard,
     contextInjected,
     kgNodeCount,
@@ -3496,9 +3590,28 @@ export class GeminiSessionFactory {
             }
 
             // Fire asynchronous memory extraction + deduplication (Phase 2)
-            if (dialogueHistory.length >= 2) {
+            // Phase 14.2: Skip duplicate extraction when latest user turn was already handled as an
+            // explicit learning, temporary session-only, history, or rollback request.
+            const latestUserTurn = [...dialogueHistory].reverse().find((t) => t.role === "user");
+            const latestUserText = latestUserTurn?.text?.trim() || "";
+            const effectiveSid = callerScope.sessionId || sessionId;
+            const alreadyHandledLearning =
+              Boolean(latestUserText) && wasRecentlyHandledAsLearningTurn(effectiveSid, latestUserText);
+            if (dialogueHistory.length >= 2 && !alreadyHandledLearning) {
               (async () => {
                 try {
+                  if (latestUserText) {
+                    const { learningSignalDetector } = await import("../brain/index.ts");
+                    const cls = learningSignalDetector.classifyLearningIntent(latestUserText);
+                    if (
+                      cls.isExplicitLearningRequest ||
+                      cls.intent === "temporary_learning" ||
+                      cls.intent === "learning_history" ||
+                      cls.intent === "knowledge_rollback"
+                    ) {
+                      return;
+                    }
+                  }
                   const {
                     filterMemoriesForWsBroadcast,
                     resolveWsBroadcastRecipient,

@@ -25,6 +25,10 @@ import {
   encryptJsonEnvelope,
   parseEncryptedOrLegacyJson,
 } from "../security/EncryptedJsonStore.ts";
+import {
+  cloneVersionSnapshot,
+  MAX_VERSION_SNAPSHOTS,
+} from "./MemoryVersioning.ts";
 import type { Memory } from "./MemoryTypes.ts";
 import type {
   EnhancedMemory,
@@ -131,6 +135,24 @@ export function migrateRecord(raw: Memory): EnhancedMemory {
   }
   if (r.governanceReference) {
     record.governanceReference = { ...r.governanceReference };
+  }
+  if (Array.isArray(r.versionHistory) && r.versionHistory.length > 0) {
+    const validSnapshots = r.versionHistory
+      .filter(
+        (s) =>
+          s &&
+          typeof s === "object" &&
+          typeof s.version === "number" &&
+          typeof s.text === "string" &&
+          typeof s.snapshotHash === "string",
+      )
+      .map(cloneVersionSnapshot);
+    if (validSnapshots.length > 0) {
+      record.versionHistory =
+        validSnapshots.length > MAX_VERSION_SNAPSHOTS
+          ? validSnapshots.slice(validSnapshots.length - MAX_VERSION_SNAPSHOTS)
+          : validSnapshots;
+    }
   }
   return record;
 }

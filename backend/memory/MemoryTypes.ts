@@ -174,12 +174,21 @@ export type MemoryVerificationStatus =
 /** Access and governance boundary scope. */
 export type MemoryScope = "owner" | "project" | "session" | "device";
 
+/** Epistemic origin distinguishing direct user claims, AI inferences, project observations, and external verifications. */
+export type EpistemicOrigin =
+  | "user_stated"
+  | "ai_inferred"
+  | "externally_verified"
+  | "project_observed";
+
 /** Structured provenance for source tracking. */
 export interface MemorySourceProvenance {
   sourceType: string;
   reference?: string;
   evidence?: string;
   extractedAt?: string;
+  epistemicOrigin?: EpistemicOrigin;
+  contentHash?: string;
 }
 
 /** Explicit graph references and supersession relations. */
@@ -207,6 +216,43 @@ export interface MemoryGovernanceReference {
   approvedAt?: string;
   proofId?: string;
   policyApplied?: string;
+}
+
+/**
+ * Phase 14.5 — Bounded, immutable pre-mutation content snapshot stored on canonical EnhancedMemory.
+ * Preserves full content and metadata before an approved UPDATE/ARCHIVE/MERGE/ROLLBACK.
+ */
+export interface MemoryVersionSnapshot {
+  version: number;
+  capturedAt: string;
+  snapshotHash: string;
+  text: string;
+  category: MemoryCategory;
+  key?: string;
+  summary?: string;
+  importance: Importance;
+  confidence: Confidence;
+  confidenceScore?: number;
+  confidenceBasis?: string;
+  verificationStatus?: MemoryVerificationStatus;
+  knowledgeType?: KnowledgeCategory;
+  tags?: string[];
+  status: MemoryStatus;
+  expiresAt?: string;
+  projectId?: string;
+  memoryScope?: MemoryScope;
+  source: MemorySource;
+  sourceProvenance?: MemorySourceProvenance;
+  relationships?: MemoryRelationships;
+  structuredAttributes?: Record<string, unknown>;
+  entityRefs?: MemoryEntityReference[];
+  cognitiveMeta?: CognitiveMemoryMetadata;
+  updatedAt: string;
+  capturedReason?: string;
+  capturedBy?: string;
+  approvedBy?: string;
+  requestId?: string;
+  proofId?: string;
 }
 
 /**
@@ -360,6 +406,11 @@ export interface EnhancedMemory extends Memory {
   governanceReference?: MemoryGovernanceReference;
 
   /**
+   * Phase 14.5 — Bounded immutable pre-mutation content snapshots for version history & rollback.
+   */
+  versionHistory?: MemoryVersionSnapshot[];
+
+  /**
    * Phase 13.3 — Derived backend freshness metadata attached dynamically on read/API responses.
    * Never persisted on disk in memories.json.
    */
@@ -454,6 +505,9 @@ export interface SharedMemoryOperationResult {
 // Operation options
 // ---------------------------------------------------------------------------
 
+/** Policy controlling whether project-scoped retrieval permits unscoped owner-global memories. */
+export type ProjectInclusionPolicy = "strict_project_only" | "include_owner_global";
+
 /** Options for MemoryManager.searchMemories(). */
 export interface MemorySearchOptions {
   /** Free-text keyword or semantic search across text, key, category. */
@@ -474,6 +528,8 @@ export interface MemorySearchOptions {
   includeNeedsRevalidation?: boolean;
   /** Owner scope filter (authenticated caller identity). */
   ownerId?: string;
+  /** Optional alternate owner identifiers (e.g. paired deviceId / shared defaults) permitted in caller scope. */
+  ownerAliases?: string[];
   /** External / remote session indicator (disables unscoped default-owner fallback). */
   isExternal?: boolean;
   /** Whether unscoped memories (no ownerId) are visible to local callers. Default: true for local. */
@@ -482,6 +538,14 @@ export interface MemorySearchOptions {
   isStepUpAuthenticated?: boolean;
   /** Project scope filter (matches memory.projectId when present). */
   projectId?: string;
+  /** Optional alternate project identifiers (e.g., canonical project.id alongside project.name). */
+  projectAliases?: string[];
+  /**
+   * Phase 14.2 — Explicit project inclusion policy:
+   * - "strict_project_only": require memory.projectId to match projectId/projectAliases (excludes unscoped globals; fails closed if projectId absent).
+   * - "include_owner_global": include matching project memories plus owner-global non-project memories; excludes other projects.
+   */
+  projectInclusionPolicy?: ProjectInclusionPolicy;
   /** Semantic similarity weight for hybrid search (default: 6 online, 3.5 fallback). */
   semanticWeight?: number;
   /** Override minimum cosine similarity threshold for pure semantic recall. */

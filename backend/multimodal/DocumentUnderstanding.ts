@@ -19,6 +19,7 @@ import {
 } from "./MultimodalTypes.ts";
 import { PdfExtractor } from "../knowledge/PdfExtractor.ts";
 import { contentSanitizer } from "../security/ContentSanitizer.ts";
+import { isPathWithinWorkspace } from "../security/PermissionManager.ts";
 
 export class DocumentUnderstanding {
   private _workspaceRoot = process.cwd();
@@ -52,11 +53,8 @@ export class DocumentUnderstanding {
       ? path.resolve(targetPath)
       : path.resolve(this._workspaceRoot, targetPath);
 
-    // Ensure resolved path starts with workspace root (or scratch / allowed directory)
-    const normalizedRoot = path.normalize(this._workspaceRoot).toLowerCase();
-    const normalizedTarget = path.normalize(resolved).toLowerCase();
-
-    if (!normalizedTarget.startsWith(normalizedRoot)) {
+    // Ensure resolved path and its realpath stay strictly inside workspace boundary (blocks symlinks & traversal)
+    if (!isPathWithinWorkspace(resolved, this._workspaceRoot)) {
       throw new Error(`PATH_TRAVERSAL_BLOCKED: Access to path '${targetPath}' outside workspace is prohibited.`);
     }
 

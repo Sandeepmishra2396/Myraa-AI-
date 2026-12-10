@@ -1,6 +1,8 @@
 package com.myraa.companion
 
 import com.myraa.companion.capabilities.AndroidCapabilities
+import com.myraa.companion.capabilities.MemorySyncBatchResponse
+import com.myraa.companion.capabilities.SharedMemoryItem
 import com.myraa.companion.capabilities.StandaloneMobileAssistant
 import com.myraa.companion.networking.ConnectionStatus
 import com.myraa.companion.networking.MyraaApiClient
@@ -416,5 +418,36 @@ class StandaloneMobileLaunchUxTest {
                 isSystemHalted = false
             )
         )
+    }
+
+    @Test
+    fun testM_sharedMemoryModelsAlignWithPendingApprovalState() {
+        val pendingItem = SharedMemoryItem(
+            id = "req_pending_1",
+            category = "fact",
+            text = "Unapproved mobile memory",
+            status = "pending_approval",
+            requestId = "req_pending_1"
+        )
+        val activeItem = SharedMemoryItem(
+            id = "mem_active_1",
+            category = "preference",
+            text = "Approved mobile preference",
+            status = "active"
+        )
+        assertFalse(pendingItem.isActiveCanonical())
+        assertTrue(activeItem.isActiveCanonical())
+
+        val batchJson = org.json.JSONObject().apply {
+            put("status", "pending_approval")
+            put("queuedCount", 1)
+            put("requestIds", org.json.JSONArray().put("req_pending_1"))
+            put("memories", org.json.JSONArray().put(pendingItem.toJsonObject()))
+        }
+        val parsedBatch = MemorySyncBatchResponse.fromJson(batchJson)
+        assertTrue(parsedBatch.pendingApproval)
+        assertEquals("pending_approval", parsedBatch.status)
+        assertEquals(1, parsedBatch.queuedCount)
+        assertTrue("Pending approval items must never be treated as active canonical memories", parsedBatch.memories.isEmpty())
     }
 }

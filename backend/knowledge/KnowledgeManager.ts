@@ -543,6 +543,56 @@ export class KnowledgeManager {
     return this.store.deleteDocument(docId);
   }
 
+  /**
+   * Phase 14.6 — Extract knowledge candidates from a safe workspace file and route
+   * strictly through GoverningMemoryGate (human approval required before persistence).
+   */
+  async ingestFileToLearningProposals(
+    filePath: string,
+    opts: {
+      ownerId: string;
+      actorRole?: string;
+      sessionId?: string;
+      projectId?: string;
+      projectName?: string;
+      isStepUpAuthenticated?: boolean;
+      temporaryOnly?: boolean;
+      maxProposals?: number;
+      apiKey?: string;
+    },
+  ) {
+    const { documentLearningBridge } = await import("./DocumentLearningBridge.ts");
+    return documentLearningBridge.ingestFileToProposals({
+      filePath,
+      workspaceRoot: this.workspaceRoot,
+      ...opts,
+    });
+  }
+
+  /**
+   * Phase 14.6 — Safely fetch a public URL (SSRF-guarded) and propose governed knowledge entries.
+   */
+  async ingestUrlToLearningProposals(
+    url: string,
+    opts: {
+      ownerId: string;
+      actorRole?: string;
+      sessionId?: string;
+      projectId?: string;
+      projectName?: string;
+      isStepUpAuthenticated?: boolean;
+      temporaryOnly?: boolean;
+      maxProposals?: number;
+      apiKey?: string;
+    },
+  ) {
+    const { documentLearningBridge } = await import("./DocumentLearningBridge.ts");
+    return documentLearningBridge.ingestUrlToProposals({
+      url,
+      ...opts,
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Private Security Boundary Helper
   // ---------------------------------------------------------------------------
@@ -552,6 +602,9 @@ export class KnowledgeManager {
    * one of the explicitly allowed safe user folders.
    */
   private assertAllowedPath(targetPath: string): void {
+    if (!targetPath || typeof targetPath !== "string" || targetPath.includes("\0")) {
+      throw new Error("INVALID_PATH: Null byte or empty path detected.");
+    }
     const resolved = path.resolve(targetPath);
 
     // 1. Allowed if inside workspace

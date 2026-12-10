@@ -123,6 +123,41 @@ export interface CognitiveMemory {
 
   /** Authenticated owner identity ID when scoped per user/operator */
   ownerId?: string;
+
+  /** Authoritative project ID when scoped to a registered project */
+  projectId?: string;
+
+  /** Explicit scope hint ("owner" | "project" | "session" | "device") */
+  memoryScope?: "owner" | "project" | "session" | "device";
+}
+
+/**
+ * Phase 14.2 — Explicit Learning Intent Classes.
+ */
+export type LearningIntentType =
+  | "normal_chat"
+  | "task_instruction"
+  | "persistent_learning"
+  | "temporary_learning"
+  | "knowledge_update"
+  | "learning_history"
+  | "knowledge_rollback";
+
+/**
+ * Typed classification result produced by LearningSignalDetector.classifyLearningIntent().
+ */
+export interface LearningIntentClassification {
+  intent: LearningIntentType;
+  confidence: number;
+  isExplicitLearningRequest: boolean;
+  isTemporary: boolean;
+  ttlMs?: number;
+  quotedOrUntrustedSuppressed: boolean;
+  ambiguous: boolean;
+  matchedTriggers: string[];
+  signal: LearningSignal | null;
+  extractedStatement?: string;
+  reason: string;
 }
 
 /**

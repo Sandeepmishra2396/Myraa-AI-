@@ -43,7 +43,12 @@ import {
   _clearPersistenceContextForTesting,
 } from "./MemoryPersistenceContext.ts";
 import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
-import { MemoryLifecycleHistory, memoryLifecycleHistory } from "./MemoryLifecycleHistory.ts";
+import { memoryLifecycleHistory, MemoryLifecycleHistory } from "./MemoryLifecycleHistory.ts";
+import {
+  appendMemoryVersionSnapshot,
+  findSnapshotByVersion,
+  verifyMemorySnapshotIntegrity,
+} from "./MemoryVersioning.ts";
 import type { LifecycleAction } from "./MemoryLifecycleEngine.ts";
 import type { GovernanceProof } from "../companion/GoverningMemoryTypes.ts";
 import type { EnhancedMemory, MemoryStatus, MemorySource, MemoryCategory, Importance, Confidence } from "./MemoryTypes.ts";
@@ -322,6 +327,7 @@ export class ApprovedMemoryPersistenceAdapter {
           } = await this._applyMemoryMutation(
             request,
             all,
+            { approverActorId, proofId },
           );
 
           let intentIds: string[] = [];
@@ -474,6 +480,7 @@ export class ApprovedMemoryPersistenceAdapter {
   private async _applyMemoryMutation(
     request: MemoryWriteRequest,
     all: EnhancedMemory[],
+    auditMeta?: { approverActorId?: string; proofId?: string },
   ): Promise<{
     updatedList: EnhancedMemory[];
     resultMemory: EnhancedMemory;
@@ -482,6 +489,173 @@ export class ApprovedMemoryPersistenceAdapter {
     const proposed = request.proposedMemory;
     const action = request.action;
     const expectedVersion = (request as any).expectedVersion as number | undefined;
+    const snapshotAttribution = {
+      capturedReason: request.reason,
+      capturedBy: request.userId,
+      approvedBy: auditMeta?.approverActorId,
+      requestId: request.id,
+      proofId: auditMeta?.proofId,
+    };
+
+    // ROLLBACK path (Phase 14.5) — restores immutable content snapshot through governance & expectedVersion
+    if (action === "ROLLBACK" && proposed.id) {
+      const idx = all.findIndex((m) => m.id === proposed.id);
+      if (idx === -1) {
+        throw new Error(`MEMORY_NOT_FOUND: Target memory '${proposed.id}' not found for rollback.`);
+      }
+
+      const current = all[idx];
+      assertTargetOwnership(current, request);
+
+      const currentVersion = current.version ?? 1;
+      if (expectedVersion !== undefined && currentVersion !== expectedVersion) {
+        throw new Error(
+          `STALE_RECORD_CONFLICT: Memory '${proposed.id}' version mismatch for rollback. Expected ${expectedVersion}, found ${currentVersion}.`,
+        );
+      }
+
+      const targetVersion = request.rollbackMeta?.targetVersion;
+      if (typeof targetVersion !== "number" || !Number.isFinite(targetVersion)) {
+        throw new Error("VALIDATION_FAILED: ROLLBACK requires rollbackMeta.targetVersion.");
+      }
+
+      const targetSnap = findSnapshotByVersion(current, targetVersion);
+      if (!targetSnap) {
+        throw new Error(
+          `ROLLBACK_VERSION_NOT_FOUND: Version snapshot v${targetVersion} not found for memory '${proposed.id}'.`,
+        );
+      }
+
+      if (
+        !verifyMemorySnapshotIntegrity(targetSnap) ||
+        (request.rollbackMeta?.snapshotHash && request.rollbackMeta.snapshotHash !== targetSnap.snapshotHash)
+      ) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: { identityId: request.userId, role: "standard", ipAddress: "127.0.0.1" },
+          target: { resource: `memory:${current.id}` },
+          decision: "BLOCK",
+          reason: `SNAPSHOT_TAMPERED: Version snapshot v${targetVersion} integrity verification failed during rollback.`,
+          riskLevel: "CRITICAL",
+          metadata: { requestId: request.id, memoryId: current.id, targetVersion },
+        });
+        throw new Error(
+          `SNAPSHOT_TAMPERED: Version snapshot v${targetVersion} for memory '${proposed.id}' failed cryptographic integrity check.`,
+        );
+      }
+
+      if (
+        proposed.text !== targetSnap.text ||
+        String(proposed.category || "").toLowerCase() !== String(targetSnap.category || "").toLowerCase()
+      ) {
+        throw new Error(
+          `SNAPSHOT_MISMATCH: Rollback proposal payload does not match immutable snapshot v${targetVersion}.`,
+        );
+      }
+
+      const SENSITIVE_CATEGORIES_SET = new Set(["identity", "credentials", "behavior", "command_pattern"]);
+      const currentSensitive =
+        SENSITIVE_CATEGORIES_SET.has(String(current.category || "").toLowerCase()) ||
+        SENSITIVE_CATEGORIES_SET.has(String(current.cognitiveMeta?.category || "").toLowerCase());
+      const targetSensitive =
+        SENSITIVE_CATEGORIES_SET.has(String(targetSnap.category || "").toLowerCase()) ||
+        SENSITIVE_CATEGORIES_SET.has(String(targetSnap.cognitiveMeta?.category || "").toLowerCase());
+      if (currentSensitive && !targetSensitive) {
+        throw new Error(
+          `CATEGORY_DOWNGRADE_FORBIDDEN: Cannot rollback sensitive category '${current.category}' to non-sensitive '${targetSnap.category}'.`,
+        );
+      }
+
+      if (current.projectId && targetSnap.projectId && current.projectId !== targetSnap.projectId) {
+        throw new Error(
+          `PROJECT_SCOPE_CONFLICT: Cannot rollback memory '${current.id}' across differing project scopes.`,
+        );
+      }
+
+      const nextHistory = appendMemoryVersionSnapshot(
+        current.versionHistory,
+        current,
+        snapshotAttribution,
+      );
+      const nowIso = MemoryStore.now();
+      const rolledBack: EnhancedMemory = {
+        id: current.id,
+        createdAt: current.createdAt,
+        updatedAt: nowIso,
+        category: targetSnap.category,
+        text: targetSnap.text,
+        importance: targetSnap.importance,
+        confidence: targetSnap.confidence,
+        source: targetSnap.source,
+        status: targetSnap.status,
+        version: currentVersion + 1,
+        ...(current.ownerId ? { ownerId: current.ownerId } : {}),
+        ...(current.deviceId ? { deviceId: current.deviceId } : {}),
+        ...(current.deviceType ? { deviceType: current.deviceType } : {}),
+        ...(current.lastAccessedAt ? { lastAccessedAt: current.lastAccessedAt } : {}),
+        ...(current.projectId ?? targetSnap.projectId
+          ? { projectId: current.projectId ?? targetSnap.projectId }
+          : {}),
+        ...(current.memoryScope ?? targetSnap.memoryScope
+          ? { memoryScope: current.memoryScope ?? targetSnap.memoryScope }
+          : {}),
+        ...(targetSnap.key !== undefined ? { key: targetSnap.key } : {}),
+        ...(targetSnap.summary !== undefined ? { summary: targetSnap.summary } : {}),
+        ...(typeof targetSnap.confidenceScore === "number"
+          ? { confidenceScore: targetSnap.confidenceScore }
+          : {}),
+        ...(targetSnap.confidenceBasis !== undefined ? { confidenceBasis: targetSnap.confidenceBasis } : {}),
+        ...(targetSnap.verificationStatus !== undefined
+          ? { verificationStatus: targetSnap.verificationStatus }
+          : {}),
+        ...(targetSnap.knowledgeType !== undefined ? { knowledgeType: targetSnap.knowledgeType } : {}),
+        ...(Array.isArray(targetSnap.tags) ? { tags: [...targetSnap.tags] } : {}),
+        ...(targetSnap.expiresAt !== undefined ? { expiresAt: targetSnap.expiresAt } : {}),
+        ...(targetSnap.sourceProvenance ? { sourceProvenance: { ...targetSnap.sourceProvenance } } : {}),
+        ...(targetSnap.relationships ? { relationships: { ...targetSnap.relationships } } : {}),
+        ...(targetSnap.structuredAttributes
+          ? { structuredAttributes: { ...targetSnap.structuredAttributes } }
+          : {}),
+        ...(Array.isArray(targetSnap.entityRefs)
+          ? { entityRefs: targetSnap.entityRefs.map((e) => ({ ...e })) }
+          : {}),
+        ...(targetSnap.cognitiveMeta ? { cognitiveMeta: { ...targetSnap.cognitiveMeta } } : {}),
+        governanceReference: {
+          requestId: request.id,
+          approvalStatus: "approved",
+          approvedBy: auditMeta?.approverActorId || request.userId,
+          approvedAt: nowIso,
+          proofId: auditMeta?.proofId,
+          policyApplied: "governed_rollback",
+        },
+        versionHistory: nextHistory,
+      };
+
+      const updatedList = all.map((m) => (m.id === rolledBack.id ? rolledBack : m));
+      return {
+        updatedList,
+        resultMemory: rolledBack,
+        lifecycleTransitions: [
+          {
+            memoryId: rolledBack.id,
+            action: "ROLLBACK",
+            fromStatus: current.status,
+            toStatus: rolledBack.status,
+            ownerId: current.ownerId,
+            expectedPostVersion: rolledBack.version,
+            reason: request.reason,
+            metadata: {
+              category: rolledBack.category,
+              ...(rolledBack.projectId ? { projectId: rolledBack.projectId } : {}),
+              fromVersion: currentVersion,
+              toVersion: rolledBack.version,
+              restoredFromVersion: targetSnap.version,
+              snapshotHash: targetSnap.snapshotHash,
+            },
+          },
+        ],
+      };
+    }
 
     // UPDATE path
     if (action === "UPDATE" && proposed.id) {
@@ -514,8 +688,15 @@ export class ApprovedMemoryPersistenceAdapter {
         );
       }
 
+      const nextHistory = appendMemoryVersionSnapshot(
+        all[idx].versionHistory,
+        all[idx],
+        snapshotAttribution,
+      );
+
       const updated: EnhancedMemory = {
         ...all[idx],
+        ...(proposed.category !== undefined ? { category: proposed.category } : {}),
         ...(proposed.text !== undefined ? { text: proposed.text } : {}),
         ...(proposed.key !== undefined ? { key: proposed.key } : {}),
         ...(proposed.importance !== undefined ? { importance: proposed.importance } : {}),
@@ -543,6 +724,7 @@ export class ApprovedMemoryPersistenceAdapter {
               },
             }
           : {}),
+        versionHistory: nextHistory,
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
@@ -602,6 +784,11 @@ export class ApprovedMemoryPersistenceAdapter {
           `STALE_RECORD_CONFLICT: Memory '${proposed.id}' version mismatch. Expected ${expectedVersion}, found ${currentVersion}.`,
         );
       }
+      const nextHistory = appendMemoryVersionSnapshot(
+        all[idx].versionHistory,
+        all[idx],
+        snapshotAttribution,
+      );
       const archived: EnhancedMemory = {
         ...all[idx],
         status: "archived" as MemoryStatus,
@@ -614,6 +801,7 @@ export class ApprovedMemoryPersistenceAdapter {
               },
             }
           : {}),
+        versionHistory: nextHistory,
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
@@ -786,6 +974,12 @@ export class ApprovedMemoryPersistenceAdapter {
           ? proposed.category
           : target.category);
 
+      const nextHistory = appendMemoryVersionSnapshot(
+        target.versionHistory,
+        target,
+        snapshotAttribution,
+      );
+
       const merged: EnhancedMemory = {
         ...target,
         category: effectiveMergedCategory,
@@ -809,6 +1003,7 @@ export class ApprovedMemoryPersistenceAdapter {
         sourceProvenance: mergedProvenance,
         relationships: mergedRels,
         structuredAttributes: mergedAttrs,
+        versionHistory: nextHistory,
         updatedAt: MemoryStore.now(),
         version: currentVersion + 1,
       };
@@ -878,11 +1073,17 @@ export class ApprovedMemoryPersistenceAdapter {
       const mergedTags = Array.from(
         new Set([...(dedup.existing.tags || []), ...(proposed.tags || [])].filter(Boolean)),
       );
+      const nextHistory = appendMemoryVersionSnapshot(
+        dedup.existing.versionHistory,
+        dedup.existing,
+        snapshotAttribution,
+      );
       const updated: EnhancedMemory = {
         ...dedup.existing,
         text: proposed.text || dedup.existing.text,
         ...(proposed.summary ? { summary: proposed.summary } : {}),
         ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+        versionHistory: nextHistory,
         updatedAt: MemoryStore.now(),
         importance: (proposed.importance as Importance) ?? dedup.existing.importance,
         confidence: (proposed.confidence as Confidence) ?? dedup.existing.confidence,
@@ -909,6 +1110,11 @@ export class ApprovedMemoryPersistenceAdapter {
       const existingHistory = Array.isArray(dedup.existing.structuredAttributes?.decisionHistory)
         ? (dedup.existing.structuredAttributes!.decisionHistory as unknown[])
         : [];
+      const nextHistory = appendMemoryVersionSnapshot(
+        dedup.existing.versionHistory,
+        dedup.existing,
+        snapshotAttribution,
+      );
       const merged: EnhancedMemory = {
         ...dedup.existing,
         text: mergedText,
@@ -931,6 +1137,7 @@ export class ApprovedMemoryPersistenceAdapter {
             },
           ],
         },
+        versionHistory: nextHistory,
         updatedAt: MemoryStore.now(),
         ...(mergedCognitiveMeta ? { cognitiveMeta: mergedCognitiveMeta } : {}),
         version: (dedup.existing.version || 1) + 1,

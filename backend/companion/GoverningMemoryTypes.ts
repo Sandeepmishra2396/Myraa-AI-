@@ -14,7 +14,7 @@ import type {
 } from "../memory/MemoryTypes.ts";
 import type { IdentityRole } from "../security/SecurityTypes.ts";
 
-export type MemoryWriteAction = "CREATE" | "UPDATE" | "ARCHIVE" | "MERGE" | "DELETE";
+export type MemoryWriteAction = "CREATE" | "UPDATE" | "ARCHIVE" | "MERGE" | "DELETE" | "ROLLBACK";
 
 export type MemoryWriteLifecycleStatus =
   | "pending_approval"
@@ -53,12 +53,52 @@ export interface MemoryWriteRequest {
   confidenceBasis?: string;
   verificationStatus?: MemoryVerificationStatus;
   relationships?: MemoryRelationships;
+  originDeviceId?: string;
+  originAuthType?: "operator" | "remote_device";
   dedupHint?: {
     match: "exact" | "similar" | "conflict";
     matchedMemoryId?: string;
     similarityScore: number;
     requiresHumanReview: boolean;
     reason?: string;
+  };
+  editHistory?: Array<{
+    editedAt: string;
+    editedBy: string;
+    changedFields: string[];
+    previousPayloadHash: string;
+    newPayloadHash: string;
+  }>;
+  rollbackMeta?: {
+    targetVersion: number;
+    fromVersion: number;
+    snapshotHash: string;
+  };
+  targetPreview?: {
+    id: string;
+    text: string;
+    summary?: string;
+    category?: string;
+    knowledgeType?: string;
+    importance?: string | number;
+    confidence?: string | number;
+    tags?: string[];
+    memoryScope?: string;
+    projectId?: string;
+    version?: number;
+  };
+  matchedMemoryPreview?: {
+    id: string;
+    text: string;
+    summary?: string;
+    category?: string;
+    knowledgeType?: string;
+    importance?: string | number;
+    confidence?: string | number;
+    tags?: string[];
+    memoryScope?: string;
+    projectId?: string;
+    version?: number;
   };
   oneTimeToken: string;             // Ephemeral token bound to payloadHash (never stored plaintext on disk)
   expiresAt: string;                // Date.now() + 24 hours
@@ -78,6 +118,8 @@ export interface MemoryApprovalContext {
   ipAddress: string;     // request IP
   sessionId?: string;    // operator session ID
   isStepUpAuthenticated?: boolean; // for sensitive categories
+  /** True ONLY when constructed server-side from an authenticated desktop operator session. */
+  isOperatorSession?: boolean;
 }
 
 // PublicMemoryWriteRequest — redacts oneTimeToken from API responses
@@ -88,7 +130,7 @@ export interface GovernanceProofPayload {
   readonly proofId: string;
   readonly requestId: string;
   readonly userId: string;
-  readonly action: "CREATE" | "UPDATE" | "MERGE" | "ARCHIVE" | "DELETE";
+  readonly action: "CREATE" | "UPDATE" | "MERGE" | "ARCHIVE" | "DELETE" | "ROLLBACK";
   readonly targetMemoryId?: string;
   readonly payloadHash: string;
   readonly provenance: string;

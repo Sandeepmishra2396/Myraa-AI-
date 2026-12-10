@@ -134,7 +134,10 @@ export class PairingManager {
   // ---------------------------------------------------------------------------
 
   /** Generate a new 6-character ephemeral pairing PIN. */
-  generatePairCode(createdByIp = "127.0.0.1"): { code: string; expiresAt: string; ttlSeconds: number } {
+  generatePairCode(
+    createdByIp = "127.0.0.1",
+    createdByOwnerId = "local_operator",
+  ): { code: string; expiresAt: string; ttlSeconds: number } {
     // Generate 6 uppercase alphanumeric characters avoiding confusing chars (0/O, 1/I)
     const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     let code = "";
@@ -152,6 +155,7 @@ export class PairingManager {
       expiresAt,
       consumed: false,
       createdByIp,
+      createdByOwnerId: createdByOwnerId?.trim() || "local_operator",
     };
 
     console.log(`[PairingManager] Generated ephemeral pairing code (expires in 5 minutes).`);
@@ -169,6 +173,7 @@ export class PairingManager {
    */
   async generateBootstrapPairCode(
     clientIp = "unknown",
+    createdByOwnerId = "local_operator",
   ): Promise<{ code: string; expiresAt: string; ttlSeconds: number; isBootstrap: true }> {
     const devices = await remoteStore.listDevices();
     if (devices.length > 0) {
@@ -188,7 +193,7 @@ export class PairingManager {
       );
     }
 
-    const codeInfo = this.generatePairCode(clientIp);
+    const codeInfo = this.generatePairCode(clientIp, createdByOwnerId);
     if (this._activeSession) {
       this._activeSession.isBootstrap = true;
     }
@@ -271,6 +276,7 @@ export class PairingManager {
       id: deviceId,
       name: opts.deviceName?.trim() || `Remote Device ${deviceId.slice(0, 6)}`,
       deviceType: resolvedDeviceType,
+      ownerId: this._activeSession.createdByOwnerId || "local_operator",
       role: assignedRole,
       roleExplicit: true,
       tokenHash,

@@ -19,8 +19,33 @@
  * Never fabricates source references or provenance.
  */
 
-import type { EnhancedMemory, MemorySourceProvenance, DeduplicationResult } from "./MemoryTypes.ts";
+import {
+  KNOWLEDGE_CATEGORIES,
+  type EnhancedMemory,
+  type MemorySourceProvenance,
+  type DeduplicationResult,
+} from "./MemoryTypes.ts";
 import { findSimilar } from "./MemoryDeduplicator.ts";
+import { contentSanitizer } from "../security/ContentSanitizer.ts";
+import { isDlpClean } from "./SharedMemoryManager.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
+
+const VALID_CANONICAL_CATEGORIES = new Set([
+  "identity",
+  "preference",
+  "skill",
+  "goal",
+  "project",
+  "task",
+  "decision",
+  "relationship",
+  "emotional",
+  "behavior",
+  "fact",
+]);
+const VALID_MEMORY_SCOPES = new Set(["owner", "project", "session", "device"]);
+const VALID_KNOWLEDGE_TYPES = new Set<string>(KNOWLEDGE_CATEGORIES);
+const EMBEDDED_DELIMITER_RE = /<<<\s*\/?\s*UNTRUSTED[^>]*>>>/i;
 
 // ---------------------------------------------------------------------------
 // Known source types for provenance validation
@@ -389,6 +414,163 @@ export class MemoryQualityValidator {
       issues,
       suggestions,
       deduplication: dedup,
+    };
+  }
+
+  /**
+   * Phase 14.3 — Full structured prompt-extraction candidate validator.
+   * Enforces strict schema validation, scope consistency, source provenance presence,
+   * DLP secret rejection, and prompt-injection/delimiter defense before proposal creation.
+   * Never mutates the candidate or writes to disk.
+   */
+  validateExtractedCandidate(
+    candidate: Partial<EnhancedMemory>,
+    opts?: { expectedOwnerId?: string; expectedProjectId?: string },
+  ): ValidationResult {
+    const base = this.validateMemory(candidate);
+    const issues: ValidationIssue[] = [...base.issues];
+    const suggestions: string[] = [...base.suggestions];
+
+    // Canonical category must be one of the 11 MemoryCategory values
+    if (!candidate.category || !VALID_CANONICAL_CATEGORIES.has(String(candidate.category))) {
+      issues.push({
+        field: "category",
+        severity: "error",
+        message: `Invalid or missing canonical category '${String(candidate.category ?? "")}'.`,
+      });
+    }
+
+    // knowledgeType must be present and in the 8 Phase 13.1 KnowledgeCategory values
+    if (!candidate.knowledgeType || !VALID_KNOWLEDGE_TYPES.has(String(candidate.knowledgeType))) {
+      issues.push({
+        field: "knowledgeType",
+        severity: "error",
+        message: `Invalid or missing knowledgeType '${String(candidate.knowledgeType ?? "")}'.`,
+      });
+    }
+
+    // Scope validation
+    if (!candidate.memoryScope || !VALID_MEMORY_SCOPES.has(String(candidate.memoryScope))) {
+      issues.push({
+        field: "memoryScope",
+        severity: "error",
+        message: `Invalid or missing memoryScope '${String(candidate.memoryScope ?? "")}'.`,
+      });
+    }
+    if (!candidate.ownerId || typeof candidate.ownerId !== "string" || !candidate.ownerId.trim()) {
+      issues.push({
+        field: "ownerId",
+        severity: "error",
+        message: "ownerId is required on extracted knowledge candidates.",
+      });
+    } else if (opts?.expectedOwnerId && candidate.ownerId.trim() !== opts.expectedOwnerId.trim()) {
+      issues.push({
+        field: "ownerId",
+        severity: "error",
+        message: "SCOPE_VIOLATION: Candidate ownerId does not match authenticated caller identity.",
+      });
+    }
+    if (candidate.memoryScope === "project" && (!candidate.projectId || !candidate.projectId.trim())) {
+      issues.push({
+        field: "projectId",
+        severity: "error",
+        message: "SCOPE_VIOLATION: project-scoped candidate requires a validated projectId.",
+      });
+    }
+    if (opts?.expectedProjectId && candidate.projectId && candidate.projectId.trim() !== opts.expectedProjectId.trim()) {
+      issues.push({
+        field: "projectId",
+        severity: "error",
+        message: "SCOPE_VIOLATION: Candidate projectId does not match authoritative project scope.",
+      });
+    }
+
+    // Provenance & epistemic requirements
+    if (!candidate.sourceProvenance || !candidate.sourceProvenance.sourceType) {
+      issues.push({
+        field: "sourceProvenance",
+        severity: "error",
+        message: "Extracted candidate must carry structured sourceProvenance.",
+      });
+    } else {
+      if (!candidate.sourceProvenance.extractedAt) {
+        issues.push({
+          field: "sourceProvenance.extractedAt",
+          severity: "error",
+          message: "sourceProvenance.extractedAt timestamp is required.",
+        });
+      }
+      if (!candidate.sourceProvenance.epistemicOrigin) {
+        issues.push({
+          field: "sourceProvenance.epistemicOrigin",
+          severity: "error",
+          message: "sourceProvenance.epistemicOrigin is required.",
+        });
+      }
+    }
+    if (!candidate.confidenceBasis || typeof candidate.confidenceBasis !== "string" || !candidate.confidenceBasis.trim()) {
+      issues.push({
+        field: "confidenceBasis",
+        severity: "error",
+        message: "confidenceBasis is required for extracted candidates.",
+      });
+    }
+
+    // Collect all string fields to enforce deep DLP + prompt injection defense
+    const fieldsToInspect: Array<{ name: string; val: string }> = [];
+    const pushStr = (name: string, val: unknown) => {
+      if (typeof val === "string" && val.trim().length > 0) {
+        fieldsToInspect.push({ name, val });
+      }
+    };
+    pushStr("text", candidate.text);
+    pushStr("summary", candidate.summary);
+    pushStr("key", candidate.key);
+    pushStr("confidenceBasis", candidate.confidenceBasis);
+    pushStr("sourceProvenance.reference", candidate.sourceProvenance?.reference);
+    pushStr("sourceProvenance.evidence", candidate.sourceProvenance?.evidence);
+    if (Array.isArray(candidate.tags)) {
+      candidate.tags.forEach((t, idx) => pushStr(`tags[${idx}]`, t));
+    }
+    const conds = candidate.structuredAttributes?.conditions;
+    if (Array.isArray(conds)) {
+      conds.forEach((c, idx) => pushStr(`structuredAttributes.conditions[${idx}]`, c));
+    }
+    const excs = candidate.structuredAttributes?.exceptions;
+    if (Array.isArray(excs)) {
+      excs.forEach((e, idx) => pushStr(`structuredAttributes.exceptions[${idx}]`, e));
+    }
+
+    for (const f of fieldsToInspect) {
+      const hasGeminiKey = /AIza[0-9A-Za-z\-_]{20,}/.test(f.val);
+      if (
+        hasGeminiKey ||
+        !dlpClean(f.val) ||
+        !isDlpClean(f.val) ||
+        outputDataFirewall.sanitizeResult(f.val, { toolName: "PromptExtractionValidator" }).redactedCount > 0
+      ) {
+        issues.push({
+          field: f.name,
+          severity: "error",
+          message: `DLP_SECRET_REJECTED: Sensitive credential/secret detected in ${f.name}.`,
+        });
+      }
+      if (
+        EMBEDDED_DELIMITER_RE.test(f.val) ||
+        contentSanitizer.scanForPromptInjection(f.val, { source: `prompt_candidate_${f.name}` }).hasInjectionAttempt
+      ) {
+        issues.push({
+          field: f.name,
+          severity: "error",
+          message: `PROMPT_INJECTION_BLOCKED: Prompt-injection or delimiter spoofing detected in ${f.name}.`,
+        });
+      }
+    }
+
+    return {
+      valid: !issues.some((i) => i.severity === "error"),
+      issues,
+      suggestions,
     };
   }
 }

@@ -41,9 +41,12 @@ export interface ProposedMemoryPayload {
   id?: string;
   category?: string;
   text?: string;
+  summary?: string;
   key?: string;
+  knowledgeType?: string;
   importance?: number | string;
   confidence?: number | string;
+  tags?: string[];
   source?: string;
   status?: string;
   expiresAt?: string;
@@ -53,15 +56,75 @@ export interface ProposedMemoryPayload {
   verificationStatus?: string;
   relationships?: ProposalRelationships;
   mergeSourceId?: string;
+  sourceProvenance?: {
+    sourceType?: string;
+    reference?: string;
+    evidence?: string;
+    extractedAt?: string;
+    epistemicOrigin?: string;
+    contentHash?: string;
+  };
+  structuredAttributes?: {
+    documentProvenance?: {
+      documentName?: string;
+      documentPathOrUrl?: string;
+      fileType?: string;
+      sectionTitle?: string;
+      sectionIndex?: number;
+      pageNumber?: number;
+      documentContentHash?: string;
+    };
+    [key: string]: any;
+  };
   cognitiveMeta?: {
     category?: string;
   };
 }
 
+export interface MemoryComparisonPreview {
+  id: string;
+  text: string;
+  summary?: string;
+  category?: string;
+  knowledgeType?: string;
+  importance?: string | number;
+  confidence?: string | number;
+  tags?: string[];
+  memoryScope?: string;
+  projectId?: string;
+  version?: number;
+}
+
+export interface ProposalEditDraft {
+  text: string;
+  summary: string;
+  category: string;
+  importance: string;
+  tagsText: string;
+}
+
+export interface ProposalFieldDiff {
+  field: "text" | "summary" | "category" | "importance" | "tags";
+  label: string;
+  before: string;
+  after: string;
+  changed: boolean;
+}
+
+export interface ProposalDiffSummary {
+  comparisonKind: "update_target" | "conflict_match" | "similar_match" | "operator_edit" | "new_proposal";
+  hasComparison: boolean;
+  operatorEdited: boolean;
+  beforeLabel: string;
+  afterLabel: string;
+  beforeRecord?: MemoryComparisonPreview;
+  fieldDiffs: ProposalFieldDiff[];
+}
+
 export interface PendingMemoryProposal {
   id: string;
   requestedAt: string;
-  action: "CREATE" | "UPDATE" | "ARCHIVE" | "MERGE" | "DELETE";
+  action: "CREATE" | "UPDATE" | "ARCHIVE" | "MERGE" | "DELETE" | "ROLLBACK";
   proposedMemory: ProposedMemoryPayload;
   payloadHash: string;
   reason: string;
@@ -76,6 +139,20 @@ export interface PendingMemoryProposal {
   verificationStatus?: string;
   relationships?: ProposalRelationships;
   dedupHint?: ProposalDedupHint;
+  targetPreview?: MemoryComparisonPreview;
+  matchedMemoryPreview?: MemoryComparisonPreview;
+  editHistory?: Array<{
+    editedAt: string;
+    editedBy: string;
+    changedFields: string[];
+    previousPayloadHash: string;
+    newPayloadHash: string;
+  }>;
+  rollbackMeta?: {
+    targetVersion: number;
+    fromVersion: number;
+    snapshotHash: string;
+  };
   approved?: boolean;
   approvedAt?: string;
   rejectedAt?: string;
@@ -275,10 +352,192 @@ export function evaluateMemoryMutationResponse(
  * Strips any forbidden trust-escalation keys so frontend code can never emit
  * `approved`, `isStepUpAuthenticated`, `autoApprove`, `actorId`, or `role`.
  */
+export function buildSafeModifiedMemoryPayload(
+  original: ProposedMemoryPayload | undefined,
+  draft: ProposalEditDraft | undefined,
+): Record<string, any> | undefined {
+  if (!draft) return undefined;
+  const orig = original || {};
+  const patch: Record<string, any> = {};
+
+  const nextText = draft.text.trim();
+  const origText = (orig.text || "").trim();
+  if (nextText !== origText) {
+    patch.text = nextText;
+  }
+
+  const nextSummary = draft.summary.trim();
+  const origSummary = (orig.summary || "").trim();
+  if (nextSummary !== origSummary) {
+    patch.summary = nextSummary || null;
+  }
+
+  const nextCategory = draft.category.trim().toLowerCase();
+  const origCategory = String(orig.category || "").trim().toLowerCase();
+  if (nextCategory && nextCategory !== origCategory) {
+    patch.category = nextCategory;
+  }
+
+  const nextImportance = draft.importance.trim().toLowerCase();
+  const origImportance = String(orig.importance || "").trim().toLowerCase();
+  if (nextImportance && nextImportance !== origImportance) {
+    patch.importance = nextImportance;
+  }
+
+  const nextTags = draft.tagsText
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t, idx, arr) => t.length > 0 && arr.indexOf(t) === idx);
+  const origTags = Array.isArray(orig.tags)
+    ? orig.tags.map((t) => t.trim()).filter(Boolean)
+    : [];
+  if (JSON.stringify(nextTags) !== JSON.stringify(origTags)) {
+    patch.tags = nextTags;
+  }
+
+  return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+export function buildProposalDiffSummary(
+  proposal: PendingMemoryProposal,
+  draft?: ProposalEditDraft,
+): ProposalDiffSummary {
+  const modified = buildSafeModifiedMemoryPayload(proposal.proposedMemory, draft);
+  const operatorEdited = Boolean(modified && Object.keys(modified).length > 0);
+  const orig = proposal.proposedMemory || {};
+
+  const afterText = modified?.text !== undefined ? String(modified.text) : (orig.text || "");
+  const afterSummary =
+    modified?.summary !== undefined
+      ? modified.summary === null
+        ? ""
+        : String(modified.summary)
+      : (orig.summary || "");
+  const afterCategory =
+    modified?.category !== undefined ? String(modified.category) : String(orig.category || "");
+  const afterImportance =
+    modified?.importance !== undefined ? String(modified.importance) : String(orig.importance || "");
+  const afterTags = Array.isArray(modified?.tags)
+    ? (modified.tags as string[]).join(", ")
+    : Array.isArray(orig.tags)
+      ? orig.tags.join(", ")
+      : "";
+
+  const isTargetUpdate =
+    Boolean(proposal.targetPreview) &&
+    (proposal.action === "UPDATE" ||
+      proposal.action === "MERGE" ||
+      proposal.action === "ARCHIVE" ||
+      proposal.action === "DELETE" ||
+      proposal.action === "ROLLBACK");
+
+  const beforeRecord: MemoryComparisonPreview | undefined = isTargetUpdate
+    ? proposal.targetPreview
+    : proposal.matchedMemoryPreview;
+
+  let comparisonKind: ProposalDiffSummary["comparisonKind"] = "new_proposal";
+  let beforeLabel = "Original Proposal";
+  if (isTargetUpdate) {
+    comparisonKind = "update_target";
+    beforeLabel =
+      proposal.action === "ROLLBACK" && proposal.rollbackMeta
+        ? `Current Stored Record (v${proposal.rollbackMeta.fromVersion})`
+        : `Current Stored Record${beforeRecord?.version ? ` (v${beforeRecord.version})` : ""}`;
+  } else if (proposal.matchedMemoryPreview && proposal.dedupHint?.match === "conflict") {
+    comparisonKind = "conflict_match";
+    beforeLabel = "Conflicting Existing Record";
+  } else if (proposal.matchedMemoryPreview) {
+    comparisonKind = "similar_match";
+    beforeLabel = "Similar Existing Record";
+  } else if (operatorEdited) {
+    comparisonKind = "operator_edit";
+    beforeLabel = "Original AI Proposal";
+  }
+
+  const compareSource: Partial<MemoryComparisonPreview> | undefined =
+    beforeRecord ??
+    (operatorEdited
+      ? {
+          id: orig.id || proposal.id,
+          text: orig.text || "",
+          summary: orig.summary,
+          category: orig.category,
+          importance: orig.importance,
+          tags: orig.tags,
+        }
+      : undefined);
+
+  const fieldDiffs: ProposalFieldDiff[] = compareSource
+    ? [
+        {
+          field: "text",
+          label: "Content",
+          before: compareSource.text || "",
+          after: afterText,
+          changed: (compareSource.text || "").trim() !== afterText.trim(),
+        },
+        {
+          field: "summary",
+          label: "Summary",
+          before: compareSource.summary || "",
+          after: afterSummary,
+          changed: (compareSource.summary || "").trim() !== afterSummary.trim(),
+        },
+        {
+          field: "category",
+          label: "Category",
+          before: String(compareSource.category || ""),
+          after: afterCategory,
+          changed:
+            String(compareSource.category || "").toLowerCase() !== afterCategory.toLowerCase(),
+        },
+        {
+          field: "importance",
+          label: "Importance",
+          before: String(compareSource.importance || ""),
+          after: afterImportance,
+          changed:
+            String(compareSource.importance || "").toLowerCase() !== afterImportance.toLowerCase(),
+        },
+        {
+          field: "tags",
+          label: "Tags",
+          before: Array.isArray(compareSource.tags) ? compareSource.tags.join(", ") : "",
+          after: afterTags,
+          changed:
+            (Array.isArray(compareSource.tags) ? compareSource.tags.join(", ") : "") !== afterTags,
+        },
+      ]
+    : [];
+
+  return {
+    comparisonKind,
+    hasComparison: Boolean(compareSource),
+    operatorEdited,
+    beforeLabel,
+    afterLabel:
+      proposal.action === "ROLLBACK" && proposal.rollbackMeta
+        ? `Rollback Target (v${proposal.rollbackMeta.targetVersion})`
+        : operatorEdited
+          ? "Operator-Edited Proposal"
+          : "Proposed Memory",
+    beforeRecord,
+    fieldDiffs,
+  };
+}
+
 export function buildSafeApprovalBody(input: { token: string; modifiedMemory?: Record<string, any> }): Record<string, any> {
   const clean: Record<string, any> = { token: input.token.trim() };
-  if (input.modifiedMemory && typeof input.modifiedMemory === "object") {
-    clean.modifiedMemory = input.modifiedMemory;
+  if (input.modifiedMemory && typeof input.modifiedMemory === "object" && !Array.isArray(input.modifiedMemory)) {
+    const safePatch: Record<string, any> = { ...input.modifiedMemory };
+    for (const key of Object.keys(safePatch)) {
+      if (FORBIDDEN_CLIENT_TRUST_KEYS.has(key)) {
+        delete safePatch[key];
+      }
+    }
+    if (Object.keys(safePatch).length > 0) {
+      clean.modifiedMemory = safePatch;
+    }
   }
   for (const key of Object.keys(clean)) {
     if (FORBIDDEN_CLIENT_TRUST_KEYS.has(key)) {
@@ -331,6 +590,7 @@ export async function fetchPendingMemoryProposalsWorkflow(options?: {
 export async function approveMemoryProposalWorkflow(params: {
   requestId: string;
   token?: string;
+  modifiedMemory?: Record<string, any>;
   authHeaders?: Record<string, string>;
   fetchFn?: typeof fetch;
 }): Promise<{
@@ -389,7 +649,9 @@ export async function approveMemoryProposalWorkflow(params: {
         method: "POST",
         credentials: "same-origin",
         headers: jsonHeaders,
-        body: JSON.stringify(buildSafeApprovalBody({ token: approvalToken })),
+        body: JSON.stringify(
+          buildSafeApprovalBody({ token: approvalToken, modifiedMemory: params.modifiedMemory }),
+        ),
       },
     );
     const data = await res.json().catch(() => ({}));
@@ -545,6 +807,8 @@ function actionBadgeClass(action: string): string {
       return "bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300";
     case "ARCHIVE":
       return "bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300";
+    case "ROLLBACK":
+      return "bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300";
     default:
       return "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300";
   }
@@ -583,6 +847,8 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
   const [actionStates, setActionStates] = useState<Map<string, ActionState>>(new Map());
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
   const [manualTokens, setManualTokens] = useState<Record<string, string>>({});
+  const [editingIds, setEditingIds] = useState<Record<string, boolean>>({});
+  const [editDrafts, setEditDrafts] = useState<Record<string, ProposalEditDraft>>({});
   const [stepUpPrompt, setStepUpPrompt] = useState<StepUpChallengePrompt | null>(null);
 
   const resolvedHeaders = useCallback((): Record<string, string> => {
@@ -624,13 +890,64 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
     });
   }
 
+  function createInitialDraft(proposal: PendingMemoryProposal): ProposalEditDraft {
+    const pm = proposal.proposedMemory || {};
+    return {
+      text: pm.text || "",
+      summary: pm.summary || "",
+      category: String(pm.category || ""),
+      importance: String(pm.importance || "medium"),
+      tagsText: Array.isArray(pm.tags) ? pm.tags.join(", ") : "",
+    };
+  }
+
+  function toggleEditProposal(proposal: PendingMemoryProposal) {
+    setEditingIds((prev) => {
+      const nextOpen = !prev[proposal.id];
+      if (nextOpen && !editDrafts[proposal.id]) {
+        setEditDrafts((d) => ({ ...d, [proposal.id]: createInitialDraft(proposal) }));
+      }
+      return { ...prev, [proposal.id]: nextOpen };
+    });
+  }
+
+  function updateDraftField(
+    proposal: PendingMemoryProposal,
+    field: keyof ProposalEditDraft,
+    value: string,
+  ) {
+    setEditDrafts((prev) => {
+      const current = prev[proposal.id] ?? createInitialDraft(proposal);
+      return {
+        ...prev,
+        [proposal.id]: {
+          ...current,
+          [field]: value,
+        },
+      };
+    });
+  }
+
+  function resetDraft(proposalId: string) {
+    setEditDrafts((prev) => {
+      const next = { ...prev };
+      delete next[proposalId];
+      return next;
+    });
+    setEditingIds((prev) => ({ ...prev, [proposalId]: false }));
+  }
+
   async function handleApprove(proposal: PendingMemoryProposal) {
     setGlobalSuccess(null);
     setAction(proposal.id, { requestId: proposal.id, status: "approving" });
 
+    const draft = editDrafts[proposal.id];
+    const modifiedMemory = buildSafeModifiedMemoryPayload(proposal.proposedMemory, draft);
+
     const res = await approveMemoryProposalWorkflow({
       requestId: proposal.id,
       token: manualTokens[proposal.id],
+      modifiedMemory,
       authHeaders: resolvedHeaders(),
     });
 
@@ -643,7 +960,7 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
       setStepUpPrompt({
         requestId: proposal.id,
         challengeId: res.challengeId,
-        category: res.category || proposal.proposedMemory?.category,
+        category: res.category || draft?.category || proposal.proposedMemory?.category,
         pin: "",
         verifying: false,
       });
@@ -980,48 +1297,274 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
                 </div>
 
                 {/* Content & Provenance */}
-                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3 space-y-1.5">
-                  <div className="font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 font-medium">
-                    Proposed Memory Content
-                  </div>
-                  {proposal.proposedMemory?.key && (
-                    <div className="text-xs">
-                      <span className="font-semibold text-slate-700 dark:text-slate-300">Key:</span>{" "}
-                      <span className="font-mono text-slate-600 dark:text-slate-400">{proposal.proposedMemory.key}</span>
-                    </div>
-                  )}
-                  <div
-                    data-testid={`proposal-content-${proposal.id}`}
-                    className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words"
-                  >
-                    {proposal.proposedMemory?.text || <span className="italic text-slate-400">(No text payload — e.g. metadata/delete target)</span>}
-                  </div>
-                  <div
-                    data-testid={`proposal-provenance-${proposal.id}`}
-                    className="text-[10px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800 space-y-1"
-                  >
-                    <div>
-                      <strong>Provenance:</strong> {proposal.provenance} · <strong>Reason:</strong> {proposal.reason}
-                    </div>
-                    <div data-testid={`proposal-confidence-basis-${proposal.id}`}>
-                      <strong>Confidence Basis:</strong> {meta.confidenceBasis}
-                    </div>
-                    <div data-testid={`proposal-related-${proposal.id}`}>
-                      <strong>Related Memories:</strong>{" "}
-                      {hasRelationships ? (
-                        <span>
-                          {meta.relatedIds.length > 0 && `Related [${meta.relatedIds.join(", ")}] `}
-                          {meta.supersedesIds.length > 0 && `Supersedes [${meta.supersedesIds.join(", ")}] `}
-                          {meta.contradictsIds.length > 0 && `Contradicts [${meta.contradictsIds.join(", ")}] `}
-                          {meta.derivedFromIds.length > 0 && `DerivedFrom [${meta.derivedFromIds.join(", ")}] `}
-                          {meta.supersededBy && `SupersededBy [${meta.supersededBy}]`}
-                        </span>
-                      ) : (
-                        <span className="italic text-slate-400">None linked</span>
+                {(() => {
+                  const activeDraft = editDrafts[proposal.id];
+                  const isEditing = Boolean(editingIds[proposal.id]);
+                  const canEdit = proposal.action === "CREATE" || proposal.action === "UPDATE";
+                  const diffSummary = buildProposalDiffSummary(proposal, activeDraft);
+                  const originalSensitive =
+                    isSensitiveMemoryCategory(proposal.proposedMemory?.category) ||
+                    isSensitiveMemoryCategory(proposal.proposedMemory?.cognitiveMeta?.category);
+
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 font-medium">
+                            {diffSummary.operatorEdited ? "Proposed Memory Content (Edited)" : "Proposed Memory Content"}
+                          </div>
+                          {canEdit && (
+                            <div className="flex items-center gap-1.5">
+                              {diffSummary.operatorEdited && (
+                                <button
+                                  type="button"
+                                  data-testid={`edit-reset-btn-${proposal.id}`}
+                                  onClick={() => resetDraft(proposal.id)}
+                                  disabled={isActing}
+                                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                data-testid={`edit-toggle-btn-${proposal.id}`}
+                                onClick={() => toggleEditProposal(proposal)}
+                                disabled={isActing}
+                                className="rounded-lg border border-purple-300 dark:border-purple-500/40 bg-purple-50 dark:bg-purple-950/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/40 cursor-pointer"
+                              >
+                                {isEditing ? "Close Editor" : "Edit Proposal"}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {proposal.proposedMemory?.key && (
+                          <div className="text-xs">
+                            <span className="font-semibold text-slate-700 dark:text-slate-300">Key:</span>{" "}
+                            <span className="font-mono text-slate-600 dark:text-slate-400">{proposal.proposedMemory.key}</span>
+                          </div>
+                        )}
+                        <div
+                          data-testid={`proposal-content-${proposal.id}`}
+                          className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words"
+                        >
+                          {(activeDraft ? activeDraft.text : proposal.proposedMemory?.text) || (
+                            <span className="italic text-slate-400">(No text payload — e.g. metadata/delete target)</span>
+                          )}
+                        </div>
+
+                        {/* Inline Proposal Editor */}
+                        {isEditing && canEdit && (
+                          <div
+                            data-testid={`proposal-editor-${proposal.id}`}
+                            className="mt-2 rounded-xl border border-purple-200 dark:border-purple-500/30 bg-white dark:bg-slate-950 p-3 space-y-2"
+                          >
+                            <div>
+                              <label
+                                htmlFor={`edit-text-${proposal.id}`}
+                                className="block font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 mb-1"
+                              >
+                                Edited Content (Re-screened via DLP, Prompt-Injection & Quality Validator)
+                              </label>
+                              <textarea
+                                id={`edit-text-${proposal.id}`}
+                                data-testid={`edit-text-input-${proposal.id}`}
+                                rows={3}
+                                value={activeDraft?.text ?? proposal.proposedMemory?.text ?? ""}
+                                onChange={(e) => updateDraftField(proposal, "text", e.target.value)}
+                                disabled={isActing}
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-800 dark:text-white"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <div>
+                                <label
+                                  htmlFor={`edit-summary-${proposal.id}`}
+                                  className="block font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 mb-1"
+                                >
+                                  Summary
+                                </label>
+                                <input
+                                  id={`edit-summary-${proposal.id}`}
+                                  data-testid={`edit-summary-input-${proposal.id}`}
+                                  type="text"
+                                  value={activeDraft?.summary ?? proposal.proposedMemory?.summary ?? ""}
+                                  onChange={(e) => updateDraftField(proposal, "summary", e.target.value)}
+                                  disabled={isActing}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-800 dark:text-white"
+                                />
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`edit-category-${proposal.id}`}
+                                  className="block font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 mb-1"
+                                >
+                                  Category {originalSensitive ? "(Sensitive Locked)" : ""}
+                                </label>
+                                <select
+                                  id={`edit-category-${proposal.id}`}
+                                  data-testid={`edit-category-select-${proposal.id}`}
+                                  value={activeDraft?.category ?? String(proposal.proposedMemory?.category || "fact")}
+                                  onChange={(e) => updateDraftField(proposal, "category", e.target.value)}
+                                  disabled={isActing || originalSensitive}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-800 dark:text-white disabled:opacity-60"
+                                >
+                                  <option value="fact">fact</option>
+                                  <option value="preference">preference</option>
+                                  <option value="project">project</option>
+                                  <option value="decision">decision</option>
+                                  <option value="skill">skill</option>
+                                  <option value="goal">goal</option>
+                                  <option value="task">task</option>
+                                  <option value="relationship">relationship</option>
+                                  <option value="identity">identity (step-up)</option>
+                                  <option value="behavior">behavior (step-up)</option>
+                                  <option value="credentials">credentials (step-up)</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`edit-importance-${proposal.id}`}
+                                  className="block font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 mb-1"
+                                >
+                                  Importance
+                                </label>
+                                <select
+                                  id={`edit-importance-${proposal.id}`}
+                                  data-testid={`edit-importance-select-${proposal.id}`}
+                                  value={activeDraft?.importance ?? String(proposal.proposedMemory?.importance || "medium")}
+                                  onChange={(e) => updateDraftField(proposal, "importance", e.target.value)}
+                                  disabled={isActing}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-800 dark:text-white"
+                                >
+                                  <option value="low">low</option>
+                                  <option value="medium">medium</option>
+                                  <option value="high">high</option>
+                                </select>
+                              </div>
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`edit-tags-${proposal.id}`}
+                                className="block font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 mb-1"
+                              >
+                                Tags (comma-separated)
+                              </label>
+                              <input
+                                id={`edit-tags-${proposal.id}`}
+                                data-testid={`edit-tags-input-${proposal.id}`}
+                                type="text"
+                                value={
+                                  activeDraft?.tagsText ??
+                                  (Array.isArray(proposal.proposedMemory?.tags) ? proposal.proposedMemory.tags.join(", ") : "")
+                                }
+                                onChange={(e) => updateDraftField(proposal, "tagsText", e.target.value)}
+                                disabled={isActing}
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-800 dark:text-white"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div
+                          data-testid={`proposal-provenance-${proposal.id}`}
+                          className="text-[10px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-800 space-y-1"
+                        >
+                          <div>
+                            <strong>Provenance:</strong> {proposal.provenance} · <strong>Reason:</strong> {proposal.reason}
+                          </div>
+                          <div data-testid={`proposal-confidence-basis-${proposal.id}`}>
+                            <strong>Confidence Basis:</strong> {meta.confidenceBasis}
+                          </div>
+                          {(proposal.proposedMemory?.sourceProvenance ||
+                            proposal.proposedMemory?.structuredAttributes?.documentProvenance) && (
+                            <div
+                              data-testid={`proposal-doc-provenance-${proposal.id}`}
+                              className="rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/50 px-2 py-1 text-[10px] text-sky-900 dark:text-sky-200"
+                            >
+                              {(() => {
+                                const docP = proposal.proposedMemory?.structuredAttributes?.documentProvenance;
+                                const sp = proposal.proposedMemory?.sourceProvenance;
+                                return (
+                                  <>
+                                    <strong>Source Attribution:</strong>{" "}
+                                    {docP?.documentName ? `${docP.documentName} (${docP.fileType || "doc"})` : sp?.sourceType || "source"}
+                                    {docP?.sectionTitle ? ` · Section: ${docP.sectionTitle}` : ""}
+                                    {typeof docP?.pageNumber === "number" ? ` · Page ${docP.pageNumber}` : ""}
+                                    {sp?.reference ? ` · Ref: ${sp.reference}` : ""}
+                                    {(docP?.documentContentHash || sp?.contentHash) && (
+                                      <span className="ml-1 opacity-75">
+                                        · Hash {(docP?.documentContentHash || sp?.contentHash || "").slice(0, 12)}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          )}
+                          <div data-testid={`proposal-related-${proposal.id}`}>
+                            <strong>Related Memories:</strong>{" "}
+                            {hasRelationships ? (
+                              <span>
+                                {meta.relatedIds.length > 0 && `Related [${meta.relatedIds.join(", ")}] `}
+                                {meta.supersedesIds.length > 0 && `Supersedes [${meta.supersedesIds.join(", ")}] `}
+                                {meta.contradictsIds.length > 0 && `Contradicts [${meta.contradictsIds.join(", ")}] `}
+                                {meta.derivedFromIds.length > 0 && `DerivedFrom [${meta.derivedFromIds.join(", ")}] `}
+                                {meta.supersededBy && `SupersededBy [${meta.supersededBy}]`}
+                              </span>
+                            ) : (
+                              <span className="italic text-slate-400">None linked</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Before vs After Diff View */}
+                      {diffSummary.hasComparison && (
+                        <div
+                          data-testid={`proposal-diff-panel-${proposal.id}`}
+                          className="rounded-xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/30 p-3 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase font-semibold text-indigo-800 dark:text-indigo-200">
+                            <span>
+                              Before vs After Diff ({diffSummary.beforeLabel} → {diffSummary.afterLabel})
+                            </span>
+                            <span>
+                              {diffSummary.fieldDiffs.filter((d) => d.changed).length} field(s) changed
+                            </span>
+                          </div>
+                          <div className="space-y-1.5">
+                            {diffSummary.fieldDiffs.map((diff) => (
+                              <div
+                                key={diff.field}
+                                data-testid={`proposal-diff-field-${proposal.id}-${diff.field}`}
+                                className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                  diff.changed
+                                    ? "border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900"
+                                    : "border-slate-200/70 dark:border-slate-800 bg-white/50 dark:bg-slate-900/40 opacity-75"
+                                }`}
+                              >
+                                <div className="font-mono text-[10px] uppercase font-semibold text-slate-500 dark:text-slate-400">
+                                  {diff.label} {diff.changed ? "(Changed)" : "(Unchanged)"}
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+                                  <div className="rounded bg-rose-50/70 dark:bg-rose-950/30 px-2 py-1 text-rose-900 dark:text-rose-200 break-words">
+                                    <span className="font-mono text-[9px] uppercase block opacity-70">Before</span>
+                                    {diff.before || <span className="italic opacity-60">(empty)</span>}
+                                  </div>
+                                  <div className="rounded bg-emerald-50/70 dark:bg-emerald-950/30 px-2 py-1 text-emerald-900 dark:text-emerald-200 break-words">
+                                    <span className="font-mono text-[9px] uppercase block opacity-70">After</span>
+                                    {diff.after || <span className="italic opacity-60">(empty)</span>}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Duplicate / Conflict Warning Banner */}
                 {meta.dedupHint && (
@@ -1046,6 +1589,15 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
                     </div>
                     {meta.dedupHint.reason && (
                       <div className="mt-0.5 text-[11px]">{meta.dedupHint.reason}</div>
+                    )}
+                    {proposal.matchedMemoryPreview && (
+                      <div
+                        data-testid={`proposal-conflict-existing-${proposal.id}`}
+                        className="mt-1.5 rounded-lg bg-white/70 dark:bg-slate-900/60 px-2 py-1 text-[11px] border border-current/20"
+                      >
+                        <span className="font-mono text-[10px] uppercase font-semibold">Existing Record: </span>
+                        {proposal.matchedMemoryPreview.text}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1134,7 +1686,11 @@ export const MemoryApprovalDashboard: React.FC<MemoryApprovalDashboardProps> = (
                     disabled={isActing}
                     className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed px-4 py-1.5 text-xs font-bold text-white cursor-pointer shadow-xs transition"
                   >
-                    {action?.status === "approving" ? "Approving..." : "Approve & Persist"}
+                    {action?.status === "approving"
+                      ? "Approving..."
+                      : buildSafeModifiedMemoryPayload(proposal.proposedMemory, editDrafts[proposal.id])
+                        ? "Save Edits & Approve"
+                        : "Approve & Persist"}
                   </button>
                   <button
                     type="button"

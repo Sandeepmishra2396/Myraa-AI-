@@ -11,7 +11,11 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["tests/external/**/*.external.test.ts"],
+    include: [
+      "tests/external/**/*.external.test.ts",
+      "tests/integration/live_duplex_gemini_audio.test.ts",
+      "tests/integration/live_gemini_to_browser_chain.test.ts",
+    ],
     fileParallelism: false,
     testTimeout: 60000,
   },

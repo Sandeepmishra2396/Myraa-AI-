@@ -62,7 +62,14 @@ export default defineConfig(() => {
     test: {
       fileParallelism: false,
       testTimeout: 15000,
-      exclude: ["**/node_modules/**", "**/dist/**", "tests/external/**"],
+      setupFiles: ["./tests/setup/vitest_offline_embeddings.ts"],
+      exclude: [
+        "**/node_modules/**",
+        "**/dist/**",
+        "tests/external/**",
+        "tests/integration/live_duplex_gemini_audio.test.ts",
+        "tests/integration/live_gemini_to_browser_chain.test.ts",
+      ],
     },
   };
 });

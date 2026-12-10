@@ -169,6 +169,8 @@ export function canonicalMemoryToCognitive(mem: EnhancedMemory): CognitiveMemory
     supersededBy: meta?.supersededBy,
     rawSignal: meta?.rawSignal,
     ownerId: mem.ownerId,
+    ...(mem.projectId ? { projectId: mem.projectId } : {}),
+    ...(mem.memoryScope ? { memoryScope: mem.memoryScope } : {}),
   };
 }
 
@@ -178,6 +180,20 @@ export interface CognitiveActorContext {
   actorRole?: string;
   isStepUpAuthenticated?: boolean;
   isAdmin?: boolean;
+  isExternal?: boolean;
+  projectId?: string;
+  projectName?: string;
+  requestedProject?: string;
+  allowActiveProjectFallback?: boolean;
+  projectStoreOverride?: import("../projects/ProjectStore.ts").ProjectStore;
+  sessionManager?: import("../companion/SessionContextManager.ts").SessionContextManager;
+  sourceChannel?: "live_voice" | "live_text" | "rest_brain_learn" | "api";
+  apiKey?: string;
+  llmExtractorOverride?: (
+    fencedInput: string,
+  ) => Promise<import("./PromptKnowledgeExtractor.ts").RawExtractedKnowledgeCandidate[]>;
+  memoryManagerOverride?: Pick<import("../memory/MemoryManager.ts").MemoryManager, "load">;
+  gateOverride?: Pick<import("../companion/GoverningMemoryGate.ts").GoverningMemoryGate, "requestWrite">;
 }
 
 export interface CognitiveOwnerScope {
@@ -410,6 +426,15 @@ export class CognitiveMemoryStore {
       existingCanonical = allCanonical.find((m) => m.id === memory.id);
     }
 
+    const resolvedProjectId =
+      typeof actorContext?.projectId === "string" && actorContext.projectId.trim()
+        ? actorContext.projectId.trim()
+        : typeof memory.projectId === "string" && memory.projectId.trim()
+          ? memory.projectId.trim()
+          : undefined;
+    const resolvedScope =
+      resolvedProjectId ? "project" : memory.memoryScope;
+
     const { governingMemoryGate } = await import("../companion/GoverningMemoryGate.ts");
     const proposal = existingCanonical
       ? await governingMemoryGate.requestWrite({
@@ -422,6 +447,8 @@ export class CognitiveMemoryStore {
             importance: mapNumericImportanceToCanonical(cognitiveMeta.importance),
             confidence: mapNumericConfidenceToCanonical(cognitiveMeta.confidence),
             expiresAt: memory.expiresAt,
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+            ...(resolvedScope ? { memoryScope: resolvedScope } : {}),
             cognitiveMeta,
           },
           reason: `Governed cognitive memory update for key '${memory.key}'`,
@@ -431,6 +458,8 @@ export class CognitiveMemoryStore {
           actorRole: actorContext?.actorRole,
           provenance: `cognitive_memory:${memory.id}`,
           sessionId: actorContext?.sessionId,
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ...(resolvedScope ? { memoryScope: resolvedScope } : {}),
           expectedVersion: existingCanonical.version ?? 1,
           isStepUpAuthenticated: Boolean(actorContext?.isStepUpAuthenticated),
         })
@@ -445,6 +474,8 @@ export class CognitiveMemoryStore {
             confidence: mapNumericConfidenceToCanonical(cognitiveMeta.confidence),
             source: canonicalSource,
             expiresAt: memory.expiresAt,
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+            ...(resolvedScope ? { memoryScope: resolvedScope } : {}),
             cognitiveMeta,
           },
           reason: `Governed cognitive memory proposal for key '${memory.key}'`,
@@ -454,12 +485,16 @@ export class CognitiveMemoryStore {
           actorRole: actorContext?.actorRole,
           provenance: `cognitive_memory:${memory.id}`,
           sessionId: actorContext?.sessionId,
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ...(resolvedScope ? { memoryScope: resolvedScope } : {}),
           isStepUpAuthenticated: Boolean(actorContext?.isStepUpAuthenticated),
         });
 
     const updatedMemory: CognitiveMemory = {
       ...memory,
       ownerId: actorId,
+      ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+      ...(resolvedScope ? { memoryScope: resolvedScope } : {}),
       updatedAt: new Date().toISOString(),
     };
     (updatedMemory as any).pendingApproval = proposal.approved !== true;
