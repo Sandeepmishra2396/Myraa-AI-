@@ -18,8 +18,9 @@
 - 🧑‍🎨 **Interactive Holographic Avatar**: State-synchronized avatar animations (`idle.mp4`, `thinking.mp4`, `speaking.mp4`) driven by a centralized priority state resolver (`resolveAvatarAnimationState`), plus real-time lip-sync, facial expressions, and dynamic visualizer powered by React 19, Three.js, and VRM 3D models.
 - 🧭 **Unified Responsive Dashboard & Live Context**: Shared `max-w-7xl` Neural Glass grid aligning Header, compact `Navigation` & `Settings` sidebars (with mobile overlay drawer), central 16:9 Avatar Stage, `LiveContextPanel` (with collapsible `Developer Details` and real OS foreground app tracking), and unified bottom Voice/Chat/Vision/Screen dock.
 - 🖥️ **Native Windows Desktop Agent**: High-performance Python FastAPI service (`127.0.0.1:8765`) enabling deep OS automation — launch apps, manage windows, browse files, and control PC hardware settings.
-- 📱 **Android Companion App**: Native Kotlin & Jetpack Compose mobile companion offering secure device pairing, remote notifications, and mobile voice interaction.
-- 🧠 **Governed Long-Term Memory & Knowledge Graph**: 4-tier acyclic memory governance (`GoverningMemoryGate` → `ApprovedMemoryPersistenceAdapter` → `MemoryStore`) backed by atomic file persistence (`memories.json`), encrypted durable approval queue (`memory_approval_queue.enc`), cryptographic HMAC-SHA256 `GovernanceProof` tokens, append-only lifecycle history (`memory_lifecycle_history.jsonl`), multilingual hybrid vector search (`memory_vectors.json` with `gemini-embedding-001` + `deterministic_fallback`), and a scoped Personal Knowledge Graph (`knowledge_graph.json`).
+- 🧠 **Governed Long-Term Memory & Knowledge Graph**: 4-tier acyclic memory governance (`GoverningMemoryGate` → `ApprovedMemoryPersistenceAdapter` → `MemoryStore`) backed by atomic file persistence (`memories.json`), encrypted durable approval queue (`memory_approval_queue.enc`), cryptographic HMAC-SHA256 `GovernanceProof` tokens, append-only lifecycle history (`memory_lifecycle_history.jsonl`), bounded immutable version snapshots (`MemoryVersioning`) with governed `ROLLBACK` proposals, multilingual hybrid vector search (`memory_vectors.json` with `gemini-embedding-001` + `deterministic_fallback`), and a scoped Personal Knowledge Graph (`knowledge_graph.json`).
+- 📚 **Prompt-Based Knowledge Learning & Document Ingestion (Phase 14)**: Explicit EN/HI/Hinglish learning intent detection (`LearningSignalDetector`), volatile RAM-only temporary session rules (`SessionContextManager`), schema-validated atomic multi-candidate extraction (`PromptKnowledgeExtractor`) across 8 unified knowledge categories, safe Markdown/TXT/PDF/code document ingestion (`DocumentLearningBridge` with SSRF, path-traversal, magic-byte, DLP & injection checks), operator proposal editing with Before/After diff & conflict review (`MemoryApprovalDashboard`), strict project-isolated retrieval (`MemorySearch`), and a unified **Learn & Ingest** UI (`KnowledgeLearningPanel`).
+- 📱 **Android Companion & Cross-Device Governance**: Native Kotlin & Jetpack Compose mobile companion offering secure device pairing tied to canonical operator `ownerId`, remote notifications, direct voice interaction, HTTP `202 pending_approval` staging in `SharedMemoryAdapter` (never exposing unapproved proposals in active memory sync), and desktop cross-device operator approval with post-approval bidirectional sync.
 - 🔍 **Adaptive Context & Quality Engine**: Query understanding (`QueryUnderstandingEngine`), bounded untrusted-delimited assembly (`AdaptiveContextRetriever` with a `592`-char minimum effective security envelope), confidence/freshness scoring, duplicate/conflict classification (`MemoryDeduplicator`), and governed consolidation (`MemoryConsolidationEngine`).
 - 📋 **Autonomous Task Orchestration**: Intelligent planner that decomposes complex instructions into dependency-ordered DAG task graphs with execution verification and automated failure recovery.
 - 🛡️ **Defense-in-Depth Security Pipeline**: Multi-tier fail-closed security pipeline enforcing role-based access control (RBAC), step-up authentication for sensitive memory categories (`identity`, `credentials`, `behavior`, `command_pattern`), Electron IPC gating (`IpcSecurityGate.cjs`), LLM/tool rate limiting (`LlmToolRateLimiter`), SSRF egress filters, prompt-injection fencing, and outbound data loss prevention (DLP).
@@ -178,27 +179,27 @@ MYRAA is built with strict privacy and security guarantees:
 MYRAA/
 ├── backend/            # Express + WebSocket core backend, Gemini Live AI session, security pipeline
 │   ├── ai/             # Gemini session factory & 129 unique tool declarations
-│   ├── brain/          # Cognitive learning coordinator & working memory signals
-│   ├── companion/      # GoverningMemoryGate, durable queue store, & AdaptiveContextRetriever
+│   ├── brain/          # Intent detection (EN/HI/Hinglish), PromptKnowledgeExtractor & CognitiveLearningCoordinator
+│   ├── companion/      # GoverningMemoryGate, ApprovalQueueStore, volatile SessionContextManager & AdaptiveContextRetriever
 │   ├── conversation/   # Duplex audio & turn-based conversation manager
 │   ├── device/         # Cross-device account sync & pairing state management
 │   ├── diagnostics/    # RuntimeObservability, metrics, and health checks
 │   ├── explainability/ # Execution verification, retrieval rationale & decision traces
-│   ├── knowledge/      # Personal Knowledge Graph coordinator, stores, bridges & EmbeddingEngine
-│   ├── memory/         # ApprovedMemoryPersistenceAdapter, MemoryStore (memories.json), dedup, freshness, consolidation & vector index
+│   ├── knowledge/      # Knowledge Graph coordinator, stores, DocumentLearningBridge & EmbeddingEngine
+│   ├── memory/         # ApprovedMemoryPersistenceAdapter, MemoryStore, MemoryVersioning, dedup, freshness, consolidation & vector index
 │   ├── planner/        # Multi-step DAG task orchestrator & verifier
 │   ├── reminders/      # Scheduled reminder & cron delivery engine
 │   ├── research/       # Autonomous web research & epistemic verification
 │   └── security/       # 6-stage security pipeline, RBAC, DLP, containment, rate limits & audit logging
 ├── frontend/           # React 19 + Vite Aurora UI interface
-│   ├── components/     # UI components (SidebarPanels, LiveContextPanel, AvatarRenderer, MemoryDashboard, Workspaces)
+│   ├── components/     # UI components (SidebarPanels, LiveContextPanel, AvatarRenderer, MemoryDashboard, KnowledgeLearningPanel, MemoryApprovalDashboard)
 │   └── lib/            # Avatar state & context app resolvers, secure token store, Web Audio, settings store
 ├── desktop_agent/      # Python FastAPI local OS automation agent (Port 8765)
 ├── android/            # Native Android Companion app (Kotlin, Jetpack Compose, Sync Queue)
 ├── electron/           # Electron desktop wrapper, IpcSecurityGate & packaging scripts
 ├── platform/           # Hardware capability abstraction layer
 ├── config/             # Configuration templates (env, build, testing)
-├── docs/               # Architecture designs & Phase 12/13 verification/benchmark reports (`docs/reports/`)
+├── docs/               # Architecture designs & Phase 12/13/14 verification/acceptance reports (`docs/reports/`)
 ├── tests/              # Automated Vitest (unit/integration/e2e), pytest & organized security suites (`tests/fix/`)
 ├── assets/             # Branding icons, MP4 avatar animations (idle/thinking/speaking), fallback PNGs
 └── public/             # Static web assets, avatar videos, VRM models, and audio worklet processors
@@ -208,14 +209,15 @@ MYRAA/
 
 ## 🧪 Verification & Benchmarking
 
-All local validation gates are verified post-edit (Phase 12.10.1 closure):
+All local verification gates and cross-surface acceptance checks are verified up through Phase 14 & Repository Stabilization (see [`docs/reports/final_repository_acceptance.md`](docs/reports/final_repository_acceptance.md)):
 
-- **TypeScript (`npm run lint`)**: `tsc --noEmit` exits `0` (`0` errors) and preserves `129` unique `LIVE_TOOLS` declarations.
-- **Vitest Regression & Memory Benchmarks (`npm test` / sequential suites)**: `44/44` local regression, benchmark, governance, KG, and security suites (`798/798` tests) pass with `0` failures (`Top-1 = 1.0000`, `Recall@3 = 1.0000`, `MRR = 1.0000`, `nDCG@3 = 1.0000`, `Conflict F1 = 0.8889`, `Dedup F1 = 1.0000`, `Freshness F1 = 1.0000`, `Security Enforcement = 100%`, `0` cross-scope leaks in offline deterministic mode).
-- **Python Desktop Agent Security**: `python -m pytest tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py -q` (`22/22` passed).
-- **Android Companion JVM Suite**: `gradle testDebugUnitTest --offline` (`24/24` passed).
-- **Dashboard UI, Avatar & App Detection**: Verified `npm run lint` (`0` errors), `npx vite build`, unit suites (`tests/unit/avatar_state_transitions.test.ts`, `tests/unit/context_app_resolver.test.ts`), and integration suites (`multimodal.test.ts`, `phase19_advanced_context_fusion.test.ts`, `phase9_production_ux.test.ts`).
-- Detailed audit and benchmark evidence is documented in [`docs/reports/phase12/`](docs/reports/phase12/) and [`docs/reports/phase13/`](docs/reports/phase13/).
+- **TypeScript (`npm run lint`) & Build (`npm run build`)**: `tsc --noEmit` exits `0` (`0` errors), Vite + esbuild bundle compiles cleanly (`dist/server.cjs`), and `129` unique `LIVE_TOOLS` declarations remain preserved.
+- **Complete Repository Vitest Regression (`npm test` / sequential offline isolation)**: **`160/160` test files (`3,364/3,364` tests)** pass with `0` failures and `0` unexpected live Gemini calls (isolated via [`tests/setup/vitest_offline_embeddings.ts`](tests/setup/vitest_offline_embeddings.ts)).
+- **Separate Live External Suite (`npm run test:external` / `vitest.external.config.ts`)**: Live Gemini WebSocket audio (`live_duplex_gemini_audio.test.ts` `1/1`), Gemini-to-Chromium chain (`live_gemini_to_browser_chain.test.ts` `1/1`), and Render production checks (`live_render_production.external.test.ts` `2/2`) pass; `live_gemini_embeddings.external.test.ts` runs against live `gemini-embedding-001` (subject to API free-tier quota).
+- **Live Gemini API Extraction & Browser E2E**: Verified live `gemini-3.5-flash-lite` structured prompt (`2/2`) and Markdown document (`2/2`) extraction with `0` schema errors ([`phase14_final_defect_remediation.md`](docs/reports/phase14/phase14_final_defect_remediation.md)), headless Chromium `148.0.7778.96` Scenarios 0–7 with `0` JS `pageerror`s ([`phase14_7_full_integration_browser_acceptance.md`](docs/reports/phase14/phase14_7_full_integration_browser_acceptance.md)), and offline 64-memory benchmark (`MRR = 1.0`, `nDCG@5 = 1.0`, `0` cross-scope leaks).
+- **Python Desktop Agent Security (`pytest`)**: `python -m pytest tests/test_desktop_agent_app_resolution.py tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py tests/python/test_desktop_agent_app_resolution.py -v` (**`26/26` passed**).
+- **Android Companion Suite & Emulator Sync (`MyraaVoiceDevice(AVD) - 14`)**: `:app:testDebugUnitTest` (**`25/25` passed**) + `:app:connectedDebugAndroidTest` (**`6/6` passed**), plus live `adb reverse` cross-device approval and post-approval memory sync verification.
+- Detailed Phase 12–14 audit, implementation, and acceptance reports are documented in [`docs/reports/phase12/`](docs/reports/phase12/), [`docs/reports/phase13/`](docs/reports/phase13/), and [`docs/reports/phase14/`](docs/reports/phase14/).
 
 ---
 
@@ -225,7 +227,8 @@ All local validation gates are verified post-edit (Phase 12.10.1 closure):
 | :--- | :--- |
 | `npm run dev` | Starts the backend server and Vite frontend in development mode |
 | `npm run build` | Builds production frontend assets and bundles the backend server |
-| `npm test` | Runs the automated test suite |
+| `npm test` | Runs the stabilized sequential offline Vitest suite (`160` files) |
+| `npm run test:external` | Runs the separate live external Gemini & production Vitest suite |
 | `npm run lint` | Runs TypeScript static type checking (`tsc --noEmit`) |
 | `npm run dist` | Packages the Electron Windows desktop application installer |
 
