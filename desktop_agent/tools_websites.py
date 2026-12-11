@@ -43,13 +43,20 @@ SITE_URLS: Dict[str, str] = {
 
 
 def _normalize_url(raw: str) -> str:
-    url = raw.strip()
+    url = "".join(ch for ch in str(raw or "").strip() if ord(ch) >= 32)
     if not url:
         raise ToolError("Empty URL.")
-    if "://" not in url:
-        # Treat bare "youtube.com" as https://youtube.com
-        url = "https://" + url
-    return url
+    lower = url.lower()
+    if lower.startswith(("javascript:", "data:", "blob:", "file:", "vbscript:", "about:", "filesystem:")):
+        scheme = lower.split(":", 1)[0]
+        raise ToolError(f"Blocked dangerous or unsupported URL scheme: {scheme}:")
+    if "://" in url:
+        scheme = url.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ToolError(f"Unsupported URL scheme: {scheme}:")
+        return url
+    # Treat bare "youtube.com" as https://youtube.com
+    return "https://" + url
 
 
 def open_url(url: str) -> str:

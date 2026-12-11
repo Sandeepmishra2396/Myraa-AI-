@@ -12,6 +12,7 @@
  *   - Preserves owner, project, device, session, and sensitive-category isolation scopes.
  */
 
+import crypto from "crypto";
 import type {
   GraphAccessScope,
   KnowledgeEdge,
@@ -159,7 +160,9 @@ function deriveProvenanceAndConfidence(m: EnhancedMemory): {
     m.status === "needs_revalidation" || m.verificationStatus === "contradicted";
 
   let sourceType: KnowledgeProvenanceSourceType = "OBSERVED_PROJECT_DATA";
-  if (
+  if (m.knowledgeType === "research_knowledge") {
+    sourceType = "RESEARCH_EVIDENCE";
+  } else if (
     m.verificationStatus === "test_verified" ||
     m.verificationStatus === "tool_verified"
   ) {
@@ -219,14 +222,18 @@ export class KnowledgeGraphMemoryBridge {
     extractor = knowledgeGraphExtractor,
     nodeStore = knowledgeNodeStore,
     edgeStore = knowledgeEdgeStore,
-    relationshipResolver = knowledgeRelationshipResolver,
+    relationshipResolver?: KnowledgeRelationshipResolver,
   ) {
     this._memoryStore = memoryStore;
     this._extractor = extractor;
     this._nodeStore = nodeStore;
     this._edgeStore = edgeStore;
-    this._relationshipResolver = relationshipResolver;
-    if (!this._relationshipResolver.hasNodeStore() || relationshipResolver === knowledgeRelationshipResolver) {
+    this._relationshipResolver =
+      relationshipResolver ??
+      (edgeStore === knowledgeEdgeStore && nodeStore === knowledgeNodeStore
+        ? knowledgeRelationshipResolver
+        : new KnowledgeRelationshipResolver(edgeStore, nodeStore));
+    if (!this._relationshipResolver.hasNodeStore() || this._relationshipResolver === knowledgeRelationshipResolver) {
       this._relationshipResolver.attachNodeStore(nodeStore);
     }
   }
@@ -260,15 +267,53 @@ export class KnowledgeGraphMemoryBridge {
     const { sourceType, confidence } = deriveProvenanceAndConfidence(m);
     const importance = m.importance === "high" ? 5 : m.importance === "low" ? 2 : 3;
 
+    const needsRevalidation =
+      m.status === "needs_revalidation" || m.verificationStatus === "contradicted";
+
+    const researchAttrs: Record<string, unknown> = {};
+    if (m.knowledgeType === "research_knowledge") {
+      const sa = m.structuredAttributes || {};
+      const sourceRef =
+        (typeof sa.canonicalUrl === "string" && sa.canonicalUrl.trim()) ||
+        (typeof sa.sourceUrl === "string" && sa.sourceUrl.trim()) ||
+        (m.sourceProvenance?.reference ? String(m.sourceProvenance.reference).trim() : "");
+      if (sourceRef) {
+        researchAttrs.canonicalUrl = sanitizeText(sourceRef);
+      }
+      if (typeof sa.sourceUrl === "string" && sa.sourceUrl.trim()) {
+        researchAttrs.sourceUrl = sanitizeText(sa.sourceUrl.trim());
+      }
+      if (typeof sa.citationId === "string" && sa.citationId.trim()) {
+        researchAttrs.citationId = sanitizeText(sa.citationId.trim());
+      }
+      if (typeof sa.publishedAt === "string" && sa.publishedAt.trim()) {
+        researchAttrs.publishedAt = sa.publishedAt.trim();
+      }
+      if (typeof sa.fetchedAt === "string" && sa.fetchedAt.trim()) {
+        researchAttrs.fetchedAt = sa.fetchedAt.trim();
+      }
+      if (typeof sa.contentHash === "string" && sa.contentHash.trim()) {
+        researchAttrs.contentHash = sa.contentHash.trim();
+      }
+      if (typeof sa.sourceReliabilityComposite === "number") {
+        researchAttrs.sourceReliabilityComposite = sa.sourceReliabilityComposite;
+      }
+      if (typeof sa.epistemicLabel === "string" && sa.epistemicLabel.trim()) {
+        researchAttrs.epistemicLabel = sa.epistemicLabel.trim();
+      }
+    }
+
     const attributes: Record<string, unknown> = {
       memoryId: m.id,
       category: m.category,
       ...(m.knowledgeType ? { knowledgeType: m.knowledgeType } : {}),
       ...(m.key ? { memoryKey: m.key } : {}),
       ...(m.verificationStatus ? { verificationStatus: m.verificationStatus } : {}),
-      ...(m.status === "needs_revalidation" ? { needsRevalidation: true } : {}),
+      ...(m.verificationStatus === "contradicted" ? { contradicted: true } : {}),
+      ...(needsRevalidation ? { needsRevalidation: true } : {}),
       ...(m.tags && m.tags.length > 0 ? { tags: [...m.tags] } : {}),
       ...(isSensitive ? { sensitive: true } : {}),
+      ...researchAttrs,
     };
 
     const provEntry = {
@@ -452,6 +497,110 @@ export class KnowledgeGraphMemoryBridge {
     });
   }
 
+  /**
+   * Ensures a scoped `SOURCE` node exists for an approved `research_knowledge` memory's
+   * canonical citation/URL without cross-owner or cross-project leakage.
+   */
+  private _ensureScopedResearchSourceNode(params: {
+    sourceUrl: string;
+    ownerId: string;
+    projectId?: string;
+    deviceId?: string;
+    sessionId?: string;
+    memoryScope?: EnhancedMemory["memoryScope"];
+    memory: EnhancedMemory;
+    confidence: number;
+    now: number;
+  }): KnowledgeNode {
+    const cleanUrl = sanitizeText(params.sourceUrl.trim());
+    const sa = params.memory.structuredAttributes || {};
+    const urlHash = crypto.createHash("sha256").update(cleanUrl.toLowerCase()).digest("hex").slice(0, 12);
+    const ownerSlug = params.ownerId.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 20);
+    const projSlug = params.projectId
+      ? `_${params.projectId.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 20)}`
+      : "";
+    const devSlug =
+      params.deviceId && params.memoryScope === "device" ? `_${params.deviceId.slice(0, 12)}` : "";
+    const sessSlug =
+      params.sessionId && params.memoryScope === "session" ? `_${params.sessionId.slice(0, 12)}` : "";
+    const deterministicId = `kg_src_${ownerSlug}${projSlug}${devSlug}${sessSlug}_${urlHash}`;
+
+    const sourceAttributes: Record<string, unknown> = {
+      url: cleanUrl,
+      canonicalUrl:
+        typeof sa.canonicalUrl === "string" && sa.canonicalUrl.trim()
+          ? sanitizeText(sa.canonicalUrl.trim())
+          : cleanUrl,
+      ...(typeof sa.publishedAt === "string" && sa.publishedAt.trim()
+        ? { publishedAt: sa.publishedAt.trim() }
+        : {}),
+      ...(typeof sa.fetchedAt === "string" && sa.fetchedAt.trim()
+        ? { fetchedAt: sa.fetchedAt.trim() }
+        : {}),
+      ...(typeof sa.contentHash === "string" && sa.contentHash.trim()
+        ? { contentHash: sa.contentHash.trim() }
+        : {}),
+      ...(typeof sa.sourceReliabilityComposite === "number"
+        ? { reliability: sa.sourceReliabilityComposite }
+        : {}),
+      ...(typeof sa.citationId === "string" && sa.citationId.trim()
+        ? { citationId: sanitizeText(sa.citationId.trim()) }
+        : {}),
+      ...(params.memory.sourceProvenance?.sourceType
+        ? { sourceType: params.memory.sourceProvenance.sourceType }
+        : {}),
+    };
+
+    const existingById = this._nodeStore.getNode(deterministicId);
+    if (existingById) {
+      const updated = this._nodeStore.updateNode(existingById.id, {
+        status: "ACTIVE",
+        validUntil: undefined,
+        attributes: {
+          ...existingById.attributes,
+          ...sourceAttributes,
+        },
+        sourceMemoryIds: Array.from(new Set([...(existingById.sourceMemoryIds || []), params.memory.id])),
+        lastObservedAt: params.now,
+      });
+      return updated || existingById;
+    }
+
+    return this._nodeStore.addNode({
+      id: deterministicId,
+      type: "SOURCE",
+      canonicalName: cleanUrl,
+      aliases: [],
+      attributes: sourceAttributes,
+      confidence: params.confidence,
+      importance: 3,
+      createdAt: params.now,
+      updatedAt: params.now,
+      firstObservedAt: params.now,
+      lastObservedAt: params.now,
+      status: "ACTIVE",
+      provenance: [
+        {
+          source: cleanUrl,
+          sourceType: "RESEARCH_EVIDENCE",
+          timestamp: params.now,
+          confidence: params.confidence,
+          sourceId: params.memory.id,
+        },
+      ],
+      sourceMemoryIds: [params.memory.id],
+      sourceContextIds: [],
+      sourceTaskIds: [],
+      sourceResearchIds: [],
+      ownerId: params.ownerId,
+      ...(params.projectId ? { projectId: params.projectId } : {}),
+      ...(params.deviceId ? { deviceId: params.deviceId } : {}),
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.memoryScope ? { memoryScope: params.memoryScope } : {}),
+      sourceMemoryCategory: params.memory.category,
+    });
+  }
+
   private _retireEdgesForMemory(memoryId: string, mode: "SUPERSEDED" | "ARCHIVED", preserveSupersessionTarget = true): number {
     let count = 0;
     for (const edge of this._edgeStore.getAllEdges()) {
@@ -592,6 +741,60 @@ export class KnowledgeGraphMemoryBridge {
             edgesCreatedOrUpdated++;
           } catch (err: any) {
             warnings.push(`project link failed for ${m.id}: ${err?.message || err}`);
+          }
+        }
+      }
+
+      // Materialize scoped SOURCE node and SUPPORTED_BY link for approved research_knowledge
+      if (m.knowledgeType === "research_knowledge") {
+        const sa = m.structuredAttributes || {};
+        const sourceUrl =
+          (typeof sa.canonicalUrl === "string" && sa.canonicalUrl.trim()) ||
+          (typeof sa.sourceUrl === "string" && sa.sourceUrl.trim()) ||
+          (m.sourceProvenance?.reference ? String(m.sourceProvenance.reference).trim() : "");
+        if (sourceUrl) {
+          const sourceNode = this._ensureScopedResearchSourceNode({
+            sourceUrl,
+            ownerId,
+            projectId,
+            deviceId,
+            sessionId,
+            memoryScope,
+            memory: m,
+            confidence,
+            now,
+          });
+          if (sourceNode.id !== res.node.id) {
+            try {
+              resolver.resolveAndCreateRelationship({
+                sourceNodeId: res.node.id,
+                relationType: "SUPPORTED_BY",
+                targetNodeId: sourceNode.id,
+                confidence,
+                importance: res.node.importance,
+                ownerId,
+                projectId,
+                deviceId,
+                sessionId,
+                memoryScope,
+                sourceMemoryCategory: m.category,
+                sourceMemoryIds: [m.id],
+                provenance: [
+                  {
+                    source: `memory:${m.id}:source`,
+                    sourceType: "RESEARCH_EVIDENCE",
+                    timestamp: now,
+                    confidence,
+                    supportingEvidence: sanitizeText(sourceUrl),
+                    sourceId: m.id,
+                  },
+                ],
+                nodeStore: this._nodeStore,
+              });
+              edgesCreatedOrUpdated++;
+            } catch (err: any) {
+              warnings.push(`source link failed for ${m.id}: ${err?.message || err}`);
+            }
           }
         }
       }

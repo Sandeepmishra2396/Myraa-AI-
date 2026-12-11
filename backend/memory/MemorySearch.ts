@@ -608,9 +608,9 @@ function computeUnifiedRelevance(params: {
       memory.category === "decision");
   const finalRecencyScore = isDurableHistorical ? Math.max(0.25, rawRecency) : rawRecency;
 
-  // 9. Freshness (stale conversation_extracted/task gets mild penalty; never discards durable history)
+  // 9. Freshness (stale research_knowledge gets stronger penalty; never discards durable history)
   const freshnessScore = freshness.isStale
-    ? -(0.6 * (freshness.staleProbability ?? 1))
+    ? -((knowledgeType === "research_knowledge" ? 1.25 : 0.6) * (freshness.staleProbability ?? 1))
     : 0;
 
   // 10. Static priority tie-breaker (small so high importance never drags irrelevant memories up)

@@ -37,14 +37,34 @@ export class BrowserTabManager {
   }
 
   /**
+   * Validates that tab URLs use safe schemes (about:blank, http:, https:).
+   */
+  private _assertSafeTabUrl(url: string): string {
+    const clean = (url || "about:blank").replace(/[\u0000-\u001F\u007F]/g, "").trim();
+    if (!clean || clean.toLowerCase() === "about:blank") {
+      return "about:blank";
+    }
+    const lower = clean.toLowerCase();
+    if (/^(?:javascript|data|blob|file|vbscript|filesystem):/i.test(lower)) {
+      throw new Error(`SECURITY_VIOLATION: Blocked unsafe browser scheme in tab URL '${clean}'.`);
+    }
+    const parsed = new URL(clean);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`SECURITY_VIOLATION: Unsupported browser tab URL protocol '${parsed.protocol}'.`);
+    }
+    return clean;
+  }
+
+  /**
    * Create and open a new tab. If MAX_OPEN_TABS is reached, oldest inactive tab is pruned.
    */
   public createTab(url = "about:blank", title = "New Tab"): BrowserTabContext {
+    const safeUrl = this._assertSafeTabUrl(url);
     if (this._tabs.size >= MAX_OPEN_TABS) {
       this._pruneOldestInactiveTab();
     }
 
-    const tab = this._createTabRecord(url, title);
+    const tab = this._createTabRecord(safeUrl, title);
     this._tabs.set(tab.tabId, tab);
     this._activeTabId = tab.tabId;
     return tab;
@@ -133,14 +153,15 @@ export class BrowserTabManager {
    * Record navigation to a new URL inside a tab, updating its history stack.
    */
   public navigateTab(tabId: string, newUrl: string, title?: string): BrowserTabContext | null {
+    const safeUrl = this._assertSafeTabUrl(newUrl);
     const tab = this._tabs.get(tabId);
     if (!tab) return null;
 
     // Truncate forward history if navigating from a past index
     const historySlice = tab.history.slice(0, tab.historyIndex + 1);
-    historySlice.push(newUrl);
+    historySlice.push(safeUrl);
 
-    tab.url = newUrl;
+    tab.url = safeUrl;
     if (title) tab.title = title;
     tab.history = historySlice;
     tab.historyIndex = historySlice.length - 1;

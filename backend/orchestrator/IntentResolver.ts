@@ -535,6 +535,25 @@ export class IntentResolver {
       };
     }
 
+    // -------------------------------------------------------------------------
+    // G. Natural-Language Web / Documentation Research Classification
+    //    Strictly guarded against false-positives on casual conversation,
+    //    greetings, personal questions, jokes, or simple chit-chat.
+    // -------------------------------------------------------------------------
+    const researchClassification = this._detectNaturalResearchIntent(raw, lower);
+    if (researchClassification) {
+      return {
+        intent: "WEB_RESEARCH",
+        targetDevice: "BROWSER",
+        capability: "code.research",
+        entity: raw,
+        arguments: researchClassification,
+        contextId: ctx.contextId,
+        conversationState: snapshot,
+        requiresConfirmation: false,
+      };
+    }
+
     // Fallback general intent
     const fallbackDevice = this.resolveTargetDevice(raw, "DESKTOP", secContext);
     return {
@@ -546,6 +565,61 @@ export class IntentResolver {
       contextId: ctx.contextId,
       conversationState: snapshot,
       requiresConfirmation: false,
+    };
+  }
+
+  /**
+   * Detect genuine natural-language research requests while protecting
+   * normal conversation / casual chat from unnecessary web research.
+   */
+  private _detectNaturalResearchIntent(
+    raw: string,
+    lower: string,
+  ): Record<string, unknown> | null {
+    if (!raw || raw.trim().length < 6) return null;
+
+    // 1. Explicit exclusion of casual chat, greetings, personal queries, creative writing
+    const isCasualChat =
+      /^(?:hi|hello|hey|namaste|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|kya\s+haal|kaise\s+ho|thanks|thank\s+you|bye|ok|okay|nice|cool|lol|haha)[.!?\s]*$/i.test(
+        lower,
+      ) ||
+      /\b(?:tell\s+me\s+a\s+joke|joke\s+sunao|write\s+a\s+poem|my\s+name\s+is|what\s+is\s+my\s+name|remember\s+that\s+i|how\s+was\s+your\s+day|who\s+are\s+you)\b/i.test(
+        lower,
+      );
+
+    if (isCasualChat) {
+      return null;
+    }
+
+    // 2. Explicit research signals (EN + Hinglish)
+    const hasResearchVerbOrCue =
+      /\b(?:research|investigate|look\s+up|fact[\s-]check|verify\s+from|find\s+(?:verified|official)\s+(?:info|docs?|documentation|benchmarks?|evidence|sources?)|compare\s+.+\s+(?:vs\.?|versus|against|with)|official\s+docs?\s+(?:check|dekho|par|me|mein)|docs?\s+check\s+karo|research\s+karo|web\s+par\s+(?:research|verify|check)|cite\s+sources)\b/i.test(
+        lower,
+      ) ||
+      /^(?:research|investigate|benchmark|fact-check)\s+/i.test(lower);
+
+    if (!hasResearchVerbOrCue) {
+      return null;
+    }
+
+    const depth =
+      /\b(?:deep|thorough|comprehensive|detailed|exhaustive|in-depth|full\s+analysis)\b/i.test(lower)
+        ? "deep"
+        : /\b(?:quick|brief|short|summary|fast)\b/i.test(lower)
+          ? "quick"
+          : "standard";
+
+    const requireOfficial =
+      /\b(?:official\s+docs?|official\s+documentation|official\s+source|primary\s+source|vendor\s+docs?)\b/i.test(
+        lower,
+      );
+
+    return {
+      question: raw.trim(),
+      depth,
+      requireOfficial,
+      scope: requireOfficial ? "official_only" : "web_and_docs",
+      maxSources: depth === "deep" ? 8 : depth === "quick" ? 3 : 5,
     };
   }
 

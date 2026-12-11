@@ -21,6 +21,7 @@ import type {
 import { researchSecurityGate } from "./ResearchSecurityGate.ts";
 import { sourceReliabilityEngine } from "./SourceReliabilityEngine.ts";
 import { researchClaimExtractor } from "./ResearchClaimExtractor.ts";
+import { classifySourceType } from "./SourceFetcher.ts";
 import type { ResearchClaim } from "./AdvancedResearchTypes.ts";
 import crypto from "crypto";
 
@@ -38,7 +39,10 @@ export class BrowserContextResearcher {
    * Process a browser page context for research.
    * Sanitizes all page content before extraction.
    */
-  public async processPageContext(ctx: BrowserPageContext): Promise<BrowserContextResult | null> {
+  public async processPageContext(
+    ctx: BrowserPageContext,
+    opts?: { projectVersion?: string; queryKeywords?: string[]; question?: string }
+  ): Promise<BrowserContextResult | null> {
     // 1. Validate URL
     const urlCheck = await researchSecurityGate.validateUrl(ctx.currentUrl);
     if (!urlCheck.safe) {
@@ -63,14 +67,28 @@ export class BrowserContextResearcher {
       return null;
     }
 
-    // 4. Classify source type from URL
+    // 4. Classify source type from URL and extract version metadata
     const sourceType = this._classifyFromUrl(ctx.currentUrl);
+    const contentHash = crypto
+      .createHash("sha256")
+      .update(secCheck.sanitizedContent)
+      .digest("hex");
+    const versionMatch =
+      (ctx.pageTitle || "").match(/(?:v|version|ver)[.:\s]*(\d+\.\d+(?:\.\d+)?)/i) ||
+      ctx.currentUrl.match(/(?:\/v|\/)(\d+\.\d+(?:\.\d+)?)(?:\/|$|\?)/i) ||
+      secCheck.sanitizedContent.slice(0, 1200).match(/(?:v|version)[.:\s]+(\d+\.\d+(?:\.\d+)?)/i);
+    const sourceVersion = versionMatch ? versionMatch[1] : undefined;
 
-    // 5. Compute reliability
+    // 5. Compute reliability with projectVersion & queryKeywords when provided
     const reliability = sourceReliabilityEngine.score({
       url: ctx.currentUrl,
       sourceType,
       contentLength: secCheck.sanitizedContent.length,
+      publishedAt: ctx.publishedAt,
+      projectVersion: opts?.projectVersion,
+      sourceVersion,
+      queryKeywords: opts?.queryKeywords,
+      content: secCheck.sanitizedContent,
     });
 
     // 6. Build ResearchSource from browser context
@@ -83,10 +101,13 @@ export class BrowserContextResearcher {
       fetchedAt: ctx.capturedAt,
       reliability,
       injectionDetected: secCheck.injectionDetected,
+      publishedAt: ctx.publishedAt,
+      contentHash,
+      detectedVersion: sourceVersion,
     };
 
-    // 7. Extract claims from the page
-    const claims = researchClaimExtractor.extract(source, ctx.pageTitle);
+    // 7. Extract claims from the page (against explicit question if given, else pageTitle)
+    const claims = researchClaimExtractor.extract(source, opts?.question || ctx.pageTitle);
 
     return {
       source,
@@ -115,25 +136,7 @@ export class BrowserContextResearcher {
   // ---------------------------------------------------------------------------
 
   private _classifyFromUrl(url: string): SourceType {
-    try {
-      const { hostname } = new URL(url);
-      const h = hostname.toLowerCase();
-      if (
-        h.includes("ai.google.dev") ||
-        h.includes("developers.google.com") ||
-        h.includes("developer.mozilla.org") ||
-        h.includes("typescriptlang.org") ||
-        h.includes("react.dev") ||
-        h.includes("vitejs.dev")
-      ) {
-        return "OFFICIAL_DOCUMENTATION";
-      }
-      if (h.includes("github.com")) return "OFFICIAL_GITHUB";
-      if (h.includes("stackoverflow.com") || h.includes("reddit.com")) return "COMMUNITY";
-      return "TRUSTED_TECHNICAL_SOURCE";
-    } catch {
-      return "UNKNOWN";
-    }
+    return classifySourceType(url);
   }
 }
 

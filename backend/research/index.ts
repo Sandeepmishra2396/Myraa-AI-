@@ -14,6 +14,17 @@ export { duplicateSourceDetector } from "./DuplicateSourceDetector.ts";
 export { epistemicVerifier } from "./EpistemicVerifier.ts";
 export { sourceReliabilityEngine } from "./SourceReliabilityEngine.ts";
 export { researchQueryPlanner } from "./ResearchQueryPlanner.ts";
+export {
+  researchMemoryBridge,
+  ResearchMemoryBridge,
+  MAX_RESEARCH_PROPOSALS_PER_REQUEST,
+  MIN_RESEARCH_PROPOSAL_CONFIDENCE,
+  type ResearchMemoryBridgeOptions,
+  type ResearchMemoryProposalInput,
+  type ResearchMemoryProposalResult,
+  type ResearchMemoryProposalSummary,
+  type RejectedResearchClaimSummary,
+} from "./ResearchMemoryBridge.ts";
 
 export type {
   ResearchQueryRequest,

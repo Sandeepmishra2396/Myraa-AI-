@@ -19,10 +19,11 @@ import type {
 } from "./AdvancedResearchTypes.ts";
 import { researchSecurityGate } from "./ResearchSecurityGate.ts";
 
-// Sentence splitter with basic NLP heuristics
+// Sentence splitter with basic NLP heuristics preserving paragraph/newline boundaries
 function splitIntoSentences(text: string): string[] {
   return text
-    .replace(/([.!?])\s+(?=[A-Z])/g, "$1\n")
+    .replace(/\r\n/g, "\n")
+    .replace(/([.!?])\s+(?=[A-Z0-9"'(])/g, "$1\n")
     .split("\n")
     .map((s) => s.trim())
     .filter((s) => s.length > 20 && s.length < 1500); // Reasonable claim length
@@ -44,6 +45,7 @@ const CLAIM_SIGNAL_PATTERNS: RegExp[] = [
   /\bexample\b/i,
   /\busage\b/i,
   /\bapi\s+(returns?|takes?|accepts?|expects?)\b/i,
+  /\b(defaults?\s+to|introduced\s+in|removed\s+in|enforces?|limits?|uses?|provides?|enables?|allows?|returns?|throws?)\b/i,
 ];
 
 // Version extraction pattern
@@ -52,7 +54,8 @@ const VERSION_PATTERN = /(?:v|version\s*)(\d+\.\d+(?:\.\d+)?)/i;
 export class ResearchClaimExtractor {
   /**
    * Extract structured claims from a sanitized research source.
-   * Returns an array of ResearchClaims — empty if source is too short or invalid.
+   * Preserves source publication timestamps and separates concise claim summaries
+   * from verbatim multi-sentence source evidence excerpts.
    */
   public extract(source: ResearchSource, topic: string): ResearchClaim[] {
     const claims: ResearchClaim[] = [];
@@ -60,21 +63,38 @@ export class ResearchClaimExtractor {
 
     if (!content || content.length < 100) return claims;
 
-    // Split into candidate sentences
     const sentences = splitIntoSentences(content);
+    const seenClaims = new Set<string>();
+    const sourcePublishedAt = source.publishedAt || source.reliability?.publishedAt;
+    const sourceLastUpdatedAt = source.lastUpdatedAt || source.reliability?.lastUpdatedAt;
+    const sourceAuthor = source.author || source.reliability?.author;
 
-    for (const sentence of sentences) {
-      // Only extract sentences with clear claim signals
+    for (let i = 0; i < sentences.length; i++) {
+      const sentence = sentences[i];
       const isSignificant = CLAIM_SIGNAL_PATTERNS.some((p) => p.test(sentence));
       if (!isSignificant) continue;
 
-      // Security validate the claim text
-      const { valid, sanitizedClaim } = researchSecurityGate.validateClaim(sentence);
+      // 1. Validate raw matched sentence
+      const { valid, sanitizedClaim: sanitizedSentence } = researchSecurityGate.validateClaim(sentence);
       if (!valid) continue;
 
-      // Extract version mention
-      const versionMatch = sentence.match(VERSION_PATTERN);
-      const version = versionMatch ? versionMatch[1] : undefined;
+      // 2. Build concise claim summary distinct from full verbatim context passage
+      const claimSummary = this._summarizeClaim(sanitizedSentence);
+      const summaryCheck = researchSecurityGate.validateClaim(claimSummary);
+      if (!summaryCheck.valid || !summaryCheck.sanitizedClaim) continue;
+
+      const finalClaim = summaryCheck.sanitizedClaim;
+      const dedupeKey = finalClaim.toLowerCase();
+      if (seenClaims.has(dedupeKey)) continue;
+      seenClaims.add(dedupeKey);
+
+      // 3. Build actual verbatim source evidence excerpt (surrounding passage in source.sanitizedContent)
+      const verbatimEvidence = this._extractVerbatimEvidence(sentences, i, sanitizedSentence);
+
+      // 4. Extract version mention
+      const versionMatch =
+        sanitizedSentence.match(VERSION_PATTERN) || source.detectedVersion?.match(/(\d+\.\d+(?:\.\d+)?)/);
+      const version = versionMatch ? versionMatch[1] : source.detectedVersion;
 
       // Confidence is based on source reliability + specificity
       const confidence = Math.min(
@@ -84,8 +104,8 @@ export class ResearchClaimExtractor {
 
       const claim: ResearchClaim = {
         id: crypto.randomUUID(),
-        claim: sanitizedClaim,
-        evidence: sanitizedClaim, // Evidence is the claim itself from a trusted source
+        claim: finalClaim,
+        evidence: verbatimEvidence,
         sourceId: source.id,
         sourceUrl: source.url,
         sourceTitle: source.title,
@@ -93,7 +113,9 @@ export class ResearchClaimExtractor {
         reliability: source.reliability,
         confidence,
         version,
-        publishedAt: undefined, // Could be enhanced with DOM date extraction
+        publishedAt: sourcePublishedAt,
+        ...(sourceLastUpdatedAt ? { lastUpdatedAt: sourceLastUpdatedAt } : {}),
+        ...(sourceAuthor ? { author: sourceAuthor } : {}),
         extractedAt: Date.now(),
         supports: [],
         contradicts: [],
@@ -106,6 +128,48 @@ export class ResearchClaimExtractor {
     }
 
     return claims;
+  }
+
+  private _summarizeClaim(sentence: string): string {
+    let summary = sentence
+      .replace(/^(?:note that|importantly,|however,|for example,|in practice,|additionally,|moreover,|specifically,)\s+/i, "")
+      .replace(/\s+\([^)]{12,}\)/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+
+    if (summary.length > 220) {
+      const clauseCut = summary.search(/[,;]\s+(?:and|while|which|whereas|because)\s+/i);
+      if (clauseCut > 45 && clauseCut <= 220) {
+        summary = summary.slice(0, clauseCut).trim();
+        if (!/[.!?]$/.test(summary)) summary += ".";
+      } else {
+        summary = summary.slice(0, 217).trimEnd() + "...";
+      }
+    }
+
+    return summary || sentence;
+  }
+
+  private _extractVerbatimEvidence(
+    sentences: string[],
+    index: number,
+    fallbackSentence: string
+  ): string {
+    const snippetParts: string[] = [];
+    if (index > 0 && sentences[index - 1].length <= 220) {
+      snippetParts.push(sentences[index - 1]);
+    }
+    snippetParts.push(sentences[index]);
+    if (snippetParts.join(" ").length < 280 && index + 1 < sentences.length) {
+      snippetParts.push(sentences[index + 1]);
+    }
+
+    const rawExcerpt = snippetParts.join(" ").slice(0, 500).trim();
+    const checked = researchSecurityGate.validateClaim(rawExcerpt);
+    if (checked.valid && checked.sanitizedClaim) {
+      return checked.sanitizedClaim;
+    }
+    return fallbackSentence;
   }
 
   /**

@@ -431,9 +431,17 @@ export async function callDesktopAgent(
   try {
     _logCommand(`EXECUTE ${effectiveTool} ${JSON.stringify(effectiveArgs)}`);
     _logJson("info", "tool_execute", { tool: effectiveTool, args: effectiveArgs });
+    const rawTimeoutSec =
+      typeof effectiveArgs?.timeout === "number" && Number.isFinite(effectiveArgs.timeout)
+        ? Math.max(1, Math.min(120, Math.floor(effectiveArgs.timeout)))
+        : undefined;
+    const rpcTimeoutMs =
+      rawTimeoutSec !== undefined
+        ? Math.min(130_000, Math.max(DESKTOP_AGENT_TIMEOUT, (rawTimeoutSec + 5) * 1000))
+        : DESKTOP_AGENT_TIMEOUT;
     const timer = setTimeout(
       () => controller.abort(),
-      DESKTOP_AGENT_TIMEOUT,
+      rpcTimeoutMs,
     );
 
     const res = await fetch(`${DESKTOP_AGENT_URL}/execute`, {
@@ -497,6 +505,75 @@ export async function callDesktopAgent(
     _logError(`AGENT_UNREACHABLE ${tool}: ${msg}`);
     _logJson("error", "tool_unreachable", { tool, error: msg });
     return { ok: false, error: msg };
+  } finally {
+    activeControllers.delete(controller);
+  }
+}
+
+export interface DesktopBrowserDomSnapshot {
+  url?: string;
+  title?: string;
+  html?: string;
+  visibleText?: string;
+  extractedFrom?: string;
+}
+
+/**
+ * Fetch the active Playwright page's live DOM and visible text via the authenticated
+ * `/browser/extract` desktop agent endpoint without spinning up a new process when offline.
+ */
+export async function extractDesktopBrowserDom(
+  selector?: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; dom?: DesktopBrowserDomSnapshot; error?: string }> {
+  if (signal?.aborted) {
+    return { ok: false, error: "Aborted" };
+  }
+
+  const isCloud =
+    (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
+    process.env.SORA_LAUNCHED_BY !== "electron" &&
+    process.env.MYRAA_LOCAL_DESKTOP !== "true";
+  if (isCloud) {
+    return { ok: false, error: "Direct DOM extract endpoint unavailable in cloud mode." };
+  }
+
+  const controller = new AbortController();
+  activeControllers.add(controller);
+  if (signal) {
+    signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+
+  try {
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(`${DESKTOP_AGENT_URL}/browser/extract`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+      },
+      body: JSON.stringify(selector ? { selector } : {}),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      return { ok: false, error: `Desktop agent HTTP ${res.status}: ${errText.slice(0, 160)}` };
+    }
+
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      result?: DesktopBrowserDomSnapshot;
+      error?: string;
+    };
+    if (!payload?.ok || !payload.result) {
+      return { ok: false, error: payload?.error || "Empty DOM extract response" };
+    }
+
+    return { ok: true, dom: payload.result };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "Desktop browser extract unavailable" };
   } finally {
     activeControllers.delete(controller);
   }

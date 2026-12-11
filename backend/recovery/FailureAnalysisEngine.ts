@@ -134,6 +134,14 @@ export class FailureAnalysisEngine {
         risk = "HIGH";
         break;
 
+      case "LINT_ERROR":
+        likelyCause = "Static linter rule violation (unused symbol, formatting, or unsafe pattern).";
+        alternativeCauses.push("Missing import cleanup", "Strict lint configuration rule");
+        recommendedRecovery = "Propose minimal lint fix patch grounded in linter file/line diagnostics.";
+        confidence = 0.92;
+        risk = "LOW";
+        break;
+
       case "TEST_FAILURE":
         likelyCause = "Test assertion mismatch between expected and actual behavior.";
         alternativeCauses.push(

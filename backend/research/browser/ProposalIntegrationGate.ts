@@ -19,7 +19,11 @@ import type {
   ProposalLifecycleState,
 } from "./AdaptiveIngestionTypes.ts";
 import { knowledgeNodeStore, KnowledgeNodeStore } from "../../knowledge/KnowledgeNodeStore.ts";
-import type { KnowledgeNode } from "../../knowledge/KnowledgeGraphTypes.ts";
+import { knowledgeGraphCoordinator } from "../../knowledge/KnowledgeGraphCoordinator.ts";
+import { emergencyStopCoordinator } from "../../remote/EmergencyStopCoordinator.ts";
+import { securityPolicyEngine } from "../../security/SecurityPolicyEngine.ts";
+import { outputDataFirewall } from "../../security/OutputDataFirewall.ts";
+import { DEFAULT_GRAPH_OWNER, type KnowledgeNode } from "../../knowledge/KnowledgeGraphTypes.ts";
 
 export interface ApprovalOptions {
   approver: string;
@@ -213,6 +217,28 @@ export class ProposalIntegrationGate {
       throw new Error(`PROPOSAL_NOT_FOUND: Proposal with ID "${proposalId}" does not exist.`);
     }
 
+    // Invariant: Emergency Stop & LOCKDOWN check prior to any state integration
+    if (emergencyStopCoordinator.isActive()) {
+      throw new Error("EMERGENCY_STOP_ACTIVE: Cannot integrate proposal while Emergency Stop is active.");
+    }
+    if (securityPolicyEngine.getMode() === "LOCKDOWN") {
+      throw new Error("LOCKDOWN_ACTIVE: Cannot integrate proposal during Security Lockdown.");
+    }
+
+    // Invariant: Human actor required for integration as well
+    const actorClean = (options.actor || "").toLowerCase().trim();
+    if (
+      !actorClean ||
+      actorClean === "ai" ||
+      actorClean === "assistant" ||
+      actorClean === "myraa" ||
+      actorClean === "self" ||
+      actorClean.includes("agent") ||
+      actorClean.includes("system")
+    ) {
+      throw new Error("UNAUTHORIZED_SELF_APPROVAL: AI/system actors cannot execute proposal integration.");
+    }
+
     // Invariant: Proposal must be in APPROVED state
     if (proposal.lifecycleState !== "APPROVED" || proposal.approval.status !== "APPROVED") {
       throw new Error(`INTEGRATION_FORBIDDEN: Proposal "${proposalId}" is not approved (state: ${proposal.lifecycleState}).`);
@@ -228,51 +254,91 @@ export class ProposalIntegrationGate {
       targetStore = targetStore || "KNOWLEDGE_GRAPH";
       const payload = proposal.payload;
 
+      // Redact any secrets/PII before writing to KG
+      const cleanSummary = outputDataFirewall.sanitizeResult(payload.summary || "", {
+        toolName: "ProposalIntegrationGate",
+      }).sanitized;
+      const cleanCanonicalName = outputDataFirewall.sanitizeResult(payload.canonicalName || "", {
+        toolName: "ProposalIntegrationGate",
+      }).sanitized;
+      const cleanExcerpt = outputDataFirewall.sanitizeResult(
+        proposal.provenance.sourceExcerpts[0] || payload.summary || "",
+        { toolName: "ProposalIntegrationGate" }
+      ).sanitized;
+      const rawAttrs = {
+        ...payload.attributes,
+        summary: cleanSummary,
+        domain: payload.targetDomain,
+        isBreakingChange: payload.isBreakingChange || false,
+        deprecationNotice: payload.deprecationNotice || null,
+        proposalId: proposal.id,
+        governedApprover: proposal.approval.approver,
+      };
+      const cleanAttrs = outputDataFirewall.sanitizeResult(rawAttrs, {
+        toolName: "ProposalIntegrationGate",
+      }).sanitized;
+
       // Check existing node for snapshot
-      const existing = this._nodeStore.findByCanonicalName(payload.canonicalName);
+      const existing = this._nodeStore.findByCanonicalName(cleanCanonicalName);
       if (existing.length > 0) {
         preIntegrationSnapshot = JSON.parse(JSON.stringify(existing[0]));
       }
 
-      // Create or update node in Knowledge Graph Node Store
-      const node: KnowledgeNode = {
-        id: `kg_node_prop_${crypto.randomBytes(4).toString("hex")}`,
-        type: payload.entityType,
-        canonicalName: payload.canonicalName,
-        aliases: [payload.canonicalName.toLowerCase()],
-        attributes: {
-          ...payload.attributes,
-          summary: payload.summary,
-          domain: payload.targetDomain,
-          isBreakingChange: payload.isBreakingChange || false,
-          deprecationNotice: payload.deprecationNotice || null,
-          proposalId: proposal.id,
-        },
-        confidence: proposal.provenance.confidence,
-        importance: payload.isBreakingChange ? 5 : 3,
-        createdAt: now,
-        updatedAt: now,
-        firstObservedAt: proposal.provenance.capturedAt || now,
-        lastObservedAt: now,
-        status: "ACTIVE",
-        provenance: [
-          {
-            source: proposal.provenance.sourceUrls[0] || "PROPOSAL_INGESTION",
-            sourceType: "RESEARCH_EVIDENCE",
-            timestamp: now,
-            confidence: proposal.provenance.confidence,
-            supportingEvidence: proposal.provenance.sourceExcerpts[0] || payload.summary,
-            sourceId: proposal.id,
-          },
-        ],
-        sourceMemoryIds: [],
-        sourceContextIds: [],
-        sourceTaskIds: [],
-        sourceResearchIds: [proposal.id],
-      };
-
-      const storedNode = this._nodeStore.addNode(node);
-      integratedEntityId = storedNode.id;
+      if (this._nodeStore === knowledgeNodeStore) {
+        // Route through governed KnowledgeGraphCoordinator (enforces store assertions & persistence)
+        const storedNode = await knowledgeGraphCoordinator.createNode({
+          type: payload.entityType,
+          canonicalName: cleanCanonicalName,
+          aliases: [cleanCanonicalName.toLowerCase()],
+          attributes: cleanAttrs,
+          confidence: proposal.provenance.confidence,
+          importance: payload.isBreakingChange ? 5 : 3,
+          ownerId: DEFAULT_GRAPH_OWNER,
+          provenance: [
+            {
+              source: proposal.provenance.sourceUrls[0] || "PROPOSAL_INGESTION",
+              sourceType: "RESEARCH_EVIDENCE",
+              timestamp: now,
+              confidence: proposal.provenance.confidence,
+              supportingEvidence: cleanExcerpt,
+              sourceId: proposal.id,
+            },
+          ],
+        });
+        integratedEntityId = storedNode.id;
+      } else {
+        // Isolated injected KnowledgeNodeStore (unit tests)
+        const node: KnowledgeNode = {
+          id: `kg_node_prop_${crypto.randomBytes(4).toString("hex")}`,
+          type: payload.entityType,
+          canonicalName: cleanCanonicalName,
+          aliases: [cleanCanonicalName.toLowerCase()],
+          attributes: cleanAttrs,
+          confidence: proposal.provenance.confidence,
+          importance: payload.isBreakingChange ? 5 : 3,
+          createdAt: now,
+          updatedAt: now,
+          firstObservedAt: proposal.provenance.capturedAt || now,
+          lastObservedAt: now,
+          status: "ACTIVE",
+          provenance: [
+            {
+              source: proposal.provenance.sourceUrls[0] || "PROPOSAL_INGESTION",
+              sourceType: "RESEARCH_EVIDENCE",
+              timestamp: now,
+              confidence: proposal.provenance.confidence,
+              supportingEvidence: cleanExcerpt,
+              sourceId: proposal.id,
+            },
+          ],
+          sourceMemoryIds: [],
+          sourceContextIds: [],
+          sourceTaskIds: [],
+          sourceResearchIds: [proposal.id],
+        };
+        const storedNode = this._nodeStore.addNode(node);
+        integratedEntityId = storedNode.id;
+      }
     } else {
       // Skill Proposal Integration
       targetStore = targetStore || "SKILL_REGISTRY";

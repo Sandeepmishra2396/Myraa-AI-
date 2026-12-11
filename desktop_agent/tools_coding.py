@@ -172,7 +172,24 @@ def run_python_script(args: Dict[str, Any]) -> Dict[str, Any]:
     script_args: List[str] = args.get("args") or []
     if isinstance(script_args, str):
         script_args = [script_args]
-    timeout = int(args.get("timeout", 30))
+    try:
+        raw_timeout = int(args.get("timeout", 20))
+    except (TypeError, ValueError):
+        raise ToolError("Parameter 'timeout' must be an integer.")
+    timeout = max(1, min(120, raw_timeout))
+
+    raw_cwd = args.get("cwd")
+    if raw_cwd is not None:
+        raw_cwd_str = str(raw_cwd).strip()
+        if not raw_cwd_str or raw_cwd_str.startswith(("\\\\", "//")):
+            raise ToolError("Access denied: Invalid or UNC working directory.")
+        cwd_path = Path(os.path.expandvars(os.path.expanduser(raw_cwd_str))).resolve()
+        _ensure_safe(cwd_path)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise ToolError(f"Working directory does not exist: {cwd_path}")
+    else:
+        cwd_path = p.parent.resolve()
+        _ensure_safe(cwd_path)
 
     cmd = [interpreter, str(p)] + [str(a) for a in script_args]
     try:
@@ -181,7 +198,7 @@ def run_python_script(args: Dict[str, Any]) -> Dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=timeout,
-            cwd=str(p.parent),
+            cwd=str(cwd_path),
         )
     except subprocess.TimeoutExpired:
         return {
@@ -224,8 +241,37 @@ def run_shell_command(args: Dict[str, Any]) -> Dict[str, Any]:
     cmd_str = str(command).strip()
     cmd_lower = cmd_str.lower()
     shell_type = str(args.get("shell", "powershell")).strip().lower()
-    timeout = int(args.get("timeout", 30))
-    cwd = args.get("cwd") or os.getcwd()
+    try:
+        raw_timeout = int(args.get("timeout", 20))
+    except (TypeError, ValueError):
+        raise ToolError("Parameter 'timeout' must be an integer.")
+    timeout = max(1, min(120, raw_timeout))
+
+    raw_cwd = args.get("cwd") or os.getcwd()
+    raw_cwd_str = str(raw_cwd).strip()
+    if not raw_cwd_str or raw_cwd_str.startswith(("\\\\", "//")):
+        raise ToolError("Access denied: Invalid or UNC working directory.")
+    for part in Path(raw_cwd_str).parts:
+        if part in ("..", "..."):
+            raise ToolError("Access denied: Directory traversal (..) detected in cwd.")
+    cwd_path = Path(os.path.expandvars(os.path.expanduser(raw_cwd_str))).resolve()
+    _ensure_safe(cwd_path)
+    if not cwd_path.exists() or not cwd_path.is_dir():
+        raise ToolError(f"Working directory does not exist: {cwd_path}")
+
+    # 0. Block command chaining, subshell substitution, pipes, and control newlines
+    if any(ch in cmd_str for ch in ("\r", "\n", "\x00")):
+        raise ToolError(
+            "Command blocked for safety: Multiline or control characters are prohibited."
+        )
+
+    CHAINING_TOKENS = (";", "&&", "||", "|", "`", "$(", "<(", ">(", "&")
+    for tok in CHAINING_TOKENS:
+        if tok in cmd_str:
+            raise ToolError(
+                f"Command blocked for safety (contains chaining/subshell operator '{tok}'). "
+                "Command chaining, pipes, backticks, and subshell substitution are prohibited."
+            )
 
     # 1. Block destructive commands & administrative tamper tools
     BLOCKED_PATTERNS = [
@@ -259,7 +305,7 @@ def run_shell_command(args: Dict[str, Any]) -> Dict[str, Any]:
             )
 
     # 3. Allowlist of permitted developer tools and safe system commands
-    APPROVED_PREFIXES = (
+    APPROVED_COMMANDS = {
         "npm", "npx", "pnpm", "yarn",
         "pip", "pip3", "python", "python3", "py",
         "git", "node", "tsc", "tsx",
@@ -267,11 +313,16 @@ def run_shell_command(args: Dict[str, Any]) -> Dict[str, Any]:
         "dir", "echo", "type", "where", "which",
         "hostname", "whoami",
         "get-process", "get-service", "get-childitem",
-        "set-executionpolicy remotesigned",
-    )
+    }
     tokens = cmd_lower.split()
-    first_token = tokens[0].replace(".exe", "").strip() if tokens else ""
-    if not any(cmd_lower.startswith(p) or first_token == p for p in APPROVED_PREFIXES):
+    raw_first = tokens[0] if tokens else ""
+    first_token = raw_first
+    for ext in (".exe", ".cmd", ".bat"):
+        if first_token.endswith(ext):
+            first_token = first_token[: -len(ext)]
+            break
+    is_exec_policy = bool(re.match(r"^set-executionpolicy\s+remotesigned(?:\s|$)", cmd_lower))
+    if ("/" in raw_first or "\\" in raw_first) or (first_token not in APPROVED_COMMANDS and not is_exec_policy):
         raise ToolError(
             f"Command '{first_token}' blocked: Unrestricted shell execution is disabled. "
             "Only approved developer commands (npm, pip, python, git, node, etc.) are permitted."
@@ -295,7 +346,7 @@ def run_shell_command(args: Dict[str, Any]) -> Dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=timeout,
-            cwd=str(cwd),
+            cwd=str(cwd_path),
             encoding="utf-8",
             errors="replace",
         )

@@ -93,8 +93,10 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
 
     it("selects only scoped, relevant files without full-workspace dump", () => {
       const proj = projectSubsystemDetector.discoverProject("QYROX ka login issue investigate karo");
-      expect(proj.relevantFiles).toContain("src/auth.ts");
+      expect(proj.relevantFiles.length).toBeGreaterThan(0);
       expect(proj.relevantFiles.length).toBeLessThan(10);
+      expect(proj.relevantFiles.some((f) => /security|auth|permission/i.test(f))).toBe(true);
+      expect(proj.relevantFiles).not.toContain("src/auth.ts");
     });
   });
 
@@ -319,19 +321,21 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
       });
       expect(planRes.status).toBe("AWAITING_USER_APPROVAL");
 
-      // Step 2: User explicitly approves execution
+      // Step 2: User explicitly approves execution with cryptographic approvalToken
       const execRes = await autonomousCodingEngineer.processRequest({
         goal: "QYROX ka login issue investigate karo",
         file: "src/auth.ts",
         userApprovalGranted: true,
         changeSetId: planRes.changeSet?.changeSetId,
+        approvalToken: planRes.changeSet?.approvalToken,
       });
 
       expect(execRes.status).toBe("COMPLETED");
-      expect(execRes.verificationReport?.verified).toBe(true);
-      expect(execRes.verificationReport?.exitCode).toBe(0);
+      expect(execRes.verificationReport?.status).toBe("UNVERIFIED");
+      expect(execRes.verificationReport?.verified).toBe(false);
+      expect(execRes.changeSet?.executionStatus).toBe("EXECUTED");
       expect(execRes.finalReport?.filesChanged).toContain("src/auth.ts");
-      expect(execRes.finalAnswer).toContain("Verified: Action successfully executed and verified");
+      expect(execRes.finalAnswer).toContain("UNVERIFIED");
     });
 
     it("handles failed verification without blind rollback and prepares rollback proposal", async () => {
@@ -351,12 +355,13 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
         file: "src/auth.ts",
       });
 
-      // Step 2: Execute
+      // Step 2: Execute with cryptographic approvalToken
       const execRes = await autonomousCodingEngineer.processRequest({
         goal: "Fix auth syntax",
         file: "src/auth.ts",
         userApprovalGranted: true,
         changeSetId: planRes.changeSet?.changeSetId,
+        approvalToken: planRes.changeSet?.approvalToken,
       });
 
       expect(execRes.status).toBe("FAILED");
@@ -420,6 +425,7 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
         file: "src/auth.ts",
         userApprovalGranted: true,
         changeSetId: planRes.changeSet?.changeSetId,
+        approvalToken: planRes.changeSet?.approvalToken,
       });
 
       expect(execRes.status).toBe("BLOCKED");
@@ -494,16 +500,26 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
       expect(step1.changeSet?.executionStatus).toBe("PENDING");
       expect(step1.approvalPrompt).toBe("Ye changes apply kar doon?");
 
-      // Step 2: User says "haan kar do" -> approves and applies
-      const step2 = await autonomousCodingEngineer.processRequest({
+      // Step 2: Plain-text "haan kar do" without approvalToken is blocked (fail-closed)
+      const blockedStep2 = await autonomousCodingEngineer.processRequest({
         goal: "haan kar do",
         changeSetId: step1.changeSet?.changeSetId,
       });
+      expect(blockedStep2.status).toBe("BLOCKED");
+      expect(blockedStep2.blockReason).toContain("APPROVAL_TOKEN_REQUIRED");
+
+      // Step 3: Approving with cryptographic approvalToken completes lifecycle
+      const step2 = await autonomousCodingEngineer.processRequest({
+        goal: "haan kar do",
+        changeSetId: step1.changeSet?.changeSetId,
+        approvalToken: step1.changeSet?.approvalToken,
+      });
 
       expect(step2.status).toBe("COMPLETED");
-      expect(step2.verificationReport?.verified).toBe(true);
-      expect(step2.finalReport?.testsRun.length).toBeGreaterThan(0);
-      expect(step2.finalAnswer).toContain("Verified: Action successfully executed and verified");
+      expect(step2.changeSet?.executionStatus).toBe("EXECUTED");
+      expect(step2.verificationReport?.status).toBe("UNVERIFIED");
+      expect(step2.finalReport?.testResults[0]).toContain("UNVERIFIED");
+      expect(step2.finalAnswer).toContain("UNVERIFIED");
     });
 
     it("Negative Invariant: 'Login issue investigate karo' does NOT modify anything without approval", async () => {
@@ -588,7 +604,10 @@ describe("Phase 23 — Autonomous Coding Engineer", () => {
       const data = await res.json() as any;
       expect(data.ok).toBe(true);
       expect(data.changeSet).toBeDefined();
-      expect(data.changeSet.approvedFiles).toContain("src/auth.ts");
+      expect(data.changeSet.approvedFiles.length).toBeGreaterThan(0);
+      expect(
+        data.changeSet.approvedFiles.some((f: string) => /security|auth|permission/i.test(f)),
+      ).toBe(true);
     });
 
     it("resets coding engineer state via POST /api/coding/reset", async () => {

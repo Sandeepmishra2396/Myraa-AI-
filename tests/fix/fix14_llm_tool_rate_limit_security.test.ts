@@ -401,18 +401,32 @@ describe("FIX-14 (SEC-16) — LLM Tool Rate Limiting & Abuse Prevention Suite", 
         expensiveMaxBurst: 1,
       });
 
-      // 1st call to /api/research/query consumes the 127.0.0.1 actor quota
+      const researchSession = identityAuthManager.createSession({
+        deviceId: "dev_research_rl_test",
+        identityId: "user_research_rl_test",
+        role: "admin",
+        ipAddress: "127.0.0.1",
+        userAgent: "TestAgent/1.0",
+      });
+
+      // 1st call to /api/research/query consumes the authenticated research actor quota
       const r1 = await fetch(`${baseUrl}/api/research/query`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${researchSession.tokens.accessToken}`,
+        },
         body: JSON.stringify({}), // triggers 400 after rate-limit middleware passes
       });
       expect(r1.status).toBe(400);
 
-      // 2nd call to /api/research/compare from same local IP is blocked with 429
+      // 2nd call to /api/research/compare from same actor is blocked with 429
       const r2 = await fetch(`${baseUrl}/api/research/compare`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${researchSession.tokens.accessToken}`,
+        },
         body: JSON.stringify({}),
       });
       expect(r2.status).toBe(429);

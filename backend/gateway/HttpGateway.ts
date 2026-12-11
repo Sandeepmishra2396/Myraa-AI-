@@ -39,6 +39,7 @@ import {
 } from "../server_paths.ts";
 import { GoogleGenAI } from "@google/genai";
 import {
+  assertWithinWorkspace,
   requireLocalhost,
   sanitizeError,
   safeSsrfFetch,
@@ -1817,8 +1818,8 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Project Intelligence REST API (Phase 3) ─────────────────────────────
-  app.get("/api/projects/active", async (_req, res) => {
+  // ── Project Intelligence REST API (Phase 3 + Phase 16.2 Hardening) ──────
+  app.get("/api/projects/active", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { projectManager } = await import("../projects/ProjectManager.ts");
       let project = await projectManager.analyzeProject();
@@ -1828,18 +1829,24 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/projects/analyze", async (req, res) => {
+  app.post("/api/projects/analyze", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, "/api/projects/analyze"))) return;
+
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const targetPath = req.body?.path as string | undefined;
       const project = await projectManager.analyzeProject(targetPath);
       res.json(project);
     } catch (e: any) {
-      res.status(500).json({ error: sanitizeError(e?.message || e) });
+      const msg = String(e?.message || e);
+      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
     }
   });
 
-  app.get("/api/projects/architecture", async (_req, res) => {
+  app.get("/api/projects/architecture", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const project = await projectManager.analyzeProject();
@@ -1849,7 +1856,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/projects/search", async (req, res) => {
+  app.get("/api/projects/search", requireAuthenticatedClient, async (req, res) => {
     try {
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const q = (req.query.q as string) || "";
@@ -1867,7 +1874,78 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/projects/git", async (_req, res) => {
+  app.get("/api/projects/symbols", requireAuthenticatedClient, async (req, res) => {
+    try {
+      const { projectManager } = await import("../projects/ProjectManager.ts");
+      const query = (req.query.q as string) || "";
+      const kind = req.query.kind as any;
+      const filePattern = req.query.pattern as string | undefined;
+      const exportedOnly = req.query.exportedOnly === "true";
+      const refresh = req.query.refresh === "true";
+      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
+      const symbols = projectManager.searchSymbols({
+        query,
+        kind: kind || undefined,
+        filePattern,
+        exportedOnly,
+        refresh,
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      res.json({ query, count: symbols.length, symbols });
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.get("/api/projects/references", requireAuthenticatedClient, async (req, res) => {
+    try {
+      const symbol = ((req.query.symbol as string) || "").trim();
+      if (!symbol) {
+        return res.status(400).json({ error: "Query parameter 'symbol' is required." });
+      }
+      const { projectManager } = await import("../projects/ProjectManager.ts");
+      const filePattern = req.query.pattern as string | undefined;
+      const refresh = req.query.refresh === "true";
+      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 100;
+      const result = projectManager.findSymbolReferences(symbol, {
+        filePattern,
+        refresh,
+        limit: Number.isFinite(limit) ? limit : 100,
+      });
+      res.json(result);
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.get("/api/projects/dependencies", requireAuthenticatedClient, async (req, res) => {
+    try {
+      const { projectManager } = await import("../projects/ProjectManager.ts");
+      const filePath = req.query.file as string | undefined;
+      const refresh = req.query.refresh === "true";
+      if (filePath) {
+        assertWithinWorkspace(
+          path.resolve(projectManager.getActiveWorkspace(), filePath),
+          projectManager.getActiveWorkspace(),
+        );
+      }
+      const graph = projectManager.getDependencyGraph({
+        filePath,
+        refresh,
+      });
+      res.json(graph);
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.get("/api/projects/git", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const git = await projectManager.getGitStatus();
@@ -1877,7 +1955,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/projects/tasks", async (_req, res) => {
+  app.get("/api/projects/tasks", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const tasks = await projectManager.getTasks();
@@ -1888,8 +1966,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/projects/tasks", async (req, res) => {
+  app.post("/api/projects/tasks", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, "/api/projects/tasks"))) return;
+
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const { title, description, status } = req.body;
       if (!title) {
@@ -1902,8 +1984,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.patch("/api/projects/tasks/:id", async (req, res) => {
+  app.patch("/api/projects/tasks/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `/api/projects/tasks/${req.params.id}`))) return;
+
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const { title, description, status } = req.body;
       const updated = await projectManager.updateTask(req.params.id, { title, description, status });
@@ -1916,8 +2002,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.delete("/api/projects/tasks/:id", async (req, res) => {
+  app.delete("/api/projects/tasks/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `/api/projects/tasks/${req.params.id}`))) return;
+
       const { projectManager } = await import("../projects/ProjectManager.ts");
       const ok = await projectManager.deleteTask(req.params.id);
       if (!ok) {
@@ -1929,7 +2019,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/projects", async (_req, res) => {
+  app.get("/api/projects", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { projectStore } = await import("../projects/ProjectStore.ts");
       const data = await projectStore.load();
@@ -1939,8 +2029,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/projects/active", async (req, res) => {
+  app.post("/api/projects/active", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, "/api/projects/active"))) return;
+
       const { projectStore } = await import("../projects/ProjectStore.ts");
       const { id } = req.body;
       if (!id) return res.status(400).json({ error: "Project ID is required." });
@@ -1951,8 +2045,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.delete("/api/projects/:id", async (req, res) => {
+  app.delete("/api/projects/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `/api/projects/${req.params.id}`))) return;
+
       const { projectStore } = await import("../projects/ProjectStore.ts");
       const ok = await projectStore.deleteProject(req.params.id);
       if (!ok) return res.status(404).json({ error: "Project not found." });
@@ -2244,11 +2342,50 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/knowledge/freshness", requireAuthenticatedClient, async (req: any, res) => {
+  app.get("/api/knowledge/freshness", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/knowledge/freshness", "read"))) {
+        return;
+      }
       const { knowledgeManager } = await import("../knowledge/KnowledgeManager.ts");
       const q = (req.query.q as string) || "";
-      const report = await knowledgeManager.checkFreshness(q);
+      const rawProjectId =
+        typeof req.query.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+      let resolvedProjectId: string | undefined;
+      if (rawProjectId) {
+        const { resolveAuthoritativeProjectScope } = await import(
+          "../projects/ProjectContinuityResolver.ts"
+        );
+        const projScope = await resolveAuthoritativeProjectScope({
+          requestedProject: rawProjectId,
+          ownerId: req.authContext?.identityId,
+          actorRole: req.authContext?.role,
+          isLocal: req.authContext?.isLocal !== false,
+          allowActiveFallback: false,
+        });
+        if (projScope.status === "rejected") {
+          const status =
+            projScope.errorCode === "PROJECT_UNAUTHORIZED"
+              ? 403
+              : projScope.errorCode === "PROJECT_NOT_FOUND"
+                ? 404
+                : 400;
+          return res.status(status).json({
+            ok: false,
+            error: projScope.reason,
+            errorCode: projScope.errorCode,
+          });
+        }
+        if (projScope.status === "resolved") {
+          resolvedProjectId = projScope.projectName;
+        }
+      }
+      const report = await knowledgeManager.checkFreshness(q, {
+        ownerId: req.authContext?.identityId,
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+      });
       res.json(report);
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -2306,7 +2443,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/planner/plans", async (_req, res) => {
+  app.get("/api/planner/plans", requireAuthenticatedClient, async (_req, res) => {
     try {
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plans = await plannerCoordinator.listPlans();
@@ -2328,7 +2465,7 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/planner/plans/:id", async (req, res) => {
+  app.get("/api/planner/plans/:id", requireAuthenticatedClient, async (req, res) => {
     try {
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.getPlan(req.params.id);
@@ -2339,8 +2476,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/planner/plans/:id/execute", requireLlmRateLimit("planner:execute", "expensive"), async (req, res) => {
+  app.post("/api/planner/plans/:id/execute", requireAuthenticatedClient, requireLlmRateLimit("planner:execute", "expensive"), async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:execute:${req.params.id}`))) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.executePlan(req.params.id);
       res.json({
@@ -2356,8 +2497,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/planner/plans/:id/pause", async (req, res) => {
+  app.post("/api/planner/plans/:id/pause", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:pause:${req.params.id}`))) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.pausePlan(req.params.id);
       res.json({ planId: plan.id, status: plan.status });
@@ -2366,8 +2511,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/planner/plans/:id/resume", async (req, res) => {
+  app.post("/api/planner/plans/:id/resume", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:resume:${req.params.id}`))) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.resumePlan(req.params.id);
       res.json({ planId: plan.id, status: plan.status });
@@ -2376,8 +2525,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.post("/api/planner/plans/:id/checkpoint", async (req, res) => {
+  app.post("/api/planner/plans/:id/checkpoint", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:checkpoint:${req.params.id}`))) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const { checkpointId, approved, userFeedback } = req.body;
       if (!checkpointId || approved === undefined) {
@@ -2395,8 +2548,12 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.delete("/api/planner/plans/:id", requireLocalhost, async (req, res) => {
+  app.delete("/api/planner/plans/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:delete:${req.params.id}`))) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const deleted = await plannerCoordinator.deletePlan(req.params.id);
       res.json({ success: deleted });
@@ -3179,7 +3336,13 @@ export function createHttpApp(): express.Application {
         isLocal,
       };
 
-      const { category, includeArchived, includeNeedsRevalidation } = req.query;
+      const {
+        category,
+        includeArchived,
+        includeNeedsRevalidation,
+        projectId,
+        knowledgeType,
+      } = req.query as Record<string, string | undefined>;
       const { sharedMemoryManager } = await import("../memory/SharedMemoryManager.ts");
       const memories = await sharedMemoryManager.listMemories(
         {
@@ -3191,7 +3354,7 @@ export function createHttpApp(): express.Application {
       );
 
       // Apply sensitive-category filtering (identity/credentials/behavior require step-up and non-read-only role)
-      // and enforce ownership boundary for non-local-admin callers.
+      // and enforce ownership + project + approved-research isolation boundaries.
       const isReadOnlyRole = READ_ONLY_ROLES.has(String(authCtx.role || "").toLowerCase());
       const isLocalAdmin = Boolean(
         authCtx.authType === "operator" && authCtx.isLocal && authCtx.role === "admin",
@@ -3199,6 +3362,8 @@ export function createHttpApp(): express.Application {
       const effectiveAuthCtx: AuthenticatedHttpContext = isReadOnlyRole
         ? { ...authCtx, isStepUpAuthenticated: false }
         : authCtx;
+      const requestedProjectId = projectId?.trim() || "";
+      const requestedKnowledgeType = knowledgeType?.trim() || "";
       const categoryFiltered = filterSensitiveMemoriesForCaller(memories, effectiveAuthCtx);
       const permitted = categoryFiltered.filter((m) => {
         const memOwnerId = (m as any).ownerId as string | undefined;
@@ -3211,6 +3376,27 @@ export function createHttpApp(): express.Application {
           !isLocalAdmin
         ) {
           return false;
+        }
+        const memAny = m as any;
+        if (requestedKnowledgeType && memAny.knowledgeType !== requestedKnowledgeType) {
+          return false;
+        }
+        if (memAny.knowledgeType === "research_knowledge") {
+          // Enforce approved-only retrieval for remote / Android callers
+          if (memAny.status === "pending_approval" || memAny.verificationStatus === "unverified") {
+            return false;
+          }
+          const memProjectId = typeof memAny.projectId === "string" ? memAny.projectId.trim() : "";
+          const memScope = memAny.memoryScope;
+          if (requestedProjectId) {
+            if (memProjectId && memProjectId !== requestedProjectId) return false;
+            if (!memProjectId && memScope === "project") return false;
+          } else if (memScope === "project" && memProjectId) {
+            return false;
+          }
+        } else if (requestedProjectId) {
+          const memProjectId = typeof memAny.projectId === "string" ? memAny.projectId.trim() : "";
+          if (memProjectId && memProjectId !== requestedProjectId) return false;
         }
         return true;
       });
@@ -3327,8 +3513,12 @@ export function createHttpApp(): express.Application {
         limit,
         includeArchived,
         includeNeedsRevalidation,
+        projectId,
+        knowledgeType,
       } = req.query as Record<string, string>;
 
+      const requestedProjectId = projectId?.trim() || "";
+      const requestedKnowledgeType = knowledgeType?.trim() || "";
       const { sharedMemoryManager } = await import("../memory/SharedMemoryManager.ts");
       const results = await sharedMemoryManager.searchMemories(
         {
@@ -3340,6 +3530,7 @@ export function createHttpApp(): express.Application {
           limit: limit ? parseInt(limit, 10) : 20,
           includeArchived: includeArchived === "true",
           includeNeedsRevalidation: includeNeedsRevalidation !== "false",
+          ...(requestedProjectId ? { projectId: requestedProjectId } : {}),
           ownerId: isLocalAdmin ? undefined : canonicalOwnerId,
           ownerAliases: isLocalAdmin
             ? undefined
@@ -3352,7 +3543,24 @@ export function createHttpApp(): express.Application {
       );
 
       const { attachFreshnessMetadata } = await import("../memory/MemoryFreshnessEngine.ts");
-      const visible = filterSensitiveMemoriesForCaller(results, req.authContext);
+      const visible = filterSensitiveMemoriesForCaller(results, req.authContext).filter((m: any) => {
+        if (requestedKnowledgeType && m.knowledgeType !== requestedKnowledgeType) {
+          return false;
+        }
+        if (m.knowledgeType === "research_knowledge") {
+          if (m.status === "pending_approval" || m.verificationStatus === "unverified") {
+            return false;
+          }
+          const memProjectId = typeof m.projectId === "string" ? m.projectId.trim() : "";
+          if (requestedProjectId) {
+            if (memProjectId && memProjectId !== requestedProjectId) return false;
+            if (!memProjectId && m.memoryScope === "project") return false;
+          } else if (m.memoryScope === "project" && memProjectId) {
+            return false;
+          }
+        }
+        return true;
+      });
       res.json(attachFreshnessMetadata(visible));
     } catch (e: any) {
       const msg = e.message || String(e);
@@ -5291,9 +5499,12 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Full HTML proxy ────────────────────────────────────────────────────
-  app.get("/api/web-proxy", async (req, res) => {
+  app.get("/api/web-proxy", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     let targetUrl = "";
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext?.identityId || "unknown", "/api/web-proxy"))) return;
+
       const urlParam = req.query.url as string;
       if (!urlParam) {
         return res
@@ -5433,7 +5644,12 @@ export function createHttpApp(): express.Application {
         } catch {}
       }
 
-      const baseUrlTag = `<base href="${targetUrl}" />`;
+      const escapedBaseHref = targetUrl
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      const baseUrlTag = `<base href="${escapedBaseHref}" />`;
       const interceptorScript = `
         <script>
           (function() {
@@ -9837,16 +10053,80 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Phase 23: Autonomous Coding Engineer Endpoints ─────────────────────────
+  // ── Phase 23 / 16.7: Autonomous Coding Engineer Endpoints ─────────────────
+  const sanitizeChangeSetForHttp = (changeSet: any) => {
+    if (!changeSet) return null;
+    const {
+      approvalToken: _redactedToken,
+      rollbackToken: _redactedRollbackToken,
+      originalFileBackups: _redactedBackups,
+      snapshots,
+      ...safeChangeSet
+    } = changeSet;
+    const snapshotSummaries = snapshots
+      ? Object.values(snapshots).map((s: any) => ({
+          filePath: s.filePath,
+          operation: s.operation,
+          existsBefore: s.existsBefore,
+          preHash: s.preHash ?? null,
+          postHash: s.postHash ?? null,
+          capturedAt: s.capturedAt,
+        }))
+      : [];
+    return {
+      ...safeChangeSet,
+      hasApprovalToken: Boolean(changeSet.approvalToken),
+      hasRollbackToken: Boolean(changeSet.rollbackToken),
+      backupFileCount: Object.keys(changeSet.originalFileBackups || {}).length,
+      snapshotFileCount: Object.keys(snapshots || {}).length,
+      snapshotSummaries,
+    };
+  };
+
+  const sanitizeCodingResultForHttp = (result: any) => {
+    if (!result) return result;
+    const sanitized = { ...result };
+    if (sanitized.changeSet) {
+      sanitized.changeSet = sanitizeChangeSetForHttp(sanitized.changeSet);
+    }
+    if (sanitized.executionPlan) {
+      const { approvalToken: _redactedPlanToken, ...safePlan } = sanitized.executionPlan;
+      sanitized.executionPlan = {
+        ...safePlan,
+        hasApprovalToken: Boolean(sanitized.executionPlan.approvalToken),
+      };
+    }
+    return sanitized;
+  };
+
   app.post("/api/coding/process", requireAuthenticatedClient, requireLlmRateLimit("coding:process", "expensive"), async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/process"))) return;
+
       const rawBody = req.body || {};
-      // SEC-09: Unconditionally strip unverified userApprovalGranted. Execution requires a valid approvalToken.
+      const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+      const safeWorkspaceRoot =
+        typeof rawBody.workspaceRoot === "string" && rawBody.workspaceRoot.trim()
+          ? assertWithinWorkspace(rawBody.workspaceRoot.trim(), baseRoot)
+          : undefined;
+
+      // SEC-09 / Phase 16.7: Unconditionally strip unverified userApprovalGranted and derive ownerId from session.
       const request: any = {
         goal: rawBody.goal,
         project: rawBody.project,
+        projectId: typeof rawBody.projectId === "string" ? rawBody.projectId.trim() : undefined,
+        ownerId: req.authContext.identityId,
         subsystem: rawBody.subsystem,
         file: rawBody.file,
+        ...(safeWorkspaceRoot ? { workspaceRoot: safeWorkspaceRoot } : {}),
+        ...(typeof rawBody.patch === "string" ? { patch: rawBody.patch } : {}),
+        ...(typeof rawBody.proposedContent === "string" ? { proposedContent: rawBody.proposedContent } : {}),
+        ...(Array.isArray(rawBody.verificationChecks) ? { verificationChecks: rawBody.verificationChecks } : {}),
+        ...(Array.isArray(rawBody.testFiles) ? { testFiles: rawBody.testFiles } : {}),
+        ...(Array.isArray(rawBody.externalDocs) ? { externalDocs: rawBody.externalDocs } : {}),
+        ...(Array.isArray(rawBody.groundedDocLibraries) ? { groundedDocLibraries: rawBody.groundedDocLibraries } : {}),
+        ...(typeof rawBody.proposeSolutionMemory === "boolean" ? { proposeSolutionMemory: rawBody.proposeSolutionMemory } : {}),
         changeSetId: rawBody.changeSetId,
         mockCompilerError: rawBody.mockCompilerError,
         mockLogOutput: rawBody.mockLogOutput,
@@ -9861,19 +10141,88 @@ export function createHttpApp(): express.Application {
       }
 
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
-      const result = await autonomousCodingEngineer.processRequest(request);
+      const rawResult = await autonomousCodingEngineer.processRequest(request);
+      const result = sanitizeCodingResultForHttp(rawResult);
       if (result.status === "BLOCKED" && (result.blockReason?.includes("TOKEN") || result.blockReason?.includes("APPROVAL"))) {
         res.status(403).json({ ok: false, error: result.blockReason || result.finalAnswer, result });
         return;
       }
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
-      res.status(500).json({ error: sanitizeError(err?.message || "Autonomous coding process failed") });
+      const msg = String(err?.message || "Autonomous coding process failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  /**
+   * Phase 16.7: Dedicated out-of-band human approval confirmation endpoint.
+   * Issues a single-use cryptographic approval token bound to the operator identity
+   * ONLY when explicit humanConfirmed === true is supplied.
+   */
+  app.post("/api/coding/approval/issue", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/approval/issue"))) return;
+
+      const { changeSetId, humanConfirmed } = req.body || {};
+      if (!changeSetId || typeof changeSetId !== "string") {
+        res.status(400).json({ error: "MISSING_CHANGESET_ID: 'changeSetId' is required." });
+        return;
+      }
+      if (humanConfirmed !== true) {
+        res.status(403).json({
+          error: "HUMAN_CONFIRMATION_REQUIRED: Explicit humanConfirmed=true is required to issue a cryptographic approval token.",
+        });
+        return;
+      }
+
+      const { changeSetManager } = await import("../coding/index.ts");
+      const issued = changeSetManager.issueApprovalConfirmation(
+        changeSetId.trim(),
+        req.authContext.identityId,
+      );
+      res.status(200).json({ ok: true, ...issued });
+    } catch (err: any) {
+      const msg = String(err?.message || "Approval token issuance failed");
+      const isConflict = /TOKEN_ALREADY_CONSUMED|INVALID_CHANGESET_STATE|PATCH_INTEGRITY_COMPROMISED/i.test(msg);
+      const isNotFound = /CHANGESET_NOT_FOUND|not found/i.test(msg);
+      res.status(isConflict ? 403 : isNotFound ? 404 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/reject", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/reject"))) return;
+
+      const { changeSetId, reason } = req.body || {};
+      if (!changeSetId || typeof changeSetId !== "string") {
+        res.status(400).json({ error: "MISSING_CHANGESET_ID: 'changeSetId' is required." });
+        return;
+      }
+
+      const { changeSetManager, autonomousCodingEngineer } = await import("../coding/index.ts");
+      const cs = changeSetManager.invalidateApproval(
+        changeSetId.trim(),
+        typeof reason === "string" && reason.trim() ? reason.trim() : "Rejected by authenticated operator",
+      );
+      if (autonomousCodingEngineer.getPendingPlan()?.changeSetId === cs.changeSetId) {
+        autonomousCodingEngineer.clearPendingPlan();
+      }
+      res.status(200).json({ ok: true, changeSet: sanitizeChangeSetForHttp(cs) });
+    } catch (err: any) {
+      const msg = String(err?.message || "Failed to reject ChangeSet");
+      const isNotFound = /not found/i.test(msg);
+      res.status(isNotFound ? 404 : 500).json({ error: sanitizeError(msg) });
     }
   });
 
   app.post("/api/coding/apply", requireAuthenticatedClient, requireLlmRateLimit("coding:apply", "expensive"), async (req: any, res) => {
     try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/apply"))) return;
+
       const { changeSetId, approvalToken } = req.body || {};
 
       // SEC-09: Remove hardcoded userApprovalGranted: true bypass.
@@ -9886,12 +10235,25 @@ export function createHttpApp(): express.Application {
       }
 
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
-      const result = await autonomousCodingEngineer.processRequest({
+      const { workspaceRoot, verificationChecks, testFiles, projectId, proposeSolutionMemory, applyToDisk } = req.body || {};
+      let safeWorkspaceRoot: string | undefined;
+      if (typeof workspaceRoot === "string" && workspaceRoot.trim()) {
+        const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+        safeWorkspaceRoot = assertWithinWorkspace(workspaceRoot.trim(), baseRoot);
+      }
+      const rawResult = await autonomousCodingEngineer.processRequest({
         goal: "Apply approved changes",
         changeSetId: changeSetId.trim(),
         approvalToken: approvalToken.trim(),
+        ownerId: req.authContext.identityId,
+        ...(typeof projectId === "string" && projectId.trim() ? { projectId: projectId.trim() } : {}),
+        ...(typeof proposeSolutionMemory === "boolean" ? { proposeSolutionMemory } : {}),
         userApprovalGranted: true,
+        ...(safeWorkspaceRoot ? { workspaceRoot: safeWorkspaceRoot, applyToDisk: applyToDisk !== false } : applyToDisk ? { applyToDisk: true } : {}),
+        ...(Array.isArray(verificationChecks) ? { verificationChecks } : {}),
+        ...(Array.isArray(testFiles) ? { testFiles } : {}),
       });
+      const result = sanitizeCodingResultForHttp(rawResult);
 
       if (result.status === "BLOCKED") {
         const isAuthOrTokenError =
@@ -9910,8 +10272,8 @@ export function createHttpApp(): express.Application {
         return;
       }
 
-      if (result.status === "FAILED") {
-        res.status(500).json({
+      if (result.status === "FAILED" || result.status === "CANCELLED") {
+        res.status(result.status === "CANCELLED" ? 409 : 500).json({
           ok: false,
           error: result.blockReason || result.finalAnswer,
           result,
@@ -9921,25 +10283,377 @@ export function createHttpApp(): express.Application {
 
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
-      res.status(500).json({ error: sanitizeError(err?.message || "Apply changes failed") });
+      const msg = String(err?.message || "Apply changes failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/preview", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const { patch, workspaceRoot } = req.body || {};
+      if (!patch || typeof patch !== "string") {
+        res.status(400).json({ error: "MISSING_PATCH: Unified diff 'patch' string is required." });
+        return;
+      }
+
+      const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+      const effectiveRoot =
+        typeof workspaceRoot === "string" && workspaceRoot.trim()
+          ? assertWithinWorkspace(workspaceRoot.trim(), baseRoot)
+          : baseRoot;
+
+      const { unifiedDiffEngine, changeSetManager } = await import("../coding/index.ts");
+      const preview = unifiedDiffEngine.previewPatch(effectiveRoot, patch, {
+        isProtectedPathFn: (p) => changeSetManager.isProtectedPath(p),
+      });
+
+      if (!preview.valid) {
+        const isSecurityErr = preview.errors.some((e) =>
+          /PROTECTED_PATH_VIOLATION|Access denied|outside active workspace boundary/i.test(e),
+        );
+        res.status(isSecurityErr ? 403 : 400).json({ ok: false, preview });
+        return;
+      }
+
+      res.status(200).json({ ok: true, preview });
+    } catch (err: any) {
+      const msg = String(err?.message || "Diff preview failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/rollback/request", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/rollback/request"))) return;
+
+      const { changeSetId } = req.body || {};
+      if (!changeSetId || typeof changeSetId !== "string") {
+        res.status(400).json({ error: "MISSING_CHANGESET_ID: 'changeSetId' is required." });
+        return;
+      }
+
+      const { changeSetManager } = await import("../coding/index.ts");
+      const issued = changeSetManager.issueRollbackConfirmation(changeSetId.trim());
+      res.status(200).json({ ok: true, ...issued });
+    } catch (err: any) {
+      const msg = String(err?.message || "Rollback token issuance failed");
+      const statusCode = /not found|NO_SNAPSHOTS_AVAILABLE|cannot be issued/i.test(msg) ? 400 : 500;
+      res.status(statusCode).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/rollback", requireAuthenticatedClient, requireLlmRateLimit("coding:apply", "expensive"), async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/rollback"))) return;
+
+      const { changeSetId, rollbackToken, workspaceRoot, reason } = req.body || {};
+      if (!changeSetId || typeof changeSetId !== "string" || !rollbackToken || typeof rollbackToken !== "string") {
+        res.status(400).json({
+          error: "MISSING_REQUIRED_PARAMS: Both 'changeSetId' and cryptographic 'rollbackToken' are required for rollback.",
+        });
+        return;
+      }
+
+      let safeRoot: string | undefined;
+      if (typeof workspaceRoot === "string" && workspaceRoot.trim()) {
+        const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+        safeRoot = assertWithinWorkspace(workspaceRoot.trim(), baseRoot);
+      }
+
+      const { changeSetManager } = await import("../coding/index.ts");
+      const result = changeSetManager.rollbackChangeSet(changeSetId.trim(), {
+        rollbackToken: rollbackToken.trim(),
+        ...(safeRoot ? { workspaceRoot: safeRoot } : {}),
+        ...(typeof reason === "string" ? { reason } : {}),
+      });
+
+      if (!result.ok) {
+        const errText = result.error || "Rollback failed";
+        const isAuthErr = /TOKEN|INTEGRITY|PROTECTED|LOCKDOWN|EMERGENCY_STOP|CONFIRMATION_REQUIRED|CONSUMED/i.test(errText);
+        res.status(isAuthErr ? 403 : 400).json({ ok: false, error: sanitizeError(errText) });
+        return;
+      }
+
+      res.status(200).json({ ok: true, report: result.report, status: result.changeSet?.executionStatus });
+    } catch (err: any) {
+      const msg = String(err?.message || "Rollback execution failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/verify", requireAuthenticatedClient, requireLlmRateLimit("coding:apply", "expensive"), async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/verify"))) return;
+
+      const { checks, targetFiles, workspaceRoot, timeoutMs } = req.body || {};
+      if (!Array.isArray(checks) || checks.length === 0) {
+        res.status(400).json({ error: "MISSING_CHECKS: Non-empty 'checks' array is required." });
+        return;
+      }
+
+      const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+      const effectiveRoot =
+        typeof workspaceRoot === "string" && workspaceRoot.trim()
+          ? assertWithinWorkspace(workspaceRoot.trim(), baseRoot)
+          : baseRoot;
+
+      const { engineeringRunner } = await import("../coding/index.ts");
+      const { verifierAgent } = await import("../multiagent/index.ts");
+      const runnerResults = await engineeringRunner.runSuite(effectiveRoot, checks, {
+        targetFiles: Array.isArray(targetFiles) ? targetFiles : undefined,
+        timeoutMs: typeof timeoutMs === "number" ? timeoutMs : undefined,
+      });
+
+      const invalidBlock = runnerResults.find((r) => r.status === "BLOCKED");
+      if (invalidBlock) {
+        const isInvalidRunner = invalidBlock.summary.includes("INVALID_RUNNER") || invalidBlock.summary.includes("UNSAFE_RUNNER_ARGUMENT");
+        res.status(isInvalidRunner ? 400 : 403).json({
+          ok: false,
+          error: invalidBlock.summary,
+          runnerResults,
+        });
+        return;
+      }
+
+      const allPassed = runnerResults.every((r) => r.verified) && runnerResults.some((r) => r.executed);
+      const firstErr = runnerResults.find((r) => !r.verified)?.summary;
+      const verif = await verifierAgent.verify(
+        "Verification suite completed cleanly",
+        {
+          ok: allPassed,
+          executed: runnerResults.some((r) => r.executed),
+          exitCode: runnerResults.find((r) => typeof r.exitCode === "number" && r.exitCode !== 0)?.exitCode ?? (allPassed ? 0 : 1),
+          stdout: runnerResults.map((r) => r.summary).join("\n"),
+          error: firstErr,
+          runnerResults,
+        },
+        { runnerResults },
+      );
+
+      res.status(200).json({
+        ok: verif.result.verified,
+        status: verif.result.status,
+        verification: verif.result,
+        runnerResults,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || "Verification run failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/self-correct", requireAuthenticatedClient, requireLlmRateLimit("coding:process", "expensive"), async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/self-correct"))) return;
+
+      const body = req.body || {};
+      const action = body.action === "retest" ? "retest" : "diagnose";
+      const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+      const effectiveRoot =
+        typeof body.workspaceRoot === "string" && body.workspaceRoot.trim()
+          ? assertWithinWorkspace(body.workspaceRoot.trim(), baseRoot)
+          : baseRoot;
+
+      const checks = Array.isArray(body.checks) && body.checks.length > 0 ? body.checks : ["tsc"];
+      const { autonomousCodingEngineer } = await import("../coding/index.ts");
+
+      if (action === "retest") {
+        if (!body.changeSetId || !body.approvalToken) {
+          res.status(400).json({
+            error: "MISSING_REQUIRED_PARAMS: Both 'changeSetId' and cryptographic 'approvalToken' are required for retest.",
+          });
+          return;
+        }
+        const rawResult = await autonomousCodingEngineer.applyCorrectionAndRetest({
+          goal: String(body.goal || "Apply correction and retest"),
+          changeSetId: String(body.changeSetId).trim(),
+          approvalToken: String(body.approvalToken).trim(),
+          workspaceRoot: effectiveRoot,
+          checks,
+          testFiles: Array.isArray(body.testFiles) ? body.testFiles : undefined,
+          retryAttempt: typeof body.retryAttempt === "number" ? body.retryAttempt : 1,
+          maxRetries: typeof body.maxRetries === "number" ? body.maxRetries : undefined,
+          previousFailureSignature: typeof body.previousFailureSignature === "string" ? body.previousFailureSignature : undefined,
+        });
+        const result = sanitizeCodingResultForHttp(rawResult);
+        const statusCode = result.status === "BLOCKED" ? 403 : 200;
+        res.status(statusCode).json({ ok: result.status === "COMPLETED", result });
+        return;
+      }
+
+      const rawResult = await autonomousCodingEngineer.runBoundedDiagnosis({
+        goal: String(body.goal || "Diagnose failing checks and propose fix"),
+        workspaceRoot: effectiveRoot,
+        file: typeof body.file === "string" ? body.file : undefined,
+        checks,
+        testFiles: Array.isArray(body.testFiles) ? body.testFiles : undefined,
+        retryAttempt: typeof body.retryAttempt === "number" ? body.retryAttempt : 1,
+        maxRetries: typeof body.maxRetries === "number" ? body.maxRetries : undefined,
+        previousFailureSignature: typeof body.previousFailureSignature === "string" ? body.previousFailureSignature : undefined,
+        proposedPatch: typeof body.proposedPatch === "string" ? body.proposedPatch : undefined,
+        proposedContent: typeof body.proposedContent === "string" ? body.proposedContent : undefined,
+      });
+      const result = sanitizeCodingResultForHttp(rawResult);
+
+      const isBlocked = result.status === "BLOCKED";
+      res.status(isBlocked ? 403 : 200).json({ ok: !isBlocked && result.status !== "FAILED", result });
+    } catch (err: any) {
+      const msg = String(err?.message || "Self-correction workflow failed");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.get("/api/coding/knowledge", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const projectId = String(req.query?.projectId || "").trim();
+      if (!projectId) {
+        res.status(400).json({ error: "MISSING_PROJECT_ID: Query parameter 'projectId' is required." });
+        return;
+      }
+      const queryText = typeof req.query?.q === "string" ? req.query.q : undefined;
+      const activeFile = typeof req.query?.file === "string" ? req.query.file : undefined;
+      const ownerId = req.authContext.identityId;
+
+      const { knowledgeGraphCodingBridge } = await import("../knowledge/KnowledgeGraphCodingBridge.ts");
+      const { codingMemoryService } = await import("../coding/index.ts");
+
+      const graphContext = knowledgeGraphCodingBridge.queryScopedCodingContext({
+        queryText,
+        projectId,
+        ownerId,
+        activeFile,
+      });
+      const memoryContext = await codingMemoryService.retrieveScopedCodingMemory({
+        query: queryText,
+        projectId,
+        ownerId,
+      });
+
+      res.status(200).json({
+        ok: true,
+        projectId,
+        ownerId,
+        knowledgeGraph: graphContext,
+        codingMemory: memoryContext,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to query coding knowledge") });
+    }
+  });
+
+  app.post("/api/coding/docs/ground", requireAuthenticatedClient, requireLlmRateLimit("coding:process", "standard"), async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/docs/ground"))) return;
+
+      const body = req.body || {};
+      const baseRoot = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+      const effectiveRoot =
+        typeof body.workspaceRoot === "string" && body.workspaceRoot.trim()
+          ? assertWithinWorkspace(body.workspaceRoot.trim(), baseRoot)
+          : baseRoot;
+
+      const { groundedDocsService } = await import("../coding/index.ts");
+      const report = await groundedDocsService.groundDocumentation({
+        workspaceRoot: effectiveRoot,
+        query: typeof body.query === "string" ? body.query : undefined,
+        libraries: Array.isArray(body.libraries) ? body.libraries.map(String) : undefined,
+        externalDocs: Array.isArray(body.externalDocs) ? body.externalDocs : undefined,
+        codeToInspect: typeof body.codeToInspect === "string" ? body.codeToInspect : undefined,
+        fetchLive: Boolean(body.fetchLive),
+      });
+
+      res.status(200).json({ ok: true, report });
+    } catch (err: any) {
+      const msg = String(err?.message || "Failed to ground documentation");
+      const isBoundary = /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundary ? 403 : 500).json({ error: sanitizeError(msg) });
+    }
+  });
+
+  app.post("/api/coding/memory/propose", requireAuthenticatedClient, requireLlmRateLimit("coding:process", "standard"), async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/memory/propose"))) return;
+
+      const body = req.body || {};
+      const projectId = String(body.projectId || "").trim();
+      const title = String(body.title || "").trim();
+      const content = String(body.content || "").trim();
+      if (!projectId || !title || !content) {
+        res.status(400).json({ error: "MISSING_REQUIRED_FIELDS: 'projectId', 'title', and 'content' are required." });
+        return;
+      }
+
+      const ownerId = req.authContext.identityId;
+      const { codingMemoryService } = await import("../coding/index.ts");
+      const proposal = await codingMemoryService.proposeCodingMemory({
+        kind: body.kind || "convention",
+        title,
+        content,
+        projectId,
+        ownerId,
+        key: typeof body.key === "string" ? body.key : undefined,
+        rationale: typeof body.rationale === "string" ? body.rationale : undefined,
+        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        affectedFiles: Array.isArray(body.affectedFiles) ? body.affectedFiles.map(String) : undefined,
+        verificationReport: body.verificationReport,
+        updateExisting: Boolean(body.updateExisting),
+        sessionId: req.authContext.sessionId,
+        actorRole: req.authContext.role,
+      });
+
+      // Redact approvalToken from HTTP JSON response
+      const { approvalToken: _redacted, ...safeProposal } = proposal;
+      res.status(200).json({ ok: true, proposal: safeProposal });
+    } catch (err: any) {
+      const msg = String(err?.message || "Failed to propose coding memory");
+      const isValidation = /UNVERIFIED_SOLUTION_FORBIDDEN|INVALID_CODING_MEMORY|CODING_MEMORY_SCOPE_REQUIRED/i.test(msg);
+      res.status(isValidation ? 400 : 500).json({ error: sanitizeError(msg) });
     }
   });
 
   app.get("/api/coding/changeset", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
       const { changeSetId } = req.query as { changeSetId?: string };
       const { changeSetManager } = await import("../coding/index.ts");
       const changeSet = changeSetId
         ? changeSetManager.getChangeSet(changeSetId)
         : changeSetManager.getLatestChangeSet();
-      res.status(200).json({ ok: true, changeSet: changeSet || null });
+      res.status(200).json({ ok: true, changeSet: sanitizeChangeSetForHttp(changeSet) });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get ChangeSet") });
     }
   });
 
-  app.post("/api/coding/reset", requireAuthenticatedClient, async (_req: any, res) => {
+  app.get("/api/coding/changesets", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const { changeSetManager } = await import("../coding/index.ts");
+      const changeSets = changeSetManager.listChangeSets().map((cs) => sanitizeChangeSetForHttp(cs));
+      res.status(200).json({ ok: true, changeSets });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to list ChangeSets") });
+    }
+  });
+
+  app.post("/api/coding/reset", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/coding/reset"))) return;
+
       const { autonomousCodingEngineer } = await import("../coding/index.ts");
       autonomousCodingEngineer.reset();
       res.status(200).json({ ok: true, message: "Autonomous coding engineer reset" });
@@ -9949,27 +10663,54 @@ export function createHttpApp(): express.Application {
   });
 
   // ── Step 8: Advanced Browser Research Agent — localhost/core only ─────────
-  // Security: All research routes are localhost-only.
+  // Security: All research & browser-intelligence routes require localhost,
+  // authenticated identity, RBAC role check, and active Emergency Stop / Lockdown guards.
   // External content is never executed or trusted as instructions.
+
+  const assertResearchOrBrowserAccess = async (
+    req: any,
+    res: any,
+    resource: string,
+    mode: "read" | "write",
+  ): Promise<boolean> => {
+    if (mode === "write") {
+      if (!assertWriteRoleAllowed(req, res)) return false;
+    } else {
+      if (!assertNonGuestRoleAllowed(req, res)) return false;
+    }
+    return assertSystemNotHalted(res, req.authContext?.identityId || "unknown", resource);
+  };
 
   /**
    * POST /api/research/query
    * Execute a full research query with multi-source search, claim extraction,
    * contradiction detection, and citation-backed synthesis.
    */
-  app.post("/api/research/query", requireLocalhost, requireLlmRateLimit("research:query", "expensive"), async (req, res) => {
+  app.post("/api/research/query", requireLocalhost, requireAuthenticatedClient, requireLlmRateLimit("research:query", "expensive"), async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/query", "write"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
-      const { question, projectPath, browserContext, maxSources, requireOfficial } = req.body || {};
+      const { question, projectPath, browserContext, maxSources, requireOfficial, depth, scope, allowedDomains } = req.body || {};
       if (!question || typeof question !== "string") {
         return res.status(400).json({ error: "Missing required field: question" });
       }
+      const validDepth = depth === "quick" || depth === "deep" ? depth : depth === "standard" ? "standard" : undefined;
+      const validScope =
+        scope === "official_only" || scope === "web_and_docs" || scope === "workspace_plus_web"
+          ? scope
+          : undefined;
+      const cleanAllowedDomains = Array.isArray(allowedDomains)
+        ? allowedDomains.filter((d): d is string => typeof d === "string").slice(0, 10)
+        : undefined;
       const result = await advancedResearchCoordinator.query({
         question,
         projectPath: typeof projectPath === "string" ? projectPath : undefined,
         browserContext: browserContext || undefined,
-        maxSources: typeof maxSources === "number" ? Math.min(maxSources, 10) : 5,
+        maxSources: typeof maxSources === "number" ? Math.min(maxSources, 10) : undefined,
         requireOfficial: Boolean(requireOfficial),
+        depth: validDepth,
+        scope: validScope,
+        allowedDomains: cleanAllowedDomains,
       });
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
@@ -9982,8 +10723,9 @@ export function createHttpApp(): express.Application {
    * Compare a documentation URL against the project implementation.
    * Returns a structured ComparisonReport with MATCH/MISMATCH findings.
    */
-  app.post("/api/research/compare", requireLocalhost, requireLlmRateLimit("research:compare", "expensive"), async (req, res) => {
+  app.post("/api/research/compare", requireLocalhost, requireAuthenticatedClient, requireLlmRateLimit("research:compare", "expensive"), async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/compare", "write"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { documentationUrl, projectPath, specificFiles, focusArea } = req.body || {};
       if (!documentationUrl || typeof documentationUrl !== "string") {
@@ -10009,8 +10751,9 @@ export function createHttpApp(): express.Application {
    * Process a browser page context (user has a docs page open) and analyze it
    * against the project implementation.
    */
-  app.post("/api/research/browser-context", requireLocalhost, requireLlmRateLimit("research:browser_context", "expensive"), async (req, res) => {
+  app.post("/api/research/browser-context", requireLocalhost, requireAuthenticatedClient, requireLlmRateLimit("research:browser_context", "expensive"), async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/browser-context", "write"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { browserContext, projectPath, question } = req.body || {};
       if (!browserContext || typeof browserContext !== "object") {
@@ -10031,8 +10774,9 @@ export function createHttpApp(): express.Application {
    * GET /api/research/session
    * Get current session status and metadata.
    */
-  app.get("/api/research/session", requireLocalhost, async (req, res) => {
+  app.get("/api/research/session", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/session", "read"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { sessionId } = req.query as { sessionId?: string };
       if (sessionId) {
@@ -10040,24 +10784,72 @@ export function createHttpApp(): express.Application {
         if (!session) {
           return res.status(404).json({ error: "Session not found" });
         }
-        res.status(200).json({
-          ok: true,
-          session: {
-            sessionId: session.sessionId,
-            status: session.status,
-            query: session.query,
-            sourceCount: session.sources.length,
-            claimCount: session.claims.length,
-            contradictionCount: session.contradictions.length,
-            startedAt: session.startedAt,
+        const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+        const sanitizedSources = session.sources.map((s) => ({
+          id: s.id,
+          url: s.url,
+          canonicalUrl: s.reliability?.canonicalUrl || s.url,
+          title: s.title,
+          type: s.type,
+          domain: (() => {
+            try {
+              return new URL(s.url).hostname;
+            } catch {
+              return "";
+            }
+          })(),
+          fetchedAt: s.fetchedAt,
+          publishedAt: s.publishedAt || s.reliability?.publishedAt,
+          detectedVersion: s.detectedVersion,
+          reliabilityScore: s.reliability?.composite ?? 0.5,
+          isDuplicate: Boolean(s.reliability?.isDuplicateOrSyndicated),
+          snippet: (s.sanitizedContent || "").slice(0, 320),
+        }));
+        const sanitizedContradictions = session.contradictions.map((c) => ({
+          id: c.id,
+          topic: c.topic,
+          claimA: c.claimA?.claim || "",
+          claimB: c.claimB?.claim || "",
+          severity: c.severity,
+          resolution: c.resolution,
+          resolutionExplanation: c.resolutionExplanation,
+        }));
+        const { sanitized } = outputDataFirewall.sanitizeResult(
+          {
+            ok: true,
+            session: {
+              sessionId: session.sessionId,
+              status: session.status,
+              query: session.query,
+              sourceCount: session.sources.length,
+              claimCount: session.claims.length,
+              contradictionCount: session.contradictions.length,
+              citationCount: session.citations.length,
+              startedAt: session.startedAt,
+              sources: sanitizedSources,
+              contradictions: sanitizedContradictions,
+            },
           },
-        });
+          {
+            toolName: "research_session",
+            sessionId: req.authContext?.sessionId,
+            ipAddress: req.authContext?.ipAddress,
+          },
+        );
+        res.status(200).json(sanitized);
       } else {
         const sessions = advancedResearchCoordinator.getAllSessions().map((s) => ({
           sessionId: s.sessionId,
           status: s.status,
           query: s.query,
+          depth: s.depth || s.queryPlan?.depth || "standard",
+          scope: s.scope || s.queryPlan?.scope || "web_and_docs",
+          sourceCount: s.sources.length,
+          claimCount: s.claims.length,
+          citationCount: s.citations?.length ?? 0,
+          changedSourceCount: s.changedSources?.length ?? 0,
           startedAt: s.startedAt,
+          completedAt: s.completedAt,
         }));
         res.status(200).json({ ok: true, sessions });
       }
@@ -10070,8 +10862,9 @@ export function createHttpApp(): express.Application {
    * GET /api/research/claims
    * Get structured claims for a session.
    */
-  app.get("/api/research/claims", requireLocalhost, async (req, res) => {
+  app.get("/api/research/claims", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/claims", "read"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       const { sessionId } = req.query as { sessionId?: string };
       if (!sessionId) {
@@ -10086,12 +10879,14 @@ export function createHttpApp(): express.Application {
 
   /**
    * GET /api/research/citations
-   * Get citation registry for the last research session.
+   * Get citation registry for a specific session (or latest session).
    */
-  app.get("/api/research/citations", requireLocalhost, async (req, res) => {
+  app.get("/api/research/citations", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/citations", "read"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
-      const citations = advancedResearchCoordinator.getCitations();
+      const { sessionId } = req.query as { sessionId?: string };
+      const citations = advancedResearchCoordinator.getCitations(sessionId);
       res.status(200).json({ ok: true, citations, totalCount: citations.length });
     } catch (err: any) {
       res.status(500).json({ error: sanitizeError(err?.message || "Failed to get citations") });
@@ -10102,8 +10897,9 @@ export function createHttpApp(): express.Application {
    * POST /api/research/reset
    * Reset the research coordinator — clears all sessions and citations.
    */
-  app.post("/api/research/reset", requireLocalhost, async (_req, res) => {
+  app.post("/api/research/reset", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/reset", "write"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
       advancedResearchCoordinator.reset();
       res.status(200).json({ ok: true, message: "Research coordinator reset" });
@@ -10117,8 +10913,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/execute
    * Executes an end-to-end browser intelligence task.
    */
-  app.post("/api/browser-intelligence/execute", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/execute", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/execute", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { goal, initialUrl, allowedOrigins, timeoutMs, maxRetries } = req.body || {};
       if (!goal || typeof goal !== "string") {
@@ -10141,8 +10938,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/cancel
    * Cancels a running browser task.
    */
-  app.post("/api/browser-intelligence/cancel", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/cancel", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/cancel", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { taskId, reason } = req.body || {};
       if (!taskId || typeof taskId !== "string") {
@@ -10159,8 +10957,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/pause
    * Pauses an active browser task.
    */
-  app.post("/api/browser-intelligence/pause", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/pause", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/pause", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { taskId } = req.body || {};
       if (!taskId || typeof taskId !== "string") {
@@ -10177,8 +10976,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/resume
    * Resumes a paused browser task.
    */
-  app.post("/api/browser-intelligence/resume", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/resume", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/resume", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { taskId } = req.body || {};
       if (!taskId || typeof taskId !== "string") {
@@ -10195,8 +10995,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/task/:taskId
    * Retrieves status and results for a browser task.
    */
-  app.get("/api/browser-intelligence/task/:taskId", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/task/:taskId", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/task/:taskId", "read"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const task = browserIntelligenceCoordinator.getTask(req.params.taskId);
       if (!task) {
@@ -10212,8 +11013,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/tasks
    * Lists all recent browser tasks.
    */
-  app.get("/api/browser-intelligence/tasks", requireLocalhost, async (_req, res) => {
+  app.get("/api/browser-intelligence/tasks", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/tasks", "read"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const tasks = browserIntelligenceCoordinator.listTasks();
       res.status(200).json({ ok: true, tasks });
@@ -10226,8 +11028,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/tabs
    * Retrieves all currently active browser tabs and active tab context.
    */
-  app.get("/api/browser-intelligence/tabs", requireLocalhost, async (_req, res) => {
+  app.get("/api/browser-intelligence/tabs", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/tabs", "read"))) return;
       const { browserTabManager } = await import("../research/browser/index.ts");
       const activeTab = browserTabManager.getActiveTab();
       const tabs = browserTabManager.getAllTabs();
@@ -10241,8 +11044,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/tabs
    * Performs tab lifecycle operation (open, switch, close).
    */
-  app.post("/api/browser-intelligence/tabs", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/tabs", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/tabs", "write"))) return;
       const { browserTabManager } = await import("../research/browser/index.ts");
       const { action, tabId, url, title } = req.body || {};
 
@@ -10283,8 +11087,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/execute-action
    * Executes a single discrete browser control action (click, type, scroll, wait_for, etc.).
    */
-  app.post("/api/browser-intelligence/execute-action", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/execute-action", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/execute-action", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { step, allowedOrigins, autoConfirmSensitiveActions } = req.body || {};
 
@@ -10307,8 +11112,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/compare
    * Compares two or more documents with section diffing, version compatibility, and contradiction detection.
    */
-  app.post("/api/browser-intelligence/compare", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/compare", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/compare", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { documents, focusTopics, compareBy } = req.body || {};
 
@@ -10332,8 +11138,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/extract-document
    * Extracts structured documentation (sections, code blocks, tables, version metadata) from content or URL.
    */
-  app.post("/api/browser-intelligence/extract-document", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/extract-document", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/extract-document", "write"))) return;
       const { browserIntelligenceCoordinator } = await import("../research/browser/index.ts");
       const { content, url, titleHint, versionHint } = req.body || {};
 
@@ -10359,8 +11166,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/proposals
    * Lists all knowledge and skill proposals.
    */
-  app.get("/api/browser-intelligence/proposals", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/proposals", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals", "read"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { state, type } = req.query as { state?: string; type?: string };
       const proposals = knowledgeProposalPipeline.listProposals({
@@ -10377,8 +11185,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/proposals/:id
    * Retrieves a specific proposal with full provenance and audit trail.
    */
-  app.get("/api/browser-intelligence/proposals/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/proposals/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/:id", "read"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const proposal = knowledgeProposalPipeline.getProposal(req.params.id);
       if (!proposal) {
@@ -10394,8 +11203,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/proposals/generate
    * Converts a research discovery into a validated candidate proposal (Stages 1-7).
    */
-  app.post("/api/browser-intelligence/proposals/generate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/proposals/generate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/generate", "write"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { opportunity, payload } = req.body || {};
       if (!opportunity || typeof opportunity !== "object" || !opportunity.title || !opportunity.rawContent) {
@@ -10413,8 +11223,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/proposals/:id/approve
    * Approves a candidate proposal (requires authorized operator).
    */
-  app.post("/api/browser-intelligence/proposals/:id/approve", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/proposals/:id/approve", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/:id/approve", "write"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { approver, reason } = req.body || {};
       if (!approver || typeof approver !== "string") {
@@ -10432,8 +11243,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/proposals/:id/reject
    * Rejects a candidate proposal.
    */
-  app.post("/api/browser-intelligence/proposals/:id/reject", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/proposals/:id/reject", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/:id/reject", "write"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { rejecter, reason } = req.body || {};
       if (!rejecter || !reason) {
@@ -10451,8 +11263,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/proposals/:id/integrate
    * Integrates an approved proposal into Knowledge Graph or Skill Registry.
    */
-  app.post("/api/browser-intelligence/proposals/:id/integrate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/proposals/:id/integrate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/:id/integrate", "write"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { actor, targetStore } = req.body || {};
       if (!actor || typeof actor !== "string") {
@@ -10470,8 +11283,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/proposals/:id/rollback
    * Reverts an integrated proposal using its rollback token.
    */
-  app.post("/api/browser-intelligence/proposals/:id/rollback", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/proposals/:id/rollback", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/proposals/:id/rollback", "write"))) return;
       const { knowledgeProposalPipeline } = await import("../research/browser/index.ts");
       const { token, actor, reason } = req.body || {};
       if (!token || !actor) {
@@ -10490,8 +11304,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/skills/proposals
    * Lists all skill proposals with optional state filter.
    */
-  app.get("/api/browser-intelligence/skills/proposals", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/skills/proposals", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals", "read"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const { state } = req.query as { state?: string };
       const proposals = skillProposalManager.listProposals({
@@ -10507,8 +11322,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/skills/proposals/:id
    * Retrieves a specific skill proposal with full detection evidence, reviews, and audit history.
    */
-  app.get("/api/browser-intelligence/skills/proposals/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/skills/proposals/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/:id", "read"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const proposal = skillProposalManager.getProposal(req.params.id);
       if (!proposal) {
@@ -10524,8 +11340,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/skills/observe
    * Submits an execution trace for workflow evidence observation.
    */
-  app.post("/api/browser-intelligence/skills/observe", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/observe", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/observe", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const traceInput = req.body || {};
       const result = skillProposalManager.recordObservation(traceInput);
@@ -10539,8 +11356,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/skills/proposals/generate
    * Evaluates observed workflow patterns and generates candidate skill proposals.
    */
-  app.post("/api/browser-intelligence/skills/proposals/generate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/proposals/generate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/generate", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const proposals = skillProposalManager.processObservedPatterns();
       res.status(200).json({ ok: true, count: proposals.length, proposals });
@@ -10553,10 +11371,11 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/skills/proposals/:id/approve
    * Authenticated human operator approval of a candidate skill proposal.
    */
-  app.post("/api/browser-intelligence/skills/proposals/:id/approve", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/proposals/:id/approve", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/:id/approve", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
-      const { approver, approverRole, reason, nonce, expiresAt, proposalVersion, signature } = req.body || {};
+      const { approver, reason, nonce, expiresAt, proposalVersion, signature } = req.body || {};
       if (!approver || typeof approver !== "string") {
         return res.status(400).json({ error: "Missing required field: approver (human operator identifier required)" });
       }
@@ -10566,7 +11385,7 @@ export function createHttpApp(): express.Application {
 
       const proposal = skillProposalManager.approveProposal(req.params.id, {
         approver,
-        approverRole: approverRole || "standard",
+        approverRole: (req.authContext?.role as any) || "standard",
         reason,
         nonce,
         expiresAt,
@@ -10583,8 +11402,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/skills/proposals/:id/reject
    * Rejects a candidate skill proposal with an explicit reason.
    */
-  app.post("/api/browser-intelligence/skills/proposals/:id/reject", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/proposals/:id/reject", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/:id/reject", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const { rejecter, reason } = req.body || {};
       if (!rejecter || !reason) {
@@ -10606,8 +11426,9 @@ export function createHttpApp(): express.Application {
    * Integrates an approved skill proposal into the skill registry with a rollback token.
    * STRICT INVARIANT: The newly integrated skill is NOT auto-executed.
    */
-  app.post("/api/browser-intelligence/skills/proposals/:id/integrate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/proposals/:id/integrate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/:id/integrate", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const { actor } = req.body || {};
       if (!actor || typeof actor !== "string") {
@@ -10625,8 +11446,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/skills/proposals/:id/rollback
    * Revokes and rolls back an integrated skill using its rollback token.
    */
-  app.post("/api/browser-intelligence/skills/proposals/:id/rollback", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/skills/proposals/:id/rollback", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/skills/proposals/:id/rollback", "write"))) return;
       const { skillProposalManager } = await import("../research/browser/index.ts");
       const { token, actor, reason } = req.body || {};
       if (!token || !actor) {
@@ -10645,8 +11467,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/improvements/candidates
    * Lists all self-improvement candidates with optional state and kind filters.
    */
-  app.get("/api/browser-intelligence/improvements/candidates", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/improvements/candidates", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates", "read"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const { state, kind } = req.query as { state?: string; kind?: string };
       const candidates = selfImprovementEvaluator.listCandidates({
@@ -10663,8 +11486,9 @@ export function createHttpApp(): express.Application {
    * GET /api/browser-intelligence/improvements/candidates/:id
    * Retrieves a specific candidate with evaluation report, reviews, and audit history.
    */
-  app.get("/api/browser-intelligence/improvements/candidates/:id", requireLocalhost, async (req, res) => {
+  app.get("/api/browser-intelligence/improvements/candidates/:id", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id", "read"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const candidate = selfImprovementEvaluator.getCandidate(req.params.id);
       if (!candidate) {
@@ -10680,8 +11504,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/improvements/candidates/submit
    * Submits a new self-improvement candidate for prompts, queries, or heuristics.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/submit", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/submit", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/submit", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const input = req.body || {};
       if (!input.name || !input.targetComponent || !input.proposedPayload || !input.kind) {
@@ -10699,8 +11524,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/improvements/candidates/:id/evaluate
    * Executes the isolated evaluation harness across registered fixtures.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/:id/evaluate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/:id/evaluate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id/evaluate", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const candidate = await selfImprovementEvaluator.evaluateCandidate(req.params.id);
       res.status(200).json({ ok: true, candidate });
@@ -10713,10 +11539,11 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/improvements/candidates/:id/approve
    * Authenticated human operator approval of evaluated improvement candidate.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/:id/approve", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/:id/approve", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id/approve", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
-      const { approver, approverRole, reason, nonce, expiresAt, candidateVersion, signature } = req.body || {};
+      const { approver, reason, nonce, expiresAt, candidateVersion, signature } = req.body || {};
       if (!approver || typeof approver !== "string") {
         return res.status(400).json({ error: "Missing required field: approver (human operator identifier required)" });
       }
@@ -10726,7 +11553,7 @@ export function createHttpApp(): express.Application {
 
       const candidate = selfImprovementEvaluator.approveCandidate(req.params.id, {
         approver,
-        approverRole: approverRole || "standard",
+        approverRole: (req.authContext?.role as any) || "standard",
         reason,
         nonce,
         expiresAt,
@@ -10743,8 +11570,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/improvements/candidates/:id/reject
    * Rejects an improvement candidate with explicit reason.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/:id/reject", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/:id/reject", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id/reject", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const { rejecter, reason } = req.body || {};
       if (!rejecter || !reason) {
@@ -10766,8 +11594,9 @@ export function createHttpApp(): express.Application {
    * Integrates approved improvement into in-memory component store with rollback token.
    * STRICT INVARIANT: autoDeployment is blocked.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/:id/integrate", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/:id/integrate", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id/integrate", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const { actor } = req.body || {};
       if (!actor || typeof actor !== "string") {
@@ -10785,8 +11614,9 @@ export function createHttpApp(): express.Application {
    * POST /api/browser-intelligence/improvements/candidates/:id/rollback
    * Revokes and rolls back an integrated candidate using its rollback token.
    */
-  app.post("/api/browser-intelligence/improvements/candidates/:id/rollback", requireLocalhost, async (req, res) => {
+  app.post("/api/browser-intelligence/improvements/candidates/:id/rollback", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/browser-intelligence/improvements/candidates/:id/rollback", "write"))) return;
       const { selfImprovementEvaluator } = await import("../research/browser/index.ts");
       const { token, actor, reason } = req.body || {};
       if (!token || !actor) {
@@ -10805,21 +11635,34 @@ export function createHttpApp(): express.Application {
    * POST /api/research/epistemic-query
    * Executes epistemic research query with claim verification, contradiction resolution, and uncertainty reporting.
    */
-  app.post("/api/research/epistemic-query", requireLocalhost, requireLlmRateLimit("research:epistemic", "expensive"), async (req, res) => {
+  app.post("/api/research/epistemic-query", requireLocalhost, requireAuthenticatedClient, requireLlmRateLimit("research:epistemic", "expensive"), async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/epistemic-query", "write"))) return;
       const { advancedResearchCoordinator } = await import("../research/index.ts");
-      const { question, maxSources, requireOfficial, projectPath, allowRefinement } = req.body || {};
+      const { question, maxSources, requireOfficial, projectPath, allowRefinement, depth, scope, allowedDomains } = req.body || {};
       if (!question || typeof question !== "string" || !question.trim()) {
         return res.status(400).json({ error: "Missing required field: question" });
       }
       const boundedQuestion = question.trim().slice(0, 2000);
-      const boundedSources = Math.min(10, Math.max(1, typeof maxSources === "number" ? maxSources : 5));
+      const boundedSources =
+        typeof maxSources === "number" ? Math.min(10, Math.max(1, maxSources)) : undefined;
+      const validDepth = depth === "quick" || depth === "deep" ? depth : depth === "standard" ? "standard" : undefined;
+      const validScope =
+        scope === "official_only" || scope === "web_and_docs" || scope === "workspace_plus_web"
+          ? scope
+          : undefined;
+      const cleanAllowedDomains = Array.isArray(allowedDomains)
+        ? allowedDomains.filter((d): d is string => typeof d === "string").slice(0, 10)
+        : undefined;
       const result = await advancedResearchCoordinator.epistemicQuery({
         question: boundedQuestion,
         maxSources: boundedSources,
         requireOfficial: Boolean(requireOfficial),
         projectPath: typeof projectPath === "string" ? projectPath.slice(0, 500) : undefined,
         allowRefinement: Boolean(allowRefinement),
+        depth: validDepth,
+        scope: validScope,
+        allowedDomains: cleanAllowedDomains,
       });
       res.status(200).json({ ok: true, result });
     } catch (err: any) {
@@ -10831,8 +11674,9 @@ export function createHttpApp(): express.Application {
    * POST /api/research/detect-duplicates
    * Detects duplicate and syndicated sources to avoid false consensus.
    */
-  app.post("/api/research/detect-duplicates", requireLocalhost, async (req, res) => {
+  app.post("/api/research/detect-duplicates", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/detect-duplicates", "write"))) return;
       const { duplicateSourceDetector } = await import("../research/index.ts");
       const { sources } = req.body || {};
       if (!Array.isArray(sources)) {
@@ -10850,8 +11694,9 @@ export function createHttpApp(): express.Application {
    * POST /api/research/verify-claims
    * Evaluates claims against epistemic verification policy (FACT, INFERENCE, HYPOTHESIS, VERIFIED_CONCLUSION).
    */
-  app.post("/api/research/verify-claims", requireLocalhost, async (req, res) => {
+  app.post("/api/research/verify-claims", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/verify-claims", "write"))) return;
       const { epistemicVerifier } = await import("../research/index.ts");
       const { claims, sources, contradictions } = req.body || {};
       if (!Array.isArray(claims)) {
@@ -10870,6 +11715,296 @@ export function createHttpApp(): express.Application {
       res.status(500).json({ error: sanitizeError(err?.message || "Claim verification failed") });
     }
   });
+
+  /**
+   * POST /api/research/propose-memory
+   * Evaluates verified research claims and routes eligible `research_knowledge` candidates
+   * strictly through GoverningMemoryGate (HTTP 202 pending_approval; NEVER writes directly).
+   */
+  app.post(
+    "/api/research/propose-memory",
+    requireLocalhost,
+    requireAuthenticatedClient,
+    requireLlmRateLimit("research:propose_memory", "standard"),
+    async (req: any, res) => {
+      try {
+        if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/propose-memory", "write"))) {
+          return;
+        }
+
+        const body = req.body || {};
+        if (
+          body.approved === true ||
+          body.isStepUpAuthenticated === true ||
+          body.autoApprove === true ||
+          body.bypassApproval === true ||
+          body.ownerId !== undefined ||
+          body.actorId !== undefined ||
+          body.userId !== undefined ||
+          body.role !== undefined ||
+          body.verificationStatus !== undefined
+        ) {
+          const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+          securityAuditLogger.logEvent({
+            eventType: "TOOL_BLOCKED",
+            actor: {
+              identityId: req.authContext?.identityId || "unknown",
+              role: (req.authContext?.role as IdentityRole) || "standard",
+              ipAddress: req.authContext?.ipAddress || "127.0.0.1",
+              sessionId: req.authContext?.sessionId,
+            },
+            target: { resource: "/api/research/propose-memory" },
+            decision: "BLOCK",
+            reason:
+              "SPOOFED_TRUST_REJECTED: Client supplied privilege, identity, verification, or approval fields in /api/research/propose-memory body.",
+            riskLevel: "HIGH",
+          });
+          return res.status(403).json({
+            ok: false,
+            blocked: true,
+            error:
+              "SPOOFED_TRUST_REJECTED: Approval, role, owner, verification, and step-up trust fields must be authenticated server-side.",
+          });
+        }
+
+        const rawProjectId =
+          typeof body.projectId === "string" && body.projectId.trim().length > 0
+            ? body.projectId.trim()
+            : undefined;
+        const rawProjectName =
+          typeof body.projectName === "string" && body.projectName.trim().length > 0
+            ? body.projectName.trim()
+            : undefined;
+        if (
+          rawProjectId &&
+          rawProjectName &&
+          rawProjectId.toLowerCase() !== rawProjectName.toLowerCase()
+        ) {
+          return res.status(400).json({
+            ok: false,
+            errorCode: "INVALID_PROJECT_INPUT",
+            error: "Conflicting projectId and projectName supplied.",
+          });
+        }
+
+        let resolvedProjectId: string | undefined;
+        let resolvedProjectName: string | undefined;
+        const requestedProject = rawProjectId || rawProjectName;
+        if (requestedProject) {
+          const { resolveAuthoritativeProjectScope } = await import(
+            "../projects/ProjectContinuityResolver.ts"
+          );
+          const projScope = await resolveAuthoritativeProjectScope({
+            requestedProject,
+            ownerId: req.authContext?.identityId,
+            actorRole: req.authContext?.role,
+            isLocal: req.authContext?.isLocal !== false,
+            allowActiveFallback: false,
+          });
+          if (projScope.status === "rejected") {
+            const status =
+              projScope.errorCode === "PROJECT_UNAUTHORIZED"
+                ? 403
+                : projScope.errorCode === "PROJECT_NOT_FOUND"
+                  ? 404
+                  : 400;
+            return res.status(status).json({
+              ok: false,
+              error: projScope.reason,
+              errorCode: projScope.errorCode,
+            });
+          }
+          if (projScope.status === "resolved") {
+            resolvedProjectId = projScope.projectName;
+            resolvedProjectName = projScope.projectName;
+          }
+        }
+
+        const researchSessionId =
+          typeof body.researchSessionId === "string" && body.researchSessionId.trim()
+            ? body.researchSessionId.trim()
+            : typeof body.sessionId === "string" && body.sessionId.trim()
+              ? body.sessionId.trim()
+              : undefined;
+        const synthesizedResult =
+          body.synthesizedResult && typeof body.synthesizedResult === "object"
+            ? body.synthesizedResult
+            : undefined;
+        const claims = Array.isArray(body.claims) ? body.claims.slice(0, 100) : undefined;
+        const sources = Array.isArray(body.sources) ? body.sources.slice(0, 50) : undefined;
+        const contradictions = Array.isArray(body.contradictions)
+          ? body.contradictions.slice(0, 100)
+          : undefined;
+        const citations = Array.isArray(body.citations) ? body.citations.slice(0, 100) : undefined;
+
+        if (!researchSessionId && !synthesizedResult && (!claims || claims.length === 0)) {
+          return res.status(400).json({
+            ok: false,
+            error: "Missing research payload: provide 'researchSessionId', 'synthesizedResult', or non-empty 'claims'.",
+          });
+        }
+
+        const { researchMemoryBridge } = await import("../research/ResearchMemoryBridge.ts");
+        const result = await researchMemoryBridge.proposeFromResearch({
+          researchSessionId,
+          synthesizedResult,
+          claims,
+          sources,
+          contradictions,
+          citations,
+          ownerId: req.authContext.identityId,
+          actorRole: req.authContext.role,
+          sessionId: req.authContext.sessionId || `http_${req.authContext.identityId}`,
+          projectId: resolvedProjectId,
+          projectName: resolvedProjectName,
+          isStepUpAuthenticated: Boolean(req.authContext.isStepUpAuthenticated),
+          maxProposals: typeof body.maxProposals === "number" ? body.maxProposals : undefined,
+        });
+
+        const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+        const statusCode = result.status === "pending_approval" ? 202 : 200;
+        const { sanitized } = outputDataFirewall.sanitizeResult(
+          {
+            ...result,
+            requests: undefined,
+            requestIds: result.requests.map((r) => r.id),
+          },
+          {
+            toolName: "research_propose_memory",
+            sessionId: req.authContext?.sessionId,
+            ipAddress: req.authContext?.ipAddress,
+          },
+        );
+        return res.status(statusCode).json(sanitized);
+      } catch (err: any) {
+        const msg = err?.message || "Research memory proposal failed";
+        if (msg.includes("EMERGENCY_STOP_ACTIVE")) {
+          return res.status(503).json({ error: msg, blocked: true });
+        }
+        if (msg.includes("SECURITY_LOCKDOWN_ACTIVE")) {
+          return res.status(423).json({ error: msg, blocked: true });
+        }
+        if (msg.includes("UNAUTHORIZED_") || msg.includes("FORBIDDEN_ROLE")) {
+          return res.status(403).json({ error: msg, blocked: true });
+        }
+        if (msg.includes("PROPOSAL_QUEUE_FULL")) {
+          return res.status(429).json({ error: msg, blocked: true });
+        }
+        return res.status(500).json({ error: sanitizeError(msg) });
+      }
+    },
+  );
+
+  /**
+   * POST /api/research/reverify
+   * Read-only scan of approved `research_knowledge` claims for 30+ day staleness or contradictions.
+   * Never mutates MemoryStore directly; queues governed UPDATE / MARK_CONTRADICTED proposals
+   * in GoverningMemoryGate (`HTTP 202 pending_approval` when proposals are queued).
+   */
+  app.post(
+    "/api/research/reverify",
+    requireLocalhost,
+    requireAuthenticatedClient,
+    requireLlmRateLimit("research:reverify", "standard"),
+    async (req: any, res) => {
+      try {
+        if (!(await assertResearchOrBrowserAccess(req, res, "/api/research/reverify", "write"))) {
+          return;
+        }
+        const body = req.body || {};
+        if (
+          body.approved === true ||
+          body.isStepUpAuthenticated === true ||
+          body.autoApprove === true ||
+          body.bypassApproval === true ||
+          body.ownerId !== undefined ||
+          body.actorId !== undefined ||
+          body.userId !== undefined ||
+          body.role !== undefined
+        ) {
+          return res.status(403).json({
+            ok: false,
+            blocked: true,
+            error: "SPOOFED_TRUST_REJECTED: Privileged identity or approval fields are rejected.",
+          });
+        }
+
+        let resolvedProjectId: string | undefined;
+        const requestedProject =
+          typeof body.projectId === "string" && body.projectId.trim().length > 0
+            ? body.projectId.trim()
+            : undefined;
+        if (requestedProject) {
+          const { resolveAuthoritativeProjectScope } = await import(
+            "../projects/ProjectContinuityResolver.ts"
+          );
+          const projScope = await resolveAuthoritativeProjectScope({
+            requestedProject,
+            ownerId: req.authContext?.identityId,
+            actorRole: req.authContext?.role,
+            isLocal: req.authContext?.isLocal !== false,
+            allowActiveFallback: false,
+          });
+          if (projScope.status === "rejected") {
+            const status =
+              projScope.errorCode === "PROJECT_UNAUTHORIZED"
+                ? 403
+                : projScope.errorCode === "PROJECT_NOT_FOUND"
+                  ? 404
+                  : 400;
+            return res.status(status).json({
+              ok: false,
+              error: projScope.reason,
+              errorCode: projScope.errorCode,
+            });
+          }
+          if (projScope.status === "resolved") {
+            resolvedProjectId = projScope.projectName;
+          }
+        }
+
+        const { researchMemoryBridge } = await import("../research/ResearchMemoryBridge.ts");
+        const sweep = await researchMemoryBridge.proposeReverificationSweep({
+          ownerId: req.authContext.identityId,
+          actorRole: req.authContext.role,
+          sessionId: req.authContext.sessionId || `http_${req.authContext.identityId}`,
+          projectId: resolvedProjectId,
+          isStepUpAuthenticated: Boolean(req.authContext.isStepUpAuthenticated),
+          performLiveCheck: Boolean(body.performLiveCheck),
+          maxProposals: typeof body.maxProposals === "number" ? body.maxProposals : undefined,
+        });
+
+        const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+        const statusCode = sweep.proposedCount > 0 ? 202 : 200;
+        const { sanitized } = outputDataFirewall.sanitizeResult(
+          {
+            ...sweep,
+            status: sweep.proposedCount > 0 ? "pending_approval" : "up_to_date",
+            requests: undefined,
+            requestIds: sweep.requests.map((r) => r.id),
+          },
+          {
+            toolName: "research_reverify",
+            sessionId: req.authContext?.sessionId,
+            ipAddress: req.authContext?.ipAddress,
+          },
+        );
+        return res.status(statusCode).json(sanitized);
+      } catch (err: any) {
+        const msg = err?.message || "Research re-verification sweep failed";
+        if (msg.includes("EMERGENCY_STOP_ACTIVE")) {
+          return res.status(503).json({ error: msg, blocked: true });
+        }
+        if (msg.includes("SECURITY_LOCKDOWN_ACTIVE") || msg.includes("LOCKDOWN_ACTIVE")) {
+          return res.status(423).json({ error: msg, blocked: true });
+        }
+        if (msg.includes("UNAUTHORIZED_") || msg.includes("FORBIDDEN_ROLE")) {
+          return res.status(403).json({ error: msg, blocked: true });
+        }
+        return res.status(500).json({ error: sanitizeError(msg) });
+      }
+    },
+  );
 
   // ── Phase 24: Personal Knowledge Graph — localhost/core only ──────────────
   // Security: All graph endpoints are strictly localhost-only and protected

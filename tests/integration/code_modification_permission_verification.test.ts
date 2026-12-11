@@ -78,7 +78,7 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
       expect(decision.decision).toBe("ALLOW");
     });
 
-    it("pre-authorizes modifyFile and writeCodeFile when Desktop Security Gate is UNLOCKED", async () => {
+    it("requires per-action cryptographic confirmation for modifyFile and writeCodeFile even when Desktop Security Gate is UNLOCKED", async () => {
       desktopSecurityGate.setPasscode("test-code-mod-passcode");
       desktopSecurityGate.verifyPasscode("test-code-mod-passcode", "local_operator");
       expect(desktopSecurityGate.isUnlocked()).toBe(true);
@@ -88,16 +88,18 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
         { path: "D:/Daily New Coding Game/Car Racing Game/Car_Racing_Game.py", content: "# advanced", mode: "overwrite" },
         localAdminContext,
       );
-      expect(modifyDecision.allowed).toBe(true);
-      expect(modifyDecision.decision).toBe("ALLOW");
+      expect(modifyDecision.allowed).toBe(false);
+      expect(modifyDecision.decision).toBe("REQUIRE_CONFIRMATION");
+      expect(modifyDecision.confirmationToken).toMatch(/^sora_conf_/);
 
       const writeDecision = await securityPolicyEngine.evaluateRequest(
         "writeCodeFile",
         { path: "D:/Daily New Coding Game/Car Racing Game/helper.py", content: "# helper" },
         localAdminContext,
       );
-      expect(writeDecision.allowed).toBe(true);
-      expect(writeDecision.decision).toBe("ALLOW");
+      expect(writeDecision.allowed).toBe(false);
+      expect(writeDecision.decision).toBe("REQUIRE_CONFIRMATION");
+      expect(writeDecision.confirmationToken).toMatch(/^sora_conf_/);
     });
 
     it("pre-authorizes executeTaskPlan and planTask when Desktop Security Gate is UNLOCKED", async () => {
@@ -199,7 +201,7 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
   });
 
   describe("6. Package Installation & Shell Command Permission Flow (pip install, etc.)", () => {
-    it("allows pip install directly when Desktop Security Gate is unlocked", async () => {
+    it("requires cryptographic confirmation for pip install even when Desktop Security Gate is unlocked", async () => {
       desktopSecurityGate.setPasscode("test-code-mod-passcode");
       desktopSecurityGate.verifyPasscode("test-code-mod-passcode");
       const decision = await securityPolicyEngine.evaluateRequest(
@@ -207,8 +209,9 @@ describe("Code Modification & VS Code Permission Token Flow", () => {
         { command: "pip install pygame" },
         localAdminContext,
       );
-      expect(decision.allowed).toBe(true);
-      expect(decision.decision).toBe("ALLOW");
+      expect(decision.allowed).toBe(false);
+      expect(decision.decision).toBe("REQUIRE_CONFIRMATION");
+      expect(decision.confirmationToken).toMatch(/^sora_conf_/);
       desktopSecurityGate.reset();
     });
 

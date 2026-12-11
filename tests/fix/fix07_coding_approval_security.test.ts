@@ -295,8 +295,8 @@ describe("FIX-07 — SEC-09 Coding Apply User Approval Bypass Security", () => {
   });
 
   // ── 6. Legitimate End-to-End Workflows ─────────────────────────────────────
-  it("12. Legitimate workflow: plan -> token issued -> POST /api/coding/apply succeeds and verifies", async () => {
-    // 1. Process investigation
+  it("12. Legitimate workflow: plan (token redacted) -> POST /api/coding/approval/issue -> POST /api/coding/apply succeeds", async () => {
+    // 1. Process investigation (Phase 16.7: approvalToken is redacted from process response)
     const procRes = await fetch(`${baseUrl}/api/coding/process`, {
       method: "POST",
       headers: authHeaders,
@@ -309,10 +309,21 @@ describe("FIX-07 — SEC-09 Coding Apply User Approval Bypass Security", () => {
     const procData = await procRes.json() as any;
     expect(procData.result.status).toBe("AWAITING_USER_APPROVAL");
     const csId = procData.result.changeSet.changeSetId;
-    const approvalToken = procData.result.changeSet.approvalToken;
+    expect(procData.result.changeSet.approvalToken).toBeUndefined();
+    expect(procData.result.changeSet.hasApprovalToken).toBe(true);
+
+    // 2. Explicitly confirm and request single-use approval token out-of-band
+    const issueRes = await fetch(`${baseUrl}/api/coding/approval/issue`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ changeSetId: csId, humanConfirmed: true }),
+    });
+    expect(issueRes.status).toBe(200);
+    const issueData = await issueRes.json() as any;
+    const approvalToken = issueData.approvalToken;
     expect(approvalToken).toMatch(/^cs_tok_[0-9a-f]{64}$/);
 
-    // 2. Apply with valid cryptographic token
+    // 3. Apply with valid cryptographic token
     const applyRes = await fetch(`${baseUrl}/api/coding/apply`, {
       method: "POST",
       headers: authHeaders,
@@ -325,8 +336,10 @@ describe("FIX-07 — SEC-09 Coding Apply User Approval Bypass Security", () => {
     const applyData = await applyRes.json() as any;
     expect(applyData.ok).toBe(true);
     expect(applyData.result.status).toBe("COMPLETED");
-    expect(applyData.result.verificationReport?.verified).toBe(true);
-    expect(applyData.result.verificationReport?.exitCode).toBe(0);
+    expect(applyData.result.changeSet?.executionStatus).toBe("EXECUTED");
+    // Phase 16.5: When no test/build runner executes for synthetic src/auth.ts, status is honestly UNVERIFIED
+    expect(applyData.result.verificationReport?.status).toBe("UNVERIFIED");
+    expect(applyData.result.verificationReport?.verified).toBe(false);
   });
 
   it("13. Protected path enforcement remains strict even with valid cryptographic approval token", async () => {

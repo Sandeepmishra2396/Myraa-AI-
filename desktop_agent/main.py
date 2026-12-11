@@ -126,6 +126,10 @@ class ExecuteResponse(BaseModel):
     tool: str
 
 
+class BrowserExtractRequest(BaseModel):
+    selector: Optional[str] = None
+
+
 def get_expected_auth_token() -> str:
     """Resolve expected auth token from environment or persistent secret key."""
     env_token = os.environ.get("MYRAA_AGENT_AUTH_TOKEN") or os.environ.get("SORA_AGENT_AUTH_TOKEN")
@@ -246,6 +250,24 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
     log.info("DONE tool=%s -> %s", tool, sanitized_log)
 
     return ExecuteResponse(ok=True, result=out, tool=tool)
+
+
+@app.post("/browser/extract", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
+def extract_browser_dom(req: Optional[BrowserExtractRequest] = None) -> ExecuteResponse:
+    """Internal read-only Playwright DOM/visible-text snapshot endpoint (does not change /tools count)."""
+    try:
+        from .tools_browser import extract_active_page_dom_sync
+
+        dom = extract_active_page_dom_sync({"selector": req.selector if req else None})
+        return ExecuteResponse(ok=True, result=dom, tool="browser_extract")
+    except ToolError as e:
+        return ExecuteResponse(ok=False, error=e.message, tool="browser_extract")
+    except Exception as e:  # noqa: BLE001
+        return ExecuteResponse(
+            ok=False,
+            error=f"Internal error extracting browser DOM: {sanitize_diagnostic(str(e))}",
+            tool="browser_extract",
+        )
 
 
 def sanitize_diagnostic(text: Any) -> str:

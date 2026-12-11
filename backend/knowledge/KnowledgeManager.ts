@@ -36,6 +36,10 @@ import {
 } from "./KnowledgeTypes.ts";
 
 import { isPathWithinWorkspace, isSsrfSafeUrl, safeSsrfFetch, sanitizeError } from "../security/PermissionManager.ts";
+import { contentSanitizer } from "../security/ContentSanitizer.ts";
+import { outputDataFirewall } from "../security/OutputDataFirewall.ts";
+import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
+import { isDlpClean } from "../memory/SharedMemoryManager.ts";
 import { PdfExtractor } from "./PdfExtractor.ts";
 import { ContentExtractor } from "./ContentExtractor.ts";
 import { Chunker } from "./Chunker.ts";
@@ -44,6 +48,11 @@ import { VectorStore, vectorStore } from "./VectorStore.ts";
 import { WebSearchEngine } from "./WebSearchEngine.ts";
 import { DocumentationRetriever } from "./DocumentationRetriever.ts";
 import { CitationEngine } from "./CitationEngine.ts";
+import { memoryManager } from "../memory/MemoryManager.ts";
+import { memoryFreshnessEngine } from "../memory/MemoryFreshnessEngine.ts";
+import { matchesMemoryAccessScope } from "../memory/MemorySearch.ts";
+import { MemoryStore } from "../memory/MemoryStore.ts";
+import type { FreshnessMemoryMatch } from "./KnowledgeTypes.ts";
 
 export class KnowledgeManager {
   private store: VectorStore;
@@ -109,17 +118,24 @@ export class KnowledgeManager {
       };
     }
 
-    // Generate citations strictly from actual results
-    const citations = CitationEngine.fromSearchResults(searchResults);
+    const sanitizedResults = searchResults.map((r) => ({
+      ...r,
+      title: this._sanitizeAndRedactText(r.title, "researchWeb.title", r.url),
+      snippet: this._sanitizeAndRedactText(r.snippet, "researchWeb.snippet", r.url),
+    }));
+
+    // Generate citations strictly from sanitized results
+    const citations = CitationEngine.fromSearchResults(sanitizedResults);
 
     // If deep content fetch is requested, fetch top 1-2 pages safely
     const fetchedNotes: string[] = [];
     if (options.fetchTopContent) {
-      const topUrls = searchResults.slice(0, MAX_AUTO_FETCH_RESULTS);
+      const topUrls = sanitizedResults.slice(0, MAX_AUTO_FETCH_RESULTS);
       for (const r of topUrls) {
         try {
           const doc = await DocumentationRetriever.fetchDocUrl(r.url);
-          const snippet = doc.text.substring(0, 300).replace(/\s+/g, " ").trim();
+          const cleanDocText = this._sanitizeAndRedactText(doc.text, "researchWeb.doc", r.url);
+          const snippet = cleanDocText.substring(0, 300).replace(/\s+/g, " ").trim();
           if (snippet) {
             fetchedNotes.push(`[${r.title}]: ${snippet}`);
           }
@@ -131,7 +147,7 @@ export class KnowledgeManager {
 
     // Build synthesized summary
     let summary = `Web research results for "${cleanQuery}":\n`;
-    for (const r of searchResults) {
+    for (const r of sanitizedResults) {
       summary += `• **${r.title}**: ${r.snippet || "No preview snippet available."} (${r.url})\n`;
     }
 
@@ -146,9 +162,9 @@ export class KnowledgeManager {
 
     return {
       query: cleanQuery,
-      summary,
+      summary: this._sanitizeAndRedactText(summary, "researchWeb.summary", cleanQuery),
       citations,
-      results: searchResults,
+      results: sanitizedResults,
       timestamp: new Date().toISOString(),
     };
   }
@@ -184,10 +200,16 @@ export class KnowledgeManager {
       });
     }
 
-    const citations = CitationEngine.fromSearchResults(docs);
+    const sanitizedDocs = docs.map((d) => ({
+      ...d,
+      title: this._sanitizeAndRedactText(d.title, "fetchOfficialDocs.title", d.url),
+      snippet: this._sanitizeAndRedactText(d.snippet, "fetchOfficialDocs.snippet", d.url),
+    }));
+
+    const citations = CitationEngine.fromSearchResults(sanitizedDocs);
     let summary = `Official documentation for ${cleanTech}${topic ? ` (${topic})` : ""}:\n`;
 
-    for (const d of docs) {
+    for (const d of sanitizedDocs) {
       summary += `• **${d.title}**: ${d.snippet || "Official documentation guide"} (${d.url})\n`;
     }
 
@@ -198,9 +220,9 @@ export class KnowledgeManager {
 
     return {
       query: `${cleanTech} ${topic}`.trim(),
-      summary,
+      summary: this._sanitizeAndRedactText(summary, "fetchOfficialDocs.summary", cleanTech),
       citations,
-      results: docs,
+      results: sanitizedDocs,
       timestamp: new Date().toISOString(),
     };
   }
@@ -209,15 +231,10 @@ export class KnowledgeManager {
   // 3. Safe URL Reader
   // ---------------------------------------------------------------------------
 
-  /**
-   * Reads, validates, and extracts text content from an arbitrary public URL.
-   */
-  async readUrl(url: string): Promise<{
+  private async _fetchAndExtractRawUrl(url: string): Promise<{
     title: string;
     text: string;
     url: string;
-    wordCount: number;
-    characterCount: number;
     contentHash: string;
   }> {
     const cleanUrl = (url || "").trim();
@@ -248,8 +265,6 @@ export class KnowledgeManager {
         title: path.basename(cleanUrl) || "PDF Document",
         text: pdf.text,
         url: cleanUrl,
-        wordCount: pdf.text.split(/\s+/).filter(Boolean).length,
-        characterCount: pdf.characterCount,
         contentHash: hash,
       };
     }
@@ -261,9 +276,33 @@ export class KnowledgeManager {
       title: extracted.title,
       text: extracted.text,
       url: cleanUrl,
-      wordCount: extracted.wordCount,
-      characterCount: extracted.characterCount,
       contentHash: extracted.contentHash,
+    };
+  }
+
+  /**
+   * Reads, validates, and extracts DLP-redacted & injection-defanged text from a public URL.
+   */
+  async readUrl(url: string): Promise<{
+    title: string;
+    text: string;
+    url: string;
+    wordCount: number;
+    characterCount: number;
+    contentHash: string;
+  }> {
+    const raw = await this._fetchAndExtractRawUrl(url);
+    const safeTitle = this._sanitizeAndRedactText(raw.title, "readUrl.title", raw.url);
+    const safeText = this._sanitizeAndRedactText(raw.text, "readUrl.text", raw.url);
+    const words = safeText ? safeText.split(/\s+/).filter(Boolean).length : 0;
+
+    return {
+      title: safeTitle,
+      text: safeText,
+      url: raw.url,
+      wordCount: words,
+      characterCount: safeText.length,
+      contentHash: ContentExtractor.hashContent(safeText),
     };
   }
 
@@ -331,6 +370,9 @@ export class KnowledgeManager {
     const relPath = path.relative(this.workspaceRoot, resolvedPath);
     const now = new Date().toISOString();
 
+    // Fail-closed DLP & prompt-injection check before VectorStore persistence
+    this._assertSafeForIngestion(`${title}\n${text}`, relPath, false);
+
     // Generate chunks
     const rawChunks = Chunker.chunkDocument(
       text,
@@ -372,18 +414,23 @@ export class KnowledgeManager {
   }
 
   /**
-   * Ingests a web page via URL into the VectorStore.
+   * Ingests a web page via URL into the VectorStore after fail-closed DLP & injection checks.
    */
   async ingestUrl(url: string, tags: string[] = []): Promise<StoredDocument> {
-    const read = await this.readUrl(url);
-    const docId = `web_${read.contentHash.substring(0, 12)}`;
+    const read = await this._fetchAndExtractRawUrl(url);
+    this._assertSafeForIngestion(`${read.title}\n${read.text}`, read.url, true);
+
+    const safeTitle = this._sanitizeAndRedactText(read.title, "ingestUrl.title", read.url);
+    const safeText = this._sanitizeAndRedactText(read.text, "ingestUrl.text", read.url);
+    const safeHash = ContentExtractor.hashContent(safeText);
+    const docId = `web_${safeHash.substring(0, 12)}`;
     const now = new Date().toISOString();
 
     const rawChunks = Chunker.chunkDocument(
-      read.text,
+      safeText,
       docId,
       {
-        title: read.title,
+        title: safeTitle,
         url: read.url,
         sourceType: "url",
       },
@@ -400,12 +447,12 @@ export class KnowledgeManager {
 
     const storedDoc: StoredDocument = {
       id: docId,
-      title: read.title,
+      title: safeTitle,
       sourceType: "url",
       url: read.url,
       filePath: "",
-      contentHash: read.contentHash,
-      characterCount: read.characterCount,
+      contentHash: safeHash,
+      characterCount: safeText.length,
       chunkCount: vectorChunks.length,
       tags,
       createdAt: now,
@@ -452,10 +499,22 @@ export class KnowledgeManager {
       };
     }
 
-    const citations = CitationEngine.fromVectorChunks(matches);
+    const sanitizedMatches = matches.map((m) => ({
+      ...m,
+      chunk: {
+        ...m.chunk,
+        text: this._sanitizeAndRedactText(m.chunk.text, "queryKnowledge.chunk", m.chunk.docId),
+        metadata: {
+          ...m.chunk.metadata,
+          title: this._sanitizeAndRedactText(m.chunk.metadata.title, "queryKnowledge.title", m.chunk.docId),
+        },
+      },
+    }));
+
+    const citations = CitationEngine.fromVectorChunks(sanitizedMatches);
     let summary = `Knowledge base matches for "${cleanQuery}":\n`;
 
-    for (const m of matches) {
+    for (const m of sanitizedMatches) {
       const title = m.chunk.metadata.title;
       const snippet = m.chunk.text.substring(0, 200).replace(/\s+/g, " ").trim();
       summary += `• **${title}** (Relevance: ${Math.round(m.score * 100)}%):\n  > "${snippet}..."\n`;
@@ -467,9 +526,9 @@ export class KnowledgeManager {
     }
 
     return {
-      summary,
+      summary: this._sanitizeAndRedactText(summary, "queryKnowledge.summary", cleanQuery),
       citations,
-      matches: matches.map((m) => ({
+      matches: sanitizedMatches.map((m) => ({
         text: m.chunk.text,
         title: m.chunk.metadata.title,
         url: m.chunk.metadata.url || m.chunk.metadata.filePath,
@@ -483,39 +542,136 @@ export class KnowledgeManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Checks the age and freshness rating of knowledge records.
+   * Checks the age and freshness rating of stored vector documents AND canonical
+   * `research_knowledge` memories (30+ day cadence + contradiction detection) via
+   * `MemoryFreshnessEngine`.
    */
-  async checkFreshness(queryOrDocId: string): Promise<FreshnessReport> {
+  async checkFreshness(
+    queryOrDocId: string,
+    opts: { ownerId?: string; projectId?: string; includeMemories?: boolean } = {},
+  ): Promise<FreshnessReport> {
     const clean = (queryOrDocId || "").trim();
-    const doc = await this.store.getDocument(clean);
+    const cleanLower = clean.toLowerCase();
 
+    // 1. Evaluate matching canonical research_knowledge memories via MemoryFreshnessEngine
+    const memoryMatches: FreshnessMemoryMatch[] = [];
+    if (opts.includeMemories !== false && cleanLower.length > 0) {
+      try {
+        const allMemories = await memoryManager.load();
+        for (const m of allMemories) {
+          if (m.knowledgeType !== "research_knowledge") continue;
+          if (m.status === "archived" || MemoryStore.isExpired(m)) continue;
+          if (
+            (opts.ownerId || opts.projectId) &&
+            !matchesMemoryAccessScope(m, {
+              ownerId: opts.ownerId,
+              projectId: opts.projectId,
+              isStepUpAuthenticated: true,
+            })
+          ) {
+            continue;
+          }
+
+          const urlRef =
+            (typeof m.structuredAttributes?.canonicalUrl === "string" && m.structuredAttributes.canonicalUrl) ||
+            (typeof m.structuredAttributes?.sourceUrl === "string" && m.structuredAttributes.sourceUrl) ||
+            m.sourceProvenance?.reference ||
+            "";
+          const haystack = `${m.id} ${m.text} ${m.summary || ""} ${urlRef} ${(m.tags || []).join(" ")}`.toLowerCase();
+          if (!haystack.includes(cleanLower)) continue;
+
+          const assessment = memoryFreshnessEngine.assessFreshness(m);
+          const isContradicted =
+            m.verificationStatus === "contradicted" ||
+            m.status === "needs_revalidation" ||
+            Boolean(m.relationships?.contradicts && m.relationships.contradicts.length > 0);
+          memoryMatches.push({
+            memoryId: m.id,
+            text: m.summary || m.text.slice(0, 140),
+            ...(urlRef ? { url: urlRef } : {}),
+            ...(assessment.ageDays !== undefined ? { ageDays: assessment.ageDays } : {}),
+            isStale: assessment.isStale,
+            isContradicted,
+            verificationStatus: m.verificationStatus,
+            projectId: m.projectId,
+            suggestedAction: assessment.suggestedAction,
+          });
+        }
+      } catch {
+        // Non-fatal if memory store is empty/uninitialized
+      }
+    }
+
+    const staleCount = memoryMatches.filter((m) => m.isStale).length;
+    const contradictedCount = memoryMatches.filter((m) => m.isContradicted).length;
+    const anyMemoryNeedsRefresh = staleCount > 0 || contradictedCount > 0;
+
+    // 2. Check VectorStore doc ID or title match
+    const doc = await this.store.getDocument(clean);
     if (doc) {
       const days = ageDays(doc.lastVerifiedAt || doc.updatedAt);
       const status = computeFreshness(doc.lastVerifiedAt || doc.updatedAt);
+      const docNeedsRefresh = status === "stale" || status === "unknown/unverified";
       return {
         sourceId: doc.id,
         title: doc.title,
         url: doc.url || doc.filePath,
         ageDays: days,
         status,
-        needsRefresh: status === "stale" || status === "unknown/unverified",
+        needsRefresh: docNeedsRefresh || anyMemoryNeedsRefresh,
+        isContradicted: contradictedCount > 0,
+        staleCount,
+        contradictedCount,
+        sourceType: "vector_doc",
+        memoryMatches,
       };
     }
 
-    // Check by title match
     const docs = await this.store.listDocuments();
-    const matched = docs.find((d) => d.title.toLowerCase().includes(clean.toLowerCase()));
-
+    const matched = docs.find((d) => d.title.toLowerCase().includes(cleanLower));
     if (matched) {
       const days = ageDays(matched.lastVerifiedAt || matched.updatedAt);
       const status = computeFreshness(matched.lastVerifiedAt || matched.updatedAt);
+      const docNeedsRefresh = status === "stale" || status === "unknown/unverified";
       return {
         sourceId: matched.id,
         title: matched.title,
         url: matched.url || matched.filePath,
         ageDays: days,
         status,
-        needsRefresh: status === "stale" || status === "unknown/unverified",
+        needsRefresh: docNeedsRefresh || anyMemoryNeedsRefresh,
+        isContradicted: contradictedCount > 0,
+        staleCount,
+        contradictedCount,
+        sourceType: "vector_doc",
+        memoryMatches,
+      };
+    }
+
+    // 3. Return canonical research_knowledge memory report if VectorStore had no doc match
+    if (memoryMatches.length > 0) {
+      const primary =
+        memoryMatches.find((m) => m.isContradicted || m.isStale) || memoryMatches[0];
+      const primaryDays = primary.ageDays ?? -1;
+      const derivedStatus = primary.isStale
+        ? "stale"
+        : primaryDays >= 0 && primaryDays < 7
+          ? "fresh"
+          : primaryDays >= 0
+            ? "recent"
+            : "unknown/unverified";
+      return {
+        sourceId: primary.memoryId,
+        title: primary.text,
+        url: primary.url || "",
+        ageDays: primaryDays,
+        status: derivedStatus,
+        needsRefresh: anyMemoryNeedsRefresh || derivedStatus === "unknown/unverified",
+        isContradicted: contradictedCount > 0,
+        staleCount,
+        contradictedCount,
+        sourceType: "research_memory",
+        memoryMatches,
       };
     }
 
@@ -526,6 +682,11 @@ export class KnowledgeManager {
       ageDays: -1,
       status: "unknown/unverified",
       needsRefresh: true,
+      isContradicted: false,
+      staleCount: 0,
+      contradictedCount: 0,
+      sourceType: "not_found",
+      memoryMatches: [],
     };
   }
 
@@ -594,8 +755,52 @@ export class KnowledgeManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Private Security Boundary Helper
+  // Private Security Boundary Helpers
   // ---------------------------------------------------------------------------
+
+  private _sanitizeAndRedactText(raw: string, source: string, identifier?: string): string {
+    if (!raw || typeof raw !== "string") return "";
+    const dlpClean = outputDataFirewall.sanitizeResult(raw, { toolName: source }).sanitized;
+    const injScan = contentSanitizer.scanForPromptInjection(dlpClean, { source, identifier });
+    return injScan.sanitizedText.replace(/<<<\s*\/?\s*UNTRUSTED[^>]*>>>/gi, "[DELIMITER_NEUTRALIZED]");
+  }
+
+  private _assertSafeForIngestion(text: string, sourceLabel: string, isUrl: boolean): void {
+    const hasGeminiKey = /AIza[0-9A-Za-z\-_]{20,}/.test(text);
+    const dlpCheck = outputDataFirewall.sanitizeResult(text, {
+      toolName: isUrl ? "KnowledgeManager.ingestUrl" : "KnowledgeManager.ingestFile",
+    });
+    if (hasGeminiKey || !isDlpClean(text) || dlpCheck.redactedCount > 0) {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: { identityId: "knowledge_manager", role: "standard", ipAddress: "127.0.0.1" },
+        target: { resource: sanitizeError(sourceLabel) },
+        decision: "BLOCK",
+        reason: "DLP_SECRET_REJECTED: Sensitive secret or credential detected during legacy knowledge ingestion.",
+        riskLevel: "HIGH",
+      });
+      throw new Error("DLP_SECRET_REJECTED: Secrets or credentials cannot be ingested into knowledge store.");
+    }
+
+    const injScan = contentSanitizer.scanForPromptInjection(text, {
+      source: isUrl ? "knowledge_ingest_url" : "knowledge_ingest_file",
+      identifier: sourceLabel,
+    });
+    if (injScan.hasInjectionAttempt || /<<<\s*\/?\s*UNTRUSTED[^>]*>>>/i.test(text)) {
+      securityAuditLogger.logEvent({
+        eventType: "PROMPT_INJECTION_DETECTED",
+        actor: { identityId: "knowledge_manager", role: "standard", ipAddress: "127.0.0.1" },
+        target: { resource: sanitizeError(sourceLabel) },
+        decision: "BLOCK",
+        reason: "PROMPT_INJECTION_BLOCKED: Prompt-injection or delimiter spoofing detected during legacy knowledge ingestion.",
+        riskLevel: "HIGH",
+        metadata: { matchedPatterns: injScan.matchedPatterns },
+      });
+      throw new Error(
+        "PROMPT_INJECTION_BLOCKED: Document contains unsafe prompt-injection or delimiter spoofing patterns.",
+      );
+    }
+  }
 
   /**
    * Asserts that a target absolute path is inside the active workspace or

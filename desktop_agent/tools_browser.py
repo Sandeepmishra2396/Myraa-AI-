@@ -75,11 +75,18 @@ def is_restricted_destination(url_or_host: str) -> tuple[bool, str]:
         return True, "Empty target URL or host"
 
     try:
-        parsed = urllib.parse.urlsplit(url_or_host)
+        cleaned_target = "".join(ch for ch in url_or_host.strip() if ord(ch) >= 32)
+        parsed = urllib.parse.urlsplit(cleaned_target)
         scheme = (parsed.scheme or "").lower()
-        if scheme in ("data", "about", "blob", "javascript"):
-            return False, f"Browser internal scheme: {scheme}"
-        host = parsed.hostname or url_or_host
+        if scheme in ("javascript", "data", "blob", "file", "vbscript", "filesystem"):
+            return True, f"Blocked dangerous browser URL scheme: {scheme}:"
+        if scheme == "about":
+            if cleaned_target.lower() == "about:blank":
+                return False, "Allowed internal blank page: about:blank"
+            return True, f"Blocked unsupported about URL: {cleaned_target}"
+        if scheme and scheme not in ("http", "https"):
+            return True, f"Unsupported URL scheme: {scheme}:"
+        host = parsed.hostname or cleaned_target
     except Exception as e:
         return True, f"Malformed URL: {e}"
 
@@ -209,17 +216,116 @@ async def _page() -> Any:
 
 
 def _normalize_url(raw: str) -> str:
-    url = raw.strip()
+    url = "".join(ch for ch in str(raw or "").strip() if ord(ch) >= 32)
     if not url:
         raise ToolError("Empty URL.")
-    if (
-        url.startswith("about:")
-        or url.startswith("data:")
-        or url.startswith("javascript:")
-        or "://" in url
-    ):
+    lower = url.lower()
+    if lower == "about:blank":
+        return "about:blank"
+    if lower.startswith(("javascript:", "data:", "blob:", "file:", "vbscript:", "about:", "filesystem:")):
+        scheme = lower.split(":", 1)[0]
+        raise ToolError(f"Blocked dangerous or unsupported URL scheme: {scheme}:")
+    if "://" in url:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ToolError(f"Unsupported URL scheme: {parsed.scheme}:")
         return url
+    if ":" in url.split("/", 1)[0] and not url.split("/", 1)[0].replace(":", "").isdigit():
+        # Catch scheme-like prefixes without '//' (e.g. custom:foo)
+        prefix = url.split(":", 1)[0].lower()
+        if prefix and not prefix.replace(".", "").isalnum():
+            raise ToolError(f"Invalid URL scheme or host: {url}")
     return "https://" + url
+
+
+def _assert_safe_browser_url(url: str) -> None:
+    if url == "about:blank":
+        return
+    restricted, reason = is_restricted_destination(url)
+    if restricted:
+        raise ToolError(f"Navigation blocked: {reason}")
+
+
+async def _extract_page_snapshot(
+    page: Any,
+    selector: Optional[str] = None,
+    max_html_chars: int = 250_000,
+    max_text_chars: int = 50_000,
+) -> Dict[str, Any]:
+    """Read live DOM HTML and rendered visible text from a Playwright page cleanly."""
+    current_url = str(getattr(page, "url", "") or "").strip()
+    if current_url and current_url != "about:blank":
+        lower_url = current_url.lower()
+        if lower_url.startswith(("javascript:", "data:", "blob:", "file:", "vbscript:", "filesystem:")):
+            raise ToolError(f"Blocked unsafe page URL during extraction: {lower_url.split(':', 1)[0]}:")
+        _assert_safe_browser_url(current_url)
+
+    title = ""
+    try:
+        title = str(await page.title() or "")
+    except Exception:
+        title = ""
+
+    html = ""
+    visible_text = ""
+
+    if selector:
+        locator = page.locator(str(selector)).first
+        try:
+            html = str(await locator.evaluate("(el) => el.outerHTML") or "")
+        except Exception:
+            html = ""
+        try:
+            visible_text = str(await locator.inner_text() or "")
+        except Exception:
+            visible_text = ""
+    else:
+        try:
+            html = str(await page.content() or "")
+        except Exception:
+            html = ""
+        try:
+            visible_text = str(await page.inner_text("body") or "")
+        except Exception:
+            try:
+                visible_text = str(await page.evaluate("() => document.body ? document.body.innerText : ''") or "")
+            except Exception:
+                visible_text = ""
+
+    if len(html) > max_html_chars:
+        html = html[:max_html_chars]
+    if len(visible_text) > max_text_chars:
+        visible_text = visible_text[:max_text_chars]
+
+    return {
+        "url": current_url or "about:blank",
+        "title": title[:200],
+        "html": html,
+        "visibleText": visible_text,
+        "extractedFrom": "playwright",
+    }
+
+
+async def extract_active_page_dom(args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Extract live DOM + visible text from the active Playwright tab without adding a registry tool."""
+    opts = args or {}
+    page = STATE.page if (STATE.page is not None and not STATE.page.is_closed()) else None
+    if page is None and STATE.context is not None:
+        open_pages = [p for p in STATE.context.pages if not p.is_closed()]
+        if open_pages:
+            page = open_pages[-1]
+            STATE.page = page
+
+    if page is None:
+        raise ToolError("No active browser page available for DOM extraction.")
+
+    selector = opts.get("selector")
+    return await _extract_page_snapshot(page, selector=str(selector) if selector else None)
+
+
+def extract_active_page_dom_sync(args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Sync wrapper for FastAPI endpoint dispatch."""
+    return _run(extract_active_page_dom(args))
 
 
 # --- Handlers ---------------------------------------------------------------
@@ -228,6 +334,7 @@ def _normalize_url(raw: str) -> str:
 @register("desktopBrowserOpen")
 async def browser_open(args: Dict[str, Any]) -> Dict[str, Any]:
     url = _normalize_url(args.get("url") or "https://www.google.com")
+    _assert_safe_browser_url(url)
     page = await _page()
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=20000)
@@ -247,7 +354,10 @@ async def browser_open(args: Dict[str, Any]) -> Dict[str, Any]:
                 raise ToolError(f"Could not open {url} after target recovery attempt: {retry_err}")
         else:
             raise ToolError(f"Could not open {url}: {e}")
-    return {"result": f"Opened {url} in the automation browser.", "url": page.url}
+    out: Dict[str, Any] = {"result": f"Opened {url} in the automation browser.", "url": page.url}
+    if bool(args.get("extractDom", False)):
+        out["dom"] = await _extract_page_snapshot(page)
+    return out
 
 
 @register("desktopBrowserNavigate")
@@ -259,6 +369,7 @@ async def browser_navigate(args: Dict[str, Any]) -> Dict[str, Any]:
 @register("desktopBrowserOpenTab")
 async def browser_open_tab(args: Dict[str, Any]) -> Dict[str, Any]:
     url = _normalize_url(args.get("url") or "about:blank")
+    _assert_safe_browser_url(url)
     await _ensure_browser_async()
     ctx = STATE.context
     try:
@@ -285,7 +396,10 @@ async def browser_open_tab(args: Dict[str, Any]) -> Dict[str, Any]:
                     raise ToolError(f"Opened tab but navigation failed after recovery: {retry_err}")
             else:
                 raise ToolError(f"Opened tab but navigation failed: {e}")
-    return {"result": f"New tab opened at {url}.", "url": url}
+    out: Dict[str, Any] = {"result": f"New tab opened at {url}.", "url": url}
+    if bool(args.get("extractDom", False)) and url != "about:blank":
+        out["dom"] = await _extract_page_snapshot(page)
+    return out
 
 
 @register("desktopBrowserCloseTab")
@@ -336,7 +450,10 @@ async def browser_search(args: Dict[str, Any]) -> Dict[str, Any]:
                 raise ToolError(f"Search navigation failed after recovery: {retry_err}")
         else:
             raise ToolError(f"Search navigation failed: {e}")
-    return {"result": f"Searched {engine} for '{query}'.", "url": page.url}
+    out: Dict[str, Any] = {"result": f"Searched {engine} for '{query}'.", "url": page.url}
+    if bool(args.get("extractDom", False)):
+        out["dom"] = await _extract_page_snapshot(page)
+    return out
 
 
 @register("desktopBrowserClick")
@@ -405,7 +522,10 @@ async def browser_go_back(args: Dict[str, Any]) -> Dict[str, Any]:
         await page.go_back(timeout=15000)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"Back failed: {e}")
-    return {"result": f"Went back. Now on {page.url}."}
+    out: Dict[str, Any] = {"result": f"Went back. Now on {page.url}.", "url": page.url}
+    if bool(args.get("extractDom", False)):
+        out["dom"] = await _extract_page_snapshot(page)
+    return out
 
 
 @register("desktopBrowserGoForward")
@@ -415,7 +535,10 @@ async def browser_go_forward(args: Dict[str, Any]) -> Dict[str, Any]:
         await page.go_forward(timeout=15000)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"Forward failed: {e}")
-    return {"result": f"Went forward. Now on {page.url}."}
+    out: Dict[str, Any] = {"result": f"Went forward. Now on {page.url}.", "url": page.url}
+    if bool(args.get("extractDom", False)):
+        out["dom"] = await _extract_page_snapshot(page)
+    return out
 
 
 @register("desktopBrowserScroll")
@@ -500,5 +623,7 @@ __all__ = [
     "browser_go_back",
     "browser_go_forward",
     "browser_scroll",
+    "extract_active_page_dom",
+    "extract_active_page_dom_sync",
     "shutdown_browser",
 ]

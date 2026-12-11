@@ -1271,14 +1271,26 @@ export const LIVE_TOOLS = [
       },
       {
         name: "readFile",
-        description: "Read the contents of a text file.",
+        description: "Read the contents of a text file, with optional line-range and line-numbered bounded reading.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             path: { type: Type.STRING, description: "File path." },
+            startLine: {
+              type: Type.INTEGER,
+              description: "Optional 1-based inclusive starting line number.",
+            },
+            endLine: {
+              type: Type.INTEGER,
+              description: "Optional 1-based inclusive ending line number.",
+            },
+            lineNumbers: {
+              type: Type.BOOLEAN,
+              description: "Prefix lines with 1-based line numbers (default true when startLine/endLine set).",
+            },
             max_chars: {
               type: Type.INTEGER,
-              description: "Max chars to return (default 8000).",
+              description: "Max chars to return (default 8000, max 40000).",
             },
           },
           required: ["path"],
@@ -1402,10 +1414,14 @@ export const LIVE_TOOLS = [
       {
         name: "searchFiles",
         description:
-          "Search for files by name glob or extension under a folder.",
+          "Search for files by name glob/extension or search file contents safely under a folder (excluding .git, node_modules, dist, binaries, and secrets).",
         parameters: {
           type: Type.OBJECT,
           properties: {
+            query: {
+              type: Type.STRING,
+              description: "Optional text or regex query to search inside file contents.",
+            },
             name: {
               type: Type.STRING,
               description: "Filename glob (e.g. '*.py').",
@@ -1416,7 +1432,15 @@ export const LIVE_TOOLS = [
             },
             folder: {
               type: Type.STRING,
-              description: "Folder to search (default home).",
+              description: "Folder to search (default current workspace).",
+            },
+            isRegex: {
+              type: Type.BOOLEAN,
+              description: "Interpret 'query' as regex (default false).",
+            },
+            caseSensitive: {
+              type: Type.BOOLEAN,
+              description: "Case-sensitive content match (default false).",
             },
             limit: {
               type: Type.INTEGER,

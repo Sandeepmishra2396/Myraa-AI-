@@ -34,17 +34,23 @@ export interface FreshnessCategoryThreshold {
   proposeReVerification?: boolean;
 }
 
+export const RESEARCH_KNOWLEDGE_STALE_DAYS = 30;
+
 /** Full freshness policy, keyed by MemoryCategory. Missing keys fall through to `default`. */
-export type FreshnessPolicy = Partial<Record<MemoryCategory | "default", FreshnessCategoryThreshold>>;
+export type FreshnessPolicy = Partial<
+  Record<MemoryCategory | "research_knowledge" | "default", FreshnessCategoryThreshold>
+>;
 
 /**
  * Built-in conservative default freshness policy.
  * Only `conversation_extracted` memories become stale; `user_explicit` and decisions are considered
  * durable facts that the user intentionally stated, so they do not auto-stale.
  * Historical identity and relationship memories never auto-stale.
+ * External `research_knowledge` facts use a 30-day re-verification cadence.
  */
 export const DEFAULT_FRESHNESS_POLICY: FreshnessPolicy = {
   default: { staleAfterDays: undefined, proposeReVerification: false },
+  research_knowledge: { staleAfterDays: RESEARCH_KNOWLEDGE_STALE_DAYS, proposeReVerification: true },
   task:    { staleAfterDays: 30,  proposeReVerification: true  },
   goal:    { staleAfterDays: 90,  proposeReVerification: true  },
   project: { staleAfterDays: 60,  proposeReVerification: true  },
@@ -115,13 +121,24 @@ export class MemoryFreshnessEngine {
       };
     }
 
-    // Step 2: Determine effective threshold for this category
-    const threshold = this._getThreshold(memory.category);
+    // Step 2: Determine effective threshold for this memory (research_knowledge defaults to 30 days)
+    const threshold = this._getThresholdForMemory(memory);
+    const isContradicted =
+      memory.status !== "archived" &&
+      (memory.verificationStatus === "contradicted" ||
+        memory.status === "needs_revalidation" ||
+        (memory.knowledgeType === "research_knowledge" &&
+          Array.isArray(memory.relationships?.contradicts) &&
+          memory.relationships.contradicts.length > 0));
 
     // Step 3: Age calculation
     let ageMs: number | undefined;
     let ageDays: number | undefined;
-    const updatedAtStr = memory.updatedAt || memory.createdAt;
+    const fetchedAtAttr =
+      typeof memory.structuredAttributes?.fetchedAt === "string"
+        ? memory.structuredAttributes.fetchedAt
+        : undefined;
+    const updatedAtStr = memory.updatedAt || fetchedAtAttr || memory.createdAt;
     if (updatedAtStr) {
       const ms = Date.now() - new Date(updatedAtStr).getTime();
       if (!Number.isNaN(ms) && ms >= 0) {
@@ -130,8 +147,19 @@ export class MemoryFreshnessEngine {
       }
     }
 
-    // Step 4: Staleness evaluation
+    // Step 4: Staleness & contradiction evaluation
     if (!threshold.staleAfterDays || ageDays === undefined) {
+      if (isContradicted) {
+        return {
+          isExpired: false,
+          isStale: false,
+          isFresh: false,
+          ageMs,
+          ageDays,
+          suggestedAction: "propose_reverify",
+          explanation: `Memory is flagged as contradicted or needs revalidation (${memory.verificationStatus || memory.status}). Re-verification proposal recommended.`,
+        };
+      }
       // No staleness threshold for this category or age unknown
       return {
         isExpired: false,
@@ -150,7 +178,7 @@ export class MemoryFreshnessEngine {
     const staleProbability = Math.min(1.0, ageMs! / staleAfterMs);
     const isStale = ageMs! >= staleAfterMs;
 
-    if (!isStale) {
+    if (!isStale && !isContradicted) {
       return {
         isExpired: false,
         isStale: false,
@@ -163,8 +191,21 @@ export class MemoryFreshnessEngine {
       };
     }
 
-    // Memory is stale
-    const proposeReVerification = threshold.proposeReVerification !== false;
+    if (isContradicted && !isStale) {
+      return {
+        isExpired: false,
+        isStale: false,
+        isFresh: false,
+        ageMs,
+        ageDays,
+        staleProbability,
+        suggestedAction: "propose_reverify",
+        explanation: `Memory (${ageDays} day(s) old) is newly contradicted or needs revalidation. Re-verification proposal recommended.`,
+      };
+    }
+
+    // Memory is stale (and possibly contradicted)
+    const proposeReVerification = threshold.proposeReVerification !== false || isContradicted;
     return {
       isExpired: false,
       isStale: true,
@@ -175,7 +216,8 @@ export class MemoryFreshnessEngine {
       suggestedAction: proposeReVerification ? "propose_reverify" : "review",
       explanation:
         `Memory is ${ageDays} day(s) old, exceeding the staleness threshold of ${threshold.staleAfterDays} days ` +
-        `for category '${memory.category}'.` +
+        `for ${memory.knowledgeType === "research_knowledge" ? "research_knowledge" : `category '${memory.category}'`}` +
+        (isContradicted ? " and has active contradiction signals." : ".") +
         (proposeReVerification ? " Re-verification proposal recommended." : " Manual review recommended."),
     };
   }
@@ -223,10 +265,15 @@ export class MemoryFreshnessEngine {
    */
   toFreshnessMetadata(memory: EnhancedMemory): MemoryFreshnessMetadata {
     const a = this.assessFreshness(memory);
+    const isResearch = memory.knowledgeType === "research_knowledge";
     const needsReVerification =
-      a.suggestedAction === "propose_reverify" &&
-      (!memory.verificationStatus || memory.verificationStatus === "unverified") &&
-      memory.status !== "archived";
+      memory.status !== "archived" &&
+      (isResearch
+        ? a.suggestedAction === "propose_reverify" ||
+          memory.verificationStatus === "contradicted" ||
+          memory.status === "needs_revalidation"
+        : a.suggestedAction === "propose_reverify" &&
+          (!memory.verificationStatus || memory.verificationStatus === "unverified"));
     return {
       isExpired: a.isExpired,
       isStale: a.isStale,
@@ -235,9 +282,25 @@ export class MemoryFreshnessEngine {
       ...(a.staleProbability !== undefined ? { staleProbability: a.staleProbability } : {}),
       suggestedAction: a.suggestedAction,
       needsReVerification,
-      policyCategory: memory.category,
+      policyCategory: isResearch ? "research_knowledge" : memory.category,
       explanation: a.explanation,
     };
+  }
+
+  /**
+   * Retrieve the effective threshold for a specific memory, honoring the 30-day
+   * cadence for `research_knowledge` before falling back to `memory.category`.
+   */
+  private _getThresholdForMemory(memory: EnhancedMemory): FreshnessCategoryThreshold {
+    if (memory.knowledgeType === "research_knowledge") {
+      return (
+        this._policy["research_knowledge"] ?? {
+          staleAfterDays: RESEARCH_KNOWLEDGE_STALE_DAYS,
+          proposeReVerification: true,
+        }
+      );
+    }
+    return this._getThreshold(memory.category);
   }
 
   /**

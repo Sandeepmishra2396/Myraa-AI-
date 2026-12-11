@@ -18,7 +18,15 @@
 
 import { projectSubsystemDetector } from "./ProjectSubsystemDetector.ts";
 import { evidenceCollector } from "./EvidenceCollector.ts";
+import path from "path";
 import { changeSetManager } from "./ChangeSetManager.ts";
+import { unifiedDiffEngine } from "./UnifiedDiffEngine.ts";
+import { engineeringRunner } from "./EngineeringRunner.ts";
+import { failureClassifier } from "../recovery/FailureClassifier.ts";
+import { selfCorrectionCoordinator } from "../recovery/SelfCorrectionCoordinator.ts";
+import { knowledgeGraphCodingBridge } from "../knowledge/KnowledgeGraphCodingBridge.ts";
+import { codingMemoryService } from "./CodingMemoryService.ts";
+import { groundedDocsService, type GroundedDocsReport } from "./GroundedDocsService.ts";
 import {
   coderAgent,
   criticAgent,
@@ -36,18 +44,26 @@ import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { confirmationContextManager } from "../conversation/ConfirmationContextManager.ts";
 import { conversationStateManager } from "../conversation/ConversationStateManager.ts";
 import type {
+  BoundedRetryState,
   CodingEngineerRequest,
   CodingEngineerResult,
   CodingExecutionPlan,
+  CodingKnowledgeContextSummary,
   CodingVerificationReport,
+  EngineeringRunResult,
+  EngineeringRunnerKind,
   FinalEngineeringReport,
   RootCauseAnalysis,
 } from "./CodingEngineerTypes.ts";
+
+export const MAX_CODING_DIAGNOSIS_RETRIES = 2;
 
 export class AutonomousCodingEngineer {
   private _isCancelled = false;
   private _cancellationReason?: string;
   private _pendingPlan?: CodingExecutionPlan;
+  private _lastIssueNodeId?: string;
+  private _lastScope?: { ownerId: string; projectId: string };
 
   /**
    * Main entrypoint for autonomous coding workflows.
@@ -79,9 +95,9 @@ export class AutonomousCodingEngineer {
       };
     }
 
-    // ── Handle Unsolicited "Haan" / Confirmations ────────────────────────────
+    // ── Handle Unsolicited "Haan" / Plain-Text Confirmations ────────────────
     const isAffirmative =
-      /\b(haan|ha|yes|kar do|chalo kar do|theek hai|proceed|confirm|go ahead)\b/i.test(lower) &&
+      /\b(haan|ha|yes|kar do|chalo kar do|theek hai|proceed|confirm|go ahead|ok)\b/i.test(lower) &&
       !/\b(nahi|not|cancel|mat|dont|no)\b/i.test(lower);
 
     if (isAffirmative && !request.approvalToken) {
@@ -95,10 +111,15 @@ export class AutonomousCodingEngineer {
           finalAnswer: "Koi pending modification plan nahi hai jise approve kiya ja sake. Kripya pehle issue batayein.",
         };
       }
-      // Securely bind conversational approval to the active pending plan's token
-      request.approvalToken = this._pendingPlan.approvalToken;
-      request.changeSetId = this._pendingPlan.changeSetId;
-      request.userApprovalGranted = true;
+      // SEC-09 / Phase 16.2: Never pull approvalToken from in-memory _pendingPlan on plain-text "haan"/"yes"/"ok".
+      // Fail closed until an explicit cryptographic single-use approvalToken is presented.
+      return {
+        taskId,
+        status: "BLOCKED",
+        blockReason: "APPROVAL_TOKEN_REQUIRED: Plain-text confirmations cannot authorize code modifications; present a valid cryptographic approval token.",
+        requiresUserApproval: true,
+        finalAnswer: "Execution blocked: Plain-text confirmations ('haan'/'yes'/'ok') cannot authorize code modifications. Please provide the cryptographic approval token.",
+      };
     }
 
     // ── SEC-09: Execution Authorization Check ─────────────────────────────────
@@ -110,35 +131,137 @@ export class AutonomousCodingEngineer {
     );
 
     if (isExecutionIntent && (request.changeSetId || this._pendingPlan?.changeSetId)) {
-      const targetCsId = request.changeSetId || this._pendingPlan?.changeSetId;
-
-      // If request lacks approvalToken:
       if (!request.approvalToken) {
-        // Only allow in-memory session bridge if this._pendingPlan matches targetCsId exactly
-        if (this._pendingPlan && this._pendingPlan.changeSetId === targetCsId && this._pendingPlan.approvalToken) {
-          request.approvalToken = this._pendingPlan.approvalToken;
-          request.changeSetId = targetCsId;
-        } else {
-          // SEC-09: Fail closed when approvalToken is absent or unverified
-          return {
-            taskId,
-            status: "BLOCKED",
-            blockReason: "APPROVAL_TOKEN_REQUIRED: State-changing code modifications require a valid cryptographic approval token.",
-            requiresUserApproval: true,
-            finalAnswer: "Execution blocked: State-changing code modifications require a valid cryptographic approval token. Unverified boolean flags alone cannot authorize execution.",
-          };
-        }
+        // Phase 16.2: Fail closed unconditionally when approvalToken is absent;
+        // never retrieve approvalToken from in-memory _pendingPlan.
+        return {
+          taskId,
+          status: "BLOCKED",
+          blockReason: "APPROVAL_TOKEN_REQUIRED: State-changing code modifications require a valid cryptographic approval token.",
+          requiresUserApproval: true,
+          finalAnswer: "Execution blocked: State-changing code modifications require a valid cryptographic approval token. Unverified boolean flags or in-memory plan references cannot authorize execution.",
+        };
       }
 
       return this._executeApprovedModification(request, taskId);
     }
 
+    // ── Bounded Self-Correction Retry Guard (Phase 16.5: Max 2 retries) ─────
+    const maxRetries = Math.min(
+      MAX_CODING_DIAGNOSIS_RETRIES,
+      Math.max(0, request.maxRetries ?? MAX_CODING_DIAGNOSIS_RETRIES),
+    );
+    const retryAttempt = Math.max(0, request.retryAttempt ?? 0);
+    if (retryAttempt > maxRetries) {
+      return {
+        taskId,
+        status: "FAILED",
+        blockReason: `RETRY_LIMIT_EXCEEDED: Reached maximum allowed diagnosis/replanning retries (${maxRetries}).`,
+        retryState: {
+          attempt: retryAttempt,
+          maxRetries,
+          exhausted: true,
+          repeatedFailureHalted: false,
+          failureSignature: request.previousFailureSignature,
+        },
+        requiresUserApproval: false,
+        finalAnswer: `Stopped bounded self-correction: retry limit (${maxRetries}) exceeded.`,
+      };
+    }
+
     // ── Phase A: Understand ─────────────────────────────────────────────────
+    const effectiveRoot = request.workspaceRoot ? path.resolve(request.workspaceRoot) : process.cwd();
     const projectInfo = projectSubsystemDetector.discoverProject(
       request.goal,
       request.project,
-      request.file
+      request.file,
+      effectiveRoot,
     );
+
+    // ── Phase B0: Optional Real Runner Checks Before Diagnosis ──────────────
+    let preRunnerResults: EngineeringRunResult[] | undefined;
+    let currentFailureSignature: string | undefined;
+    if (
+      request.verificationChecks &&
+      request.verificationChecks.length > 0 &&
+      request.workspaceRoot
+    ) {
+      preRunnerResults = await engineeringRunner.runSuite(
+        effectiveRoot,
+        request.verificationChecks,
+        {
+          targetFiles: request.testFiles,
+          timeoutMs: request.runnerTimeoutMs,
+        },
+      );
+
+      const firstFailed = preRunnerResults.find((r) => !r.verified && r.executed);
+      if (firstFailed) {
+        const classified = failureClassifier.classify({
+          errorMessage: firstFailed.stderr,
+          stdout: firstFailed.stdout,
+          exitCode: firstFailed.exitCode ?? 1,
+          operation: firstFailed.runner,
+        });
+        const corrResp = selfCorrectionCoordinator.handleFailure({
+          taskId,
+          toolName: firstFailed.runner,
+          operation: firstFailed.runner,
+          exitCode: firstFailed.exitCode ?? 1,
+          stdout: firstFailed.stdout,
+          stderr: firstFailed.stderr,
+          errorMessage: firstFailed.summary,
+          targetResource: firstFailed.diagnostics[0]?.filePath || request.file,
+        });
+        if (corrResp.status === "SECURITY_BOUNDARY_PROTECTED") {
+          return {
+            taskId,
+            status: "BLOCKED",
+            blockReason: "SECURITY_BOUNDARY_PROTECTED",
+            runnerResults: preRunnerResults,
+            requiresUserApproval: false,
+            finalAnswer: "Blocked: Failure telemetry indicates an attempt to alter immutable security boundaries.",
+          };
+        }
+        if (corrResp.isBlockedBySecurity) {
+          return {
+            taskId,
+            status: "BLOCKED",
+            blockReason: corrResp.reason || "SECURITY_GATE_BLOCKED",
+            runnerResults: preRunnerResults,
+            requiresUserApproval: false,
+            finalAnswer: `Recovery halted by security gate: ${corrResp.reason}`,
+          };
+        }
+
+        const diagKey = firstFailed.diagnostics[0]
+          ? `${firstFailed.diagnostics[0].filePath || ""}:${firstFailed.diagnostics[0].line || ""}:${firstFailed.diagnostics[0].code || firstFailed.diagnostics[0].message.slice(0, 60)}`
+          : firstFailed.summary.slice(0, 80);
+        currentFailureSignature = `${classified.errorType}::${firstFailed.runner}::${diagKey}`;
+
+        if (
+          retryAttempt >= 1 &&
+          request.previousFailureSignature &&
+          request.previousFailureSignature === currentFailureSignature
+        ) {
+          return {
+            taskId,
+            status: "FAILED",
+            blockReason: "REPEATED_FAILURE_HALTED: Identical failure repeated after prior correction attempt.",
+            runnerResults: preRunnerResults,
+            retryState: {
+              attempt: retryAttempt,
+              maxRetries,
+              exhausted: false,
+              repeatedFailureHalted: true,
+              failureSignature: currentFailureSignature,
+            },
+            requiresUserApproval: false,
+            finalAnswer: `Stopped bounded self-correction: identical failure '${currentFailureSignature}' repeated.`,
+          };
+        }
+      }
+    }
 
     // ── Phase C: Research (if required / permitted) ─────────────────────────
     const researchFindings: string[] = [];
@@ -149,25 +272,166 @@ export class AutonomousCodingEngineer {
       researchFindings.push(researchRes.result.summary);
     }
 
+    // ── Phase B / C2: Scoped Coding Memory, Knowledge Graph & Grounded Docs ─
+    let codingContext: CodingKnowledgeContextSummary | undefined;
+    const effectiveOwner = request.ownerId?.trim();
+    const effectiveProject = request.projectId?.trim();
+
+    let groundedReport: GroundedDocsReport | undefined;
+    if (
+      (request.externalDocs && request.externalDocs.length > 0) ||
+      (request.groundedDocLibraries && request.groundedDocLibraries.length > 0) ||
+      (effectiveOwner && effectiveProject && request.workspaceRoot)
+    ) {
+      groundedReport = await groundedDocsService.groundDocumentation({
+        workspaceRoot: request.workspaceRoot,
+        query: request.goal,
+        libraries: request.groundedDocLibraries,
+        externalDocs: request.externalDocs,
+        codeToInspect: request.proposedContent || request.patch,
+        fetchLive: Boolean(request.allowResearch && request.groundedDocLibraries?.length),
+      });
+    }
+
+    if (effectiveOwner && effectiveProject) {
+      const scopedMem = await codingMemoryService.retrieveScopedCodingMemory({
+        query: request.goal,
+        projectId: effectiveProject,
+        ownerId: effectiveOwner,
+        limit: 15,
+      });
+      const scopedKg = knowledgeGraphCodingBridge.queryScopedCodingContext({
+        queryText: request.goal,
+        projectId: effectiveProject,
+        ownerId: effectiveOwner,
+        activeFile: request.file,
+      });
+
+      const observedFacts = [
+        ...(groundedReport?.observedFacts || []),
+        ...scopedMem.memories.slice(0, 5).map((m) => `Approved project memory (${m.key || m.category}): ${m.text}`),
+        ...scopedMem.decisions.filter((d) => d.confirmed).slice(0, 3).map((d) => `Confirmed decision (${d.id}): ${d.description}`),
+      ];
+      const inferredConclusions = [...(groundedReport?.inferredConclusions || [])];
+      if (scopedKg.summary) {
+        inferredConclusions.push(`Scoped KG context (${scopedKg.nodes.length} nodes): ${scopedKg.summary}`);
+      }
+
+      codingContext = {
+        projectId: effectiveProject,
+        ownerId: effectiveOwner,
+        kgNodeCount: scopedKg.nodes.length,
+        kgEdgeCount: scopedKg.edges.length,
+        kgSummary: scopedKg.summary,
+        memoryCount: scopedMem.memories.length,
+        decisionCount: scopedMem.decisions.length,
+        observedFacts,
+        inferredConclusions,
+        externalResearch: (groundedReport?.externalResearch || []).map((entry) => ({
+          url: entry.url,
+          title: entry.title,
+          domain: entry.domain,
+          sourceTrust: entry.sourceTrust,
+          versionMatch: entry.versionMatch,
+          fencedContent: entry.fencedContent,
+          rejected: entry.rejected,
+          rejectionReason: entry.rejectionReason,
+        })),
+        citations: (groundedReport?.citations || []).map((c) => ({
+          citationId: c.citationId,
+          title: c.title,
+          url: c.url,
+          versionMatch: c.versionMatch,
+        })),
+        warnings: groundedReport?.warnings || [],
+      };
+    } else if (groundedReport) {
+      codingContext = {
+        projectId: projectInfo.projectName,
+        ownerId: "unscoped",
+        kgNodeCount: 0,
+        kgEdgeCount: 0,
+        kgSummary: "",
+        memoryCount: 0,
+        decisionCount: 0,
+        observedFacts: groundedReport.observedFacts,
+        inferredConclusions: groundedReport.inferredConclusions,
+        externalResearch: groundedReport.externalResearch.map((entry) => ({
+          url: entry.url,
+          title: entry.title,
+          domain: entry.domain,
+          sourceTrust: entry.sourceTrust,
+          versionMatch: entry.versionMatch,
+          fencedContent: entry.fencedContent,
+          rejected: entry.rejected,
+          rejectionReason: entry.rejectionReason,
+        })),
+        citations: groundedReport.citations.map((c) => ({
+          citationId: c.citationId,
+          title: c.title,
+          url: c.url,
+          versionMatch: c.versionMatch,
+        })),
+        warnings: groundedReport.warnings,
+      };
+    }
+
     // ── Phase B: Investigate & Phase D: Root Cause Analysis ─────────────────
     const rootCause = evidenceCollector.analyzeEvidence({
       goal: request.goal,
       targetFiles: projectInfo.relevantFiles,
+      workspaceRoot: effectiveRoot,
+      runnerResults: preRunnerResults,
       mockCompilerError: request.mockCompilerError,
       mockLogOutput: request.mockLogOutput,
       mockTestFailure: request.mockTestFailure,
       researchFindings,
     });
 
+    if (effectiveOwner && effectiveProject) {
+      const kgInv = await knowledgeGraphCodingBridge.ingestInvestigation(
+        request.project || effectiveProject,
+        rootCause,
+        request.goal,
+        { ownerId: effectiveOwner, projectId: effectiveProject },
+        { workspaceRoot: request.workspaceRoot ? effectiveRoot : undefined },
+      );
+      this._lastIssueNodeId = kgInv.issueNode.id;
+      this._lastScope = { ownerId: effectiveOwner, projectId: effectiveProject };
+    }
+
     // ── Phase E: Fix Preparation (CoderAgent) ───────────────────────────────
+    const primaryTargetFile = request.file || projectInfo.relevantFiles[0] || "src/auth.ts";
     const coderRes = await coderAgent.analyzeAndProposeFix(request.goal, {
       project: projectInfo.projectName,
-      file: projectInfo.relevantFiles[0] || "src/auth.ts",
+      file: primaryTargetFile,
+      workspaceRoot: effectiveRoot,
+      proposedPatch: request.patch,
+      proposedContent: request.proposedContent,
       rootCause: rootCause.likelyRootCause,
     });
 
     const proposedPatch = coderRes.result.proposedPatch;
     const targetFile = coderRes.result.targetFile;
+
+    // Validate explicit unified-diff patches upfront via dry-run preview
+    let targetFilesList = [targetFile];
+    if (request.patch || request.proposedContent !== undefined) {
+      const dryRun = unifiedDiffEngine.previewPatch(effectiveRoot, proposedPatch, {
+        isProtectedPathFn: (p) => changeSetManager.isProtectedPath(p),
+      });
+      if (!dryRun.valid) {
+        return {
+          taskId,
+          status: "BLOCKED",
+          blockReason: `PATCH_VALIDATION_FAILED: ${dryRun.errors.join("; ")}`,
+          rootCauseAnalysis: rootCause,
+          requiresUserApproval: false,
+          finalAnswer: `Patch validation blocked execution: ${dryRun.errors.join("; ")}`,
+        };
+      }
+      targetFilesList = dryRun.targetFiles;
+    }
 
     // ── Phase F: Critic Review (CriticAgent) ────────────────────────────────
     const mockExecutionPlan: MultiAgentExecutionPlan = {
@@ -218,16 +482,21 @@ export class AutonomousCodingEngineer {
       };
     }
 
-    // ── Create ChangeSet (Pending Approval) ─────────────────────────────────
+    // ── Create ChangeSet with Real Pre-Edit Disk Snapshots (Pending Approval) ─
+    const explicitWorkspaceOrPatch = Boolean(
+      request.workspaceRoot ||
+      request.patch ||
+      request.proposedContent !== undefined ||
+      request.applyToDisk,
+    );
     const changeSet = changeSetManager.createChangeSet({
       taskId,
       patch: proposedPatch,
-      files: [targetFile],
+      files: targetFilesList,
       risk: rootCause.potentialRisk,
       operations: ["file.replaceContent"],
-      fileBackups: {
-        [targetFile]: "// original snapshot before modification",
-      },
+      ...(explicitWorkspaceOrPatch ? { workspaceRoot: effectiveRoot } : {}),
+      captureSnapshots: true,
     });
 
     // ── Phase G: User Approval (Plan Presentation) ──────────────────────────
@@ -235,7 +504,7 @@ export class AutonomousCodingEngineer {
       planId: `plan_${taskId}`,
       problem: rootCause.problem,
       rootCause: rootCause.likelyRootCause,
-      files: [targetFile],
+      files: [...targetFilesList],
       changesSummary: coderRes.result.identifiedIssue,
       risk: rootCause.potentialRisk,
       tests: [`npm test -- ${targetFile.replace('src/', '')}`],
@@ -265,6 +534,28 @@ export class AutonomousCodingEngineer {
       rootCauseAnalysis: rootCause,
       executionPlan,
       changeSet,
+      ...(codingContext ? { codingContext } : {}),
+      ...(this._lastIssueNodeId
+        ? {
+            kgSyncResult: {
+              issueNodeId: this._lastIssueNodeId,
+              synced: true,
+              relationTypes: ["HAS_ISSUE", "AFFECTS"],
+            },
+          }
+        : {}),
+      ...(preRunnerResults ? { runnerResults: preRunnerResults } : {}),
+      ...(currentFailureSignature
+        ? {
+            retryState: {
+              attempt: retryAttempt,
+              maxRetries,
+              exhausted: false,
+              repeatedFailureHalted: false,
+              failureSignature: currentFailureSignature,
+            },
+          }
+        : {}),
       approvalPrompt: executionPlan.approvalPrompt,
       requiresUserApproval: true,
       finalAnswer: formattedPlan,
@@ -326,7 +617,8 @@ export class AutonomousCodingEngineer {
     const tokenVerification = changeSetManager.verifyAndConsumeApprovalToken(
       changeSetId,
       request.approvalToken,
-      changeSet.patch
+      changeSet.patch,
+      request.ownerId,
     );
 
     if (!tokenVerification.valid) {
@@ -353,95 +645,330 @@ export class AutonomousCodingEngineer {
       };
     }
 
-    // ── 4. Phase H: Execution (ExecutorAgent) ────────────────────────────────
-    const execAction: MultiAgentProposedAction = {
-      id: `act_${taskId}`,
-      capability: "code.applyFix",
-      toolName: "replaceFileContent",
-      args: {
-        filePath: targetFiles[0],
-        patch: changeSet.patch,
-      },
-      summary: `Apply approved patch to ${targetFiles[0]}`,
-      isStateChanging: true,
-      riskLevel: changeSet.approvedRisk,
-      targetDevice: "DESKTOP",
-      proposedPatch: changeSet.patch,
+    // ── 4. Phase H: Execution (ExecutorAgent -> ChangeSet Transaction) ───────
+    const effectiveWorkspace = request.workspaceRoot || changeSet.workspaceRoot;
+    const hasRealDiskPatch = Boolean(
+      request.applyToDisk ||
+      request.patch ||
+      request.proposedContent !== undefined ||
+      request.workspaceRoot ||
+      changeSet.workspaceRoot,
+    );
+    const hasMockExecutor = Boolean((executorAgent as any)._mockExecutor);
+
+    let appliedTransaction: CodingEngineerResult["appliedTransaction"];
+    let execOutcomeForVerifier: {
+      ok: boolean;
+      executed?: boolean;
+      stdout?: string;
+      stderr?: string;
+      exitCode?: number;
+      error?: string;
+      runnerResults?: EngineeringRunResult[];
     };
 
-    const execRes = await executorAgent.execute(execAction, {
-      project: request.project,
-    });
-
-    if (!execRes.result.ok) {
-      const rollback = changeSetManager.prepareRollbackProposal(
-        changeSetId,
-        execRes.result.error || "Execution failed with non-zero exit code"
-      );
-
-      return {
-        taskId,
-        status: "FAILED",
-        changeSet,
-        requiresUserApproval: false,
-        finalAnswer: `Execution failed: ${execRes.result.error}. Rollback proposal prepared for [${rollback.targetFiles.join(", ")}].`,
+    if (hasMockExecutor) {
+      const execAction: MultiAgentProposedAction = {
+        id: `act_${taskId}`,
+        capability: "code.applyFix",
+        toolName: "replaceFileContent",
+        args: {
+          filePath: targetFiles[0],
+          patch: changeSet.patch,
+        },
+        summary: `Apply approved patch to ${targetFiles.join(", ")}`,
+        isStateChanging: true,
+        riskLevel: changeSet.approvedRisk,
+        targetDevice: "DESKTOP",
+        proposedPatch: changeSet.patch,
+      };
+      const execRes = await executorAgent.execute(execAction, { project: request.project });
+      if (!execRes.result.ok) {
+        const rollback = changeSetManager.prepareRollbackProposal(
+          changeSetId,
+          execRes.result.error || "Execution failed with non-zero exit code",
+        );
+        return {
+          taskId,
+          status: "FAILED",
+          changeSet,
+          requiresUserApproval: false,
+          finalAnswer: `Execution failed: ${execRes.result.error}. Rollback proposal prepared for [${rollback.targetFiles.join(", ")}].`,
+        };
+      }
+      changeSetManager.markExecuted(changeSetId);
+      execOutcomeForVerifier = execRes.result;
+    } else if (hasRealDiskPatch) {
+      const execAction: MultiAgentProposedAction = {
+        id: `act_${taskId}`,
+        capability: "code.applyFix",
+        toolName: "replaceFileContent",
+        args: {
+          filePath: targetFiles[0],
+          patch: changeSet.patch,
+          changeSetId,
+          workspaceRoot: effectiveWorkspace,
+          applyToDisk: true,
+        },
+        summary: `Apply approved atomic patch to ${targetFiles.join(", ")}`,
+        isStateChanging: true,
+        riskLevel: changeSet.approvedRisk,
+        targetDevice: "DESKTOP",
+        proposedPatch: changeSet.patch,
+      };
+      const execRes = await executorAgent.execute(execAction, {
+        project: request.project,
+        workspaceRoot: effectiveWorkspace,
+      });
+      if (!execRes.result.ok) {
+        const rollback = changeSetManager.prepareRollbackProposal(
+          changeSetId,
+          execRes.result.error || "Atomic patch transaction failed",
+        );
+        return {
+          taskId,
+          status: "FAILED",
+          changeSet,
+          requiresUserApproval: false,
+          finalAnswer: `Execution failed: ${execRes.result.error}. Rollback proposal prepared for [${rollback.targetFiles.join(", ")}].`,
+        };
+      }
+      const latestAfterTx = changeSetManager.getChangeSet(changeSetId);
+      appliedTransaction = {
+        modifiedFiles: latestAfterTx?.modifiedFiles || [],
+        createdFiles: latestAfterTx?.createdFiles || [],
+        deletedFiles: latestAfterTx?.deletedFiles || [],
+      };
+      execOutcomeForVerifier = execRes.result;
+    } else {
+      // No disk target & no mock executor: mark ChangeSet executed without fake verification claims
+      changeSetManager.markExecuted(changeSetId);
+      execOutcomeForVerifier = {
+        ok: true,
+        executed: false,
+        exitCode: 0,
+        stdout: "Patch state transitioned without disk target; no verification runners executed.",
       };
     }
 
-    changeSetManager.markExecuted(changeSetId);
+    // ── 5. Phase I: Real Testing/Build/Lint & Phase J: Evidence Verification ─
+    let runnerResults: EngineeringRunResult[] = [];
+    const requestedChecks = request.verificationChecks;
 
-    // ── 5. Phase I: Testing & Phase J: Verification (VerifierAgent) ─────────
+    if (requestedChecks && requestedChecks.length > 0 && (effectiveWorkspace || request.workspaceRoot)) {
+      const runnerRoot = path.resolve(effectiveWorkspace || process.cwd());
+      runnerResults = await engineeringRunner.runSuite(runnerRoot, requestedChecks, {
+        targetFiles: request.testFiles,
+        timeoutMs: request.runnerTimeoutMs,
+      });
+    }
+
+    const verifInput =
+      runnerResults.length > 0
+        ? {
+            ok: runnerResults.every((r) => r.verified) && runnerResults.some((r) => r.executed),
+            executed: runnerResults.some((r) => r.executed),
+            exitCode: runnerResults.find((r) => !r.verified && typeof r.exitCode === "number")?.exitCode ?? 0,
+            stdout: runnerResults.map((r) => `[${r.runner}:${r.status}] ${r.summary}`).join("\n"),
+            stderr: runnerResults.map((r) => r.stderr).filter(Boolean).join("\n"),
+            error: runnerResults.find((r) => !r.verified)?.summary,
+            runnerResults,
+          }
+        : execOutcomeForVerifier;
+
     const verifRes = await verifierAgent.verify(
-      "Code change applied cleanly and test assertions pass",
-      execRes.result
+      "Applied patch passes executed verification checks",
+      verifInput,
+      runnerResults.length > 0 ? { runnerResults } : {},
     );
 
     const isVerified = verifRes.result.verified;
-    const testResults = ["Targeted tests: 1 passed, 0 failed", "Typecheck (tsc): 0 errors", "Regression tests: clean"];
+    const isExecutedTests = runnerResults.some((r) => ["vitest", "jest", "pytest"].includes(r.runner) && r.executed);
+    const isExecutedBuild = runnerResults.some((r) => ["tsc", "build"].includes(r.runner) && r.executed);
+    const testsPassed = isExecutedTests
+      ? runnerResults.filter((r) => ["vitest", "jest", "pytest"].includes(r.runner)).every((r) => r.verified)
+      : false;
+    const buildCheckPassed = isExecutedBuild
+      ? runnerResults.filter((r) => ["tsc", "build"].includes(r.runner)).every((r) => r.verified)
+      : false;
+
+    const realTestResults =
+      runnerResults.length > 0
+        ? runnerResults.map((r) => `[${r.runner}:${r.status}] ${r.summary}`)
+        : ["UNVERIFIED: No real test, build, or lint runner was executed."];
+
+    const realTestsRun =
+      runnerResults.length > 0
+        ? runnerResults.filter((r) => r.executed).map((r) => `${r.runner} (${r.status})`)
+        : [];
+
+    const buildRun = runnerResults.find((r) => r.runner === "build" || r.runner === "tsc");
+    const buildStatus = buildRun
+      ? `${buildRun.runner}: ${buildRun.status} (exitCode=${buildRun.exitCode ?? "null"}, ${buildRun.durationMs}ms)`
+      : "UNVERIFIED: Build/compiler check was not executed.";
 
     const verificationReport: CodingVerificationReport = {
       verified: isVerified,
-      changeActuallyApplied: true,
-      testsPassed: isVerified,
-      buildCheckPassed: isVerified,
+      status: verifRes.result.status,
+      changeActuallyApplied: hasRealDiskPatch,
+      testsPassed,
+      buildCheckPassed,
       evidence: verifRes.evidence,
-      exitCode: execRes.result.exitCode,
-      testResults,
-      regressionPassed: true,
+      exitCode: verifRes.result.exitCode,
+      testResults: realTestResults,
+      regressionPassed: isExecutedTests ? testsPassed : false,
+      ...(runnerResults.length > 0 ? { checkResults: runnerResults } : {}),
     };
 
-    // If verification failed: do NOT blindly rollback, prepare proposal and report
-    if (!isVerified) {
+    // If real runner verification failed (FAILED / TIMEOUT / CANCELLED / BLOCKED): do NOT claim success
+    if (runnerResults.length > 0 && !isVerified) {
       const rollback = changeSetManager.prepareRollbackProposal(
         changeSetId,
-        "Verifier rejected outcome: test assertions or build check failed."
+        verifRes.result.actualOutcome || "Real verification checks failed.",
       );
 
+      const firstFailed = runnerResults.find((r) => !r.verified);
+      let retryState: BoundedRetryState | undefined;
+      if (firstFailed) {
+        const cls = failureClassifier.classify({
+          errorMessage: firstFailed.stderr,
+          stdout: firstFailed.stdout,
+          exitCode: firstFailed.exitCode ?? 1,
+          operation: firstFailed.runner,
+        });
+        const maxRetries = Math.min(
+          MAX_CODING_DIAGNOSIS_RETRIES,
+          Math.max(0, request.maxRetries ?? MAX_CODING_DIAGNOSIS_RETRIES),
+        );
+        const attempt = Math.max(0, request.retryAttempt ?? 0);
+        const sig = `${cls.errorType}::${firstFailed.runner}::${firstFailed.diagnostics[0]?.message.slice(0, 60) || firstFailed.summary.slice(0, 60)}`;
+        retryState = {
+          attempt,
+          maxRetries,
+          exhausted: attempt >= maxRetries,
+          repeatedFailureHalted: Boolean(request.previousFailureSignature && request.previousFailureSignature === sig),
+          failureSignature: sig,
+        };
+      }
+
+      const effectiveIssueId = request.issueNodeId || this._lastIssueNodeId;
       return {
         taskId,
         status: "FAILED",
         changeSet,
         verificationReport,
+        runnerResults,
+        ...(retryState ? { retryState } : {}),
+        ...(appliedTransaction ? { appliedTransaction } : {}),
+        ...(effectiveIssueId
+          ? {
+              kgSyncResult: {
+                issueNodeId: effectiveIssueId,
+                synced: false,
+                relationTypes: [],
+                reason: "VERIFICATION_FAILED_NO_KG_FIX_LINK",
+              },
+            }
+          : {}),
         requiresUserApproval: false,
-        finalAnswer: `Verification failed: Tests or build check did not pass. Rollback proposal prepared for [${rollback.targetFiles.join(", ")}].`,
+        finalAnswer: `Verification ${verifRes.result.status}: ${verifRes.result.actualOutcome}. Rollback proposal prepared for [${rollback.targetFiles.join(", ")}].`,
       };
     }
 
-    // ── Final Engineering Report Generation ─────────────────────────────────
+    // ── Knowledge Graph & Governed Memory Sync (Verified Execution Only) ────
+    const scopeOwner = request.ownerId?.trim() || this._lastScope?.ownerId;
+    const scopeProject = request.projectId?.trim() || this._lastScope?.projectId;
+    let effectiveIssueId = request.issueNodeId || this._lastIssueNodeId;
+    let kgSyncResult: CodingEngineerResult["kgSyncResult"];
+    let memoryProposal: CodingEngineerResult["memoryProposal"];
+
+    const hasVerifiedRunnerEvidence =
+      isVerified &&
+      (testsPassed ||
+        buildCheckPassed ||
+        runnerResults.some((r) => r.executed && r.verified));
+
+    if (scopeOwner && scopeProject) {
+      if (hasVerifiedRunnerEvidence) {
+        if (!effectiveIssueId) {
+          const fallbackRca: RootCauseAnalysis = {
+            problem: this._pendingPlan?.problem || request.goal,
+            evidence: [],
+            likelyRootCause: this._pendingPlan?.rootCause || "Issue resolved by approved patch",
+            alternativeCauses: [],
+            confidence: "HIGH",
+            affectedFiles: targetFiles,
+            confidenceScore: 0.85,
+            potentialRisk: changeSet.approvedRisk,
+            isLowConfidenceAssumption: false,
+          };
+          const inv = await knowledgeGraphCodingBridge.ingestInvestigation(
+            request.project || scopeProject,
+            fallbackRca,
+            fallbackRca.problem,
+            { ownerId: scopeOwner, projectId: scopeProject },
+            { workspaceRoot: effectiveWorkspace },
+          );
+          effectiveIssueId = inv.issueNode.id;
+        }
+        const kgFix = await knowledgeGraphCodingBridge.ingestVerifiedFix(
+          effectiveIssueId,
+          changeSet,
+          verificationReport,
+          { ownerId: scopeOwner, projectId: scopeProject },
+        );
+        kgSyncResult = {
+          issueNodeId: effectiveIssueId,
+          synced: true,
+          relationTypes: Array.from(new Set(kgFix.edges.map((e) => e.relationType))),
+        };
+
+        if (request.proposeSolutionMemory) {
+          const memProp = await codingMemoryService.proposeCodingMemory({
+            kind: "verified_solution",
+            title: this._pendingPlan?.problem || request.goal.slice(0, 80),
+            content: `Verified fix in [${targetFiles.join(", ")}] via ChangeSet ${changeSetId}: ${this._pendingPlan?.changesSummary || request.goal}`,
+            projectId: scopeProject,
+            ownerId: scopeOwner,
+            affectedFiles: targetFiles,
+            changeSet,
+            verificationReport,
+          });
+          memoryProposal = {
+            proposalId: memProp.proposalId,
+            status: memProp.status,
+            requiresHumanApproval: memProp.requiresHumanApproval,
+          };
+        }
+      } else {
+        kgSyncResult = {
+          issueNodeId: effectiveIssueId,
+          synced: false,
+          relationTypes: [],
+          reason: "UNVERIFIED_EXECUTION_NO_FIXED_BY_CREATED",
+        };
+      }
+    }
+
+    // ── Final Engineering Report Generation (Grounded in Observed Evidence) ─
     const finalReport: FinalEngineeringReport = {
       problem: this._pendingPlan?.problem || "Issue identified in subsystem",
       rootCause: this._pendingPlan?.rootCause || "Root cause diagnosed and repaired",
       evidence: [],
       filesChanged: targetFiles,
-      patchSummary: `Applied verified fix to ${targetFiles.join(", ")}`,
-      testsRun: ["Targeted Subsystem Test", "TypeScript Compiler Check", "Platform Regression Suite"],
-      testResults,
-      buildStatus: "TypeScript exit code: 0 (PASSED)",
+      patchSummary: `Applied approved ChangeSet '${changeSetId}' to ${targetFiles.join(", ")}`,
+      testsRun: realTestsRun,
+      testResults: realTestResults,
+      buildStatus,
       verificationEvidence: verifRes.evidence,
-      remainingRisks: ["Monitor production logs for unusual latency spikes"],
+      remainingRisks: isVerified
+        ? ["Monitor downstream integration checks if scope expands"]
+        : ["Checks remain UNVERIFIED until real build/test runners execute and exit 0"],
     };
 
     this._pendingPlan = undefined;
+    this._lastIssueNodeId = undefined;
+    this._lastScope = undefined;
 
     return {
       taskId,
@@ -449,13 +976,73 @@ export class AutonomousCodingEngineer {
       changeSet,
       verificationReport,
       finalReport,
+      ...(runnerResults.length > 0 ? { runnerResults } : {}),
+      ...(appliedTransaction ? { appliedTransaction } : {}),
+      ...(kgSyncResult ? { kgSyncResult } : {}),
+      ...(memoryProposal ? { memoryProposal } : {}),
       requiresUserApproval: false,
-      finalAnswer:
-        `Verified: Action successfully executed and verified.\n` +
-        `Files changed: ${targetFiles.join(", ")}\n` +
-        `Evidence: ${verifRes.evidence.join("; ")}\n` +
-        `Tests: All targeted and regression tests passed (exit code 0).`,
+      finalAnswer: isVerified
+        ? `Verified: Action successfully executed and verified.\nFiles changed: ${targetFiles.join(", ")}\nEvidence: ${verifRes.evidence.join("; ")}`
+        : `UNVERIFIED: Approved ChangeSet '${changeSetId}' executed without real build/test runner verification.`,
     };
+  }
+
+  /**
+   * Bounded Self-Correction Step 1 (Diagnose -> Fix Proposal -> Await Human Approval).
+   * Never self-approves or modifies files; stops at maxRetries = 2 or repeated/blocked failure.
+   */
+  public async runBoundedDiagnosis(params: {
+    goal: string;
+    workspaceRoot: string;
+    file?: string;
+    checks: EngineeringRunnerKind[];
+    testFiles?: string[];
+    retryAttempt?: number;
+    maxRetries?: number;
+    previousFailureSignature?: string;
+    proposedPatch?: string;
+    proposedContent?: string;
+  }): Promise<CodingEngineerResult> {
+    return this.processRequest({
+      goal: params.goal,
+      workspaceRoot: params.workspaceRoot,
+      file: params.file,
+      verificationChecks: params.checks,
+      testFiles: params.testFiles,
+      retryAttempt: params.retryAttempt ?? 1,
+      maxRetries: params.maxRetries ?? MAX_CODING_DIAGNOSIS_RETRIES,
+      previousFailureSignature: params.previousFailureSignature,
+      patch: params.proposedPatch,
+      proposedContent: params.proposedContent,
+    });
+  }
+
+  /**
+   * Bounded Self-Correction Step 2 (Human Token -> Atomic Patch -> Real Retest).
+   */
+  public async applyCorrectionAndRetest(params: {
+    goal: string;
+    changeSetId: string;
+    approvalToken: string;
+    workspaceRoot: string;
+    checks: EngineeringRunnerKind[];
+    testFiles?: string[];
+    retryAttempt?: number;
+    maxRetries?: number;
+    previousFailureSignature?: string;
+  }): Promise<CodingEngineerResult> {
+    return this.processRequest({
+      goal: params.goal,
+      changeSetId: params.changeSetId,
+      approvalToken: params.approvalToken,
+      workspaceRoot: params.workspaceRoot,
+      verificationChecks: params.checks,
+      testFiles: params.testFiles,
+      applyToDisk: true,
+      retryAttempt: params.retryAttempt ?? 1,
+      maxRetries: params.maxRetries ?? MAX_CODING_DIAGNOSIS_RETRIES,
+      previousFailureSignature: params.previousFailureSignature,
+    });
   }
 
   /**
@@ -468,12 +1055,23 @@ export class AutonomousCodingEngineer {
   }
 
   /**
+   * Clears only the currently staged pending plan (without flagging cancellation on the next task).
+   */
+  public clearPendingPlan(): void {
+    this._pendingPlan = undefined;
+    this._lastIssueNodeId = undefined;
+    this._lastScope = undefined;
+  }
+
+  /**
    * Resets all internal state.
    */
   public reset(): void {
     this._isCancelled = false;
     this._cancellationReason = undefined;
     this._pendingPlan = undefined;
+    this._lastIssueNodeId = undefined;
+    this._lastScope = undefined;
     changeSetManager.reset();
   }
 

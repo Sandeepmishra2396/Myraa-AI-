@@ -33,6 +33,29 @@ export type VerificationStatus =
   | "VERIFIED_CONCLUSION"
   | "INSUFFICIENT_EVIDENCE";
 
+export type ResearchDepth = "quick" | "standard" | "deep";
+export type ResearchScope = "official_only" | "web_and_docs" | "workspace_plus_web";
+
+export interface ResearchSubtask {
+  id: string;
+  goal: string;
+  query: string;
+  angle: "PRIMARY" | "OFFICIAL_DOCS" | "VERSION_COMPATIBILITY" | "KNOWN_ISSUES" | "COMPARISON";
+}
+
+export interface ChangedSourceRecord {
+  url: string;
+  canonicalUrl: string;
+  title?: string;
+  previousHash?: string;
+  currentHash?: string;
+  previousVersion?: string;
+  currentVersion?: string;
+  previousUpdatedAt?: string;
+  currentUpdatedAt?: string;
+  detectedAt: string;
+}
+
 export interface ClaimExcerpt {
   url: string;
   title: string;
@@ -46,6 +69,8 @@ export interface ClaimProvenance {
   sourceUrl: string;
   fetchedAt: number;
   publishedAt?: string;
+  lastUpdatedAt?: string;
+  author?: string;
   sourceType: SourceType;
   domain: string;
   isSyndicated?: boolean;
@@ -74,12 +99,18 @@ export interface SourceReliabilityScore {
   independence?: number;
   /** 0.0–1.0: topical relevance score */
   relevance?: number;
+  /** 0.0–1.0: strength/directness of extracted evidence */
+  evidenceQuality?: number;
   /** Whether this source is identified as duplicate or syndicated copy */
   isDuplicateOrSyndicated?: boolean;
   /** Canonical URL if detected or indicated */
   canonicalUrl?: string;
   /** ISO date string when source was published or updated */
   publishedAt?: string;
+  /** ISO date string when source was last modified/updated (if explicitly reported) */
+  lastUpdatedAt?: string;
+  /** Extracted author/organization metadata if explicitly present in source */
+  author?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +137,10 @@ export interface ResearchClaim {
   version?: string;
   /** ISO date when source was published/updated */
   publishedAt?: string;
+  /** ISO date when source was last modified (if explicitly present) */
+  lastUpdatedAt?: string;
+  /** Source author/organization if explicitly present */
+  author?: string;
   /** When the claim was extracted */
   extractedAt: number;
 
@@ -144,6 +179,16 @@ export interface ResearchSource {
   reliability: SourceReliabilityScore;
   /** Whether prompt injection was detected in the content */
   injectionDetected: boolean;
+  /** Extracted ISO publication timestamp if available */
+  publishedAt?: string;
+  /** Extracted ISO last-modified timestamp if explicitly reported */
+  lastUpdatedAt?: string;
+  /** Extracted author or organization name if explicitly reported */
+  author?: string;
+  /** SHA-256 hash of sanitized content for change/version tracking */
+  contentHash?: string;
+  /** Detected framework/library/document version if available */
+  detectedVersion?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +231,12 @@ export interface ResearchQueryPlan {
   implementationQuery: string;
   searchDomains: string[];
   estimatedComplexity: "SIMPLE" | "MODERATE" | "COMPLEX";
+  depth?: ResearchDepth;
+  scope?: ResearchScope;
+  maxSources?: number;
+  allowedDomains?: string[];
+  researchGoals?: string[];
+  subtasks?: ResearchSubtask[];
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +252,7 @@ export interface BrowserPageContext {
   codeSnippets: string[];
   tabId?: string;
   capturedAt: number;
+  publishedAt?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -271,13 +323,18 @@ export interface ComparisonReport {
 export interface ResearchSession {
   sessionId: string;
   startedAt: number;
+  completedAt?: number;
   query: string;
   queryPlan: ResearchQueryPlan;
   sources: ResearchSource[];
   claims: ResearchClaim[];
   contradictions: ContradictionRecord[];
+  citations?: CitationEntry[];
   browserContext?: BrowserPageContext;
   projectContext?: ProjectResearchContext;
+  depth?: ResearchDepth;
+  scope?: ResearchScope;
+  changedSources?: ChangedSourceRecord[];
   status: "ACTIVE" | "COMPLETE" | "FAILED" | "CANCELLED";
 }
 
@@ -318,6 +375,16 @@ export interface SynthesizedResearchResult {
   hasUncertainty?: boolean;
   uncertaintyReport?: string[];
   duplicateClusters?: DuplicateCluster[];
+  /** Phase 15 Gap Closure Additions: Explicit planning bounds and source change detection */
+  researchPlan?: {
+    depth: ResearchDepth;
+    scope: ResearchScope;
+    maxSources: number;
+    allowedDomains?: string[];
+    researchGoals: string[];
+    subtasks: ResearchSubtask[];
+  };
+  changedSources?: ChangedSourceRecord[];
 }
 
 export interface DuplicateCluster {
@@ -363,6 +430,8 @@ export interface CitationEntry {
   sourceType: SourceType;
   relevantSection?: string;
   publishedAt?: string;
+  lastUpdatedAt?: string;
+  author?: string;
   reliability: number;
 }
 
@@ -373,9 +442,15 @@ export interface CitationEntry {
 export interface ResearchQueryRequest {
   question: string;
   projectPath?: string;
+  projectVersion?: string;
   browserContext?: BrowserPageContext;
+  browserContexts?: BrowserPageContext[];
+  disableExternalSearch?: boolean;
   maxSources?: number;
   requireOfficial?: boolean;
+  depth?: ResearchDepth;
+  scope?: ResearchScope;
+  allowedDomains?: string[];
 }
 
 export interface ResearchCompareRequest {
@@ -418,7 +493,14 @@ export interface EpistemicQueryRequest {
   maxSources?: number;
   requireOfficial?: boolean;
   projectPath?: string;
+  projectVersion?: string;
+  browserContext?: BrowserPageContext;
+  browserContexts?: BrowserPageContext[];
+  disableExternalSearch?: boolean;
   allowRefinement?: boolean;
+  depth?: ResearchDepth;
+  scope?: ResearchScope;
+  allowedDomains?: string[];
 }
 
 export interface DuplicateDetectionRequest {

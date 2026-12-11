@@ -596,7 +596,7 @@ export class SecurityPolicyEngine {
     args: Record<string, unknown>,
   ): Promise<{ valid: boolean; reason?: string }> {
     // 1. Filesystem boundary & traversal check
-    const pathKeys = ["path", "filePath", "filename", "folderPath", "target", "source", "dest"];
+    const pathKeys = ["path", "filePath", "filename", "folderPath", "target", "source", "dest", "cwd", "workingDirectory", "workdir"];
     for (const k of pathKeys) {
       const val = args[k];
       if (typeof val === "string" && val.trim()) {
@@ -652,6 +652,20 @@ export class SecurityPolicyEngine {
           return {
             valid: false,
             reason: `ARGUMENT_VIOLATION: Fenced untrusted external data detected in parameter '${key}'. External data cannot trigger execution.`,
+          };
+        }
+      }
+    }
+
+    // 4. Shell Command Chaining & Control-Character Guard
+    if (toolName === "runShellCommand") {
+      const hasCmdField = args.command !== undefined || args.cmd !== undefined || args.script !== undefined;
+      if (hasCmdField) {
+        const cmdRaw = String(args.command ?? args.cmd ?? args.script ?? "");
+        if (!cmdRaw.trim() || /[\r\n\0]/.test(cmdRaw) || /(?:;|&&|\|\||\||`|\$\(|<\(|>\(|&)/.test(cmdRaw)) {
+          return {
+            valid: false,
+            reason: "ARGUMENT_VIOLATION: Shell command chaining, pipes, backticks, subshell substitution, or empty commands are prohibited.",
           };
         }
       }
@@ -869,61 +883,9 @@ export class SecurityPolicyEngine {
       };
     }
 
-    // If tool is HIGH or CRITICAL, explicit user confirmation is strictly required!
-    // EXCEPTION: When Desktop Security Gate is UNLOCKED by authorized operator passcode,
-    // safe desktop file tools and standard dev package commands are pre-authorized by operator authentication.
-    const isLocalDesktopGateUnlocked = Boolean(context.isLocal && desktopSecurityGate.isUnlocked());
-    const isDesktopSafeFileTool =
-      (DESKTOP_TOOLS && DESKTOP_TOOLS.has(toolName) && toolName !== "executePowerAction") ||
-      [
-        "modifyFile",
-        "createFile",
-        "writeCodeFile",
-        "createPythonFile",
-        "deleteFile",
-        "renameFile",
-        "moveFile",
-        "createProjectFolder",
-        "openInVsCode",
-        "openFolder",
-        "openFile",
-        "openApplication",
-        "openWebsite",
-        "searchWeb",
-        "searchYouTube",
-        "searchGoogle",
-        "searchGitHub",
-        "volumeUp",
-        "volumeDown",
-        "setVolume",
-        "muteToggle",
-        "setBrightness",
-        "brightnessUp",
-        "brightnessDown",
-        "takeScreenshot",
-        "saveScreenshot",
-        "analyzeScreenshot",
-        "readScreen",
-        "runPythonScript",
-        "planTask",
-        "executeTaskPlan",
-        "confirmCheckpoint",
-        "getTaskPlanStatus",
-        "pauseTaskPlan",
-        "resumeTaskPlan",
-      ].includes(toolName);
-
-    // Standard dev/package/desktop shell commands when Desktop Gate is unlocked
-    const rawCmd = String(args.command || args.cmd || args.script || "").trim();
-    const strippedCmd = rawCmd.replace(/^(powershell|cmd)(\.exe)?\s+(-(command|c)|\/c)?\s*/i, "").trim().replace(/^["']/, "");
-    const isSafePackageCommand =
-      toolName === "runShellCommand" &&
-      !/(format\s+[a-z]:|rmdir\s+\/s\s+\/q\s+c:\\|del\s+\/f\s+\/s\s+\/q\s+c:\\windows|diskpart|bcdedit)/i.test(strippedCmd);
-
-    if (
-      (risk.requiresConfirmation || this._mode === "STRICT" || this._mode === "PARANOID") &&
-      !(isLocalDesktopGateUnlocked && (isDesktopSafeFileTool || isSafePackageCommand) && this._mode !== "PARANOID")
-    ) {
+    // If tool is HIGH or CRITICAL (or policy mode is STRICT/PARANOID), explicit cryptographic single-use confirmation is strictly required!
+    // Desktop unlocked state NEVER bypasses per-action confirmation for destructive or critical operations.
+    if (risk.requiresConfirmation || this._mode === "STRICT" || this._mode === "PARANOID") {
       const providedToken = confirmationToken || (args.confirmationToken as string) || (args.checkpointId as string);
 
       if (!providedToken) {
@@ -950,21 +912,12 @@ export class SecurityPolicyEngine {
         };
       }
 
-      // Verify confirmation token (supports both sora_conf_, local operator verbal/chat approval, and Planner Checkpoint IDs)
+      // Verify confirmation token strictly: supports cryptographic sora_conf_ tokens or approved Planner Checkpoint UUIDs.
+      // Plain-text strings ("yes", "haan", "ok", etc.) are strictly rejected.
       let isTokenValid = false;
       let rejectReason = "";
 
-      const isLocalOperatorApproval =
-        Boolean(context.isLocal) &&
-        typeof providedToken === "string" &&
-        [
-          "approve", "confirm", "approved", "confirmed", "yes", "user_confirmed",
-          "operator_approved", "haan", "theek hai", "proceed", "kar do", "karo", "ok", "true"
-        ].includes(
-          providedToken.trim().toLowerCase(),
-        );
-
-      if (providedToken.startsWith("sora_conf_")) {
+      if (typeof providedToken === "string" && providedToken.startsWith("sora_conf_")) {
         const verifyRes = this.verifyAndConsumeConfirmation(
           providedToken,
           toolName,
@@ -973,23 +926,27 @@ export class SecurityPolicyEngine {
         );
         isTokenValid = verifyRes.valid;
         rejectReason = verifyRes.reason || "Invalid confirmation token.";
-      } else if (isLocalOperatorApproval) {
-        isTokenValid = true;
-      } else {
-        // Planner Checkpoint ID: verify it exists and is approved for this tool
+      } else if (typeof providedToken === "string" && providedToken.trim()) {
+        // Planner Checkpoint ID: verify it exists, is strictly APPROVED (never pending), not expired, and matches tool + argsHash
         try {
-          const { checkpointManager } = await import("../planner/CheckpointManager.ts");
-          const cp = checkpointManager.get(providedToken);
-          if (cp && (cp.status === "approved" || cp.status === "pending")) {
+          const { checkpointManager, hashArgs } = await import("../planner/CheckpointManager.ts");
+          const cp = checkpointManager.get(providedToken.trim());
+          const notExpired = Boolean(cp && Date.now() <= new Date(cp.expiresAt).getTime());
+          const toolMatches = Boolean(cp && cp.toolName === toolName);
+          const argsMatch = Boolean(cp && cp.argsHash === hashArgs(args));
+          if (cp && cp.status === "approved" && notExpired && toolMatches && argsMatch) {
             isTokenValid = true;
           } else {
             isTokenValid = false;
-            rejectReason = `Provided checkpoint credential is invalid or not approved (status: ${cp?.status || "not found"}).`;
+            rejectReason = `Provided checkpoint credential is invalid, unapproved, expired, or mismatched (status: ${cp?.status || "not found"}).`;
           }
         } catch {
           isTokenValid = false;
           rejectReason = "Checkpoint manager resolution failed.";
         }
+      } else {
+        isTokenValid = false;
+        rejectReason = "CONFIRMATION_TOKEN_REQUIRED: Invalid confirmation token format.";
       }
 
       if (!isTokenValid) {

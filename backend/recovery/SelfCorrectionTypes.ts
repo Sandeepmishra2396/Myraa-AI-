@@ -16,6 +16,7 @@ export type FailureErrorType =
   | "DEPENDENCY_ERROR"
   | "RUNTIME_ERROR"
   | "BUILD_ERROR"
+  | "LINT_ERROR"
   | "TEST_FAILURE"
   | "PROCESS_EXIT"
   | "SECURITY_BOUNDARY_PROTECTED"

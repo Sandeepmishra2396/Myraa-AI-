@@ -50,6 +50,7 @@ import {
 } from "../memory/MemorySearch.ts";
 import { memoryVectorIndex } from "../memory/MemoryVectorIndex.ts";
 import { MemoryStore } from "../memory/MemoryStore.ts";
+import { memoryFreshnessEngine } from "../memory/MemoryFreshnessEngine.ts";
 import {
   resolveKnowledgeCategory,
   type EnhancedMemory,
@@ -187,6 +188,13 @@ export interface RetrievedMemoryItem {
   isInferredMatch?: boolean;
   isInferredAssertion?: boolean;
   freshnessAction?: string;
+  isStale?: boolean;
+  ageDays?: number;
+  publishedAt?: string;
+  fetchedAt?: string;
+  canonicalUrl?: string;
+  citationId?: string;
+  sourceReliabilityComposite?: number;
   scoreBreakdown?: HybridSearchMatchInfo["scoreBreakdown"];
   flag?: string;
 }
@@ -204,6 +212,10 @@ export interface RetrievedSourceReference {
   source: string;
   verificationStatus?: string;
   reference?: string;
+  publishedAt?: string;
+  fetchedAt?: string;
+  isStale?: boolean;
+  freshnessAction?: string;
 }
 
 export interface ScoreDistributionStats {
@@ -598,7 +610,37 @@ export class AdaptiveContextRetriever {
     const validMemories = allMemories.filter((m) => {
       if (m.status === "archived") return false;
       if (MemoryStore.isExpired(m)) return false;
-      return matchesMemoryAccessScope(m, searchScopeOpts);
+      if (!matchesMemoryAccessScope(m, searchScopeOpts)) return false;
+
+      // Phase 15.5: Strict approved-research governance & project/owner isolation
+      if (m.knowledgeType === "research_knowledge") {
+        // Never retrieve unverified research knowledge masquerading as approved research
+        if (m.verificationStatus === "unverified") return false;
+        // Strict owner isolation for owned research claims (never bypass via includeShared)
+        const memOwner = typeof m.ownerId === "string" ? m.ownerId.trim() : "";
+        if (memOwner && (!effectiveOwner || memOwner !== effectiveOwner)) {
+          return false;
+        }
+        // Strict project isolation: project-scoped research must match caller's active project
+        const memProj = typeof m.projectId === "string" ? m.projectId.trim().toLowerCase() : "";
+        if (memProj || m.memoryScope === "project") {
+          const allowedProjs = new Set<string>(
+            effectiveProjectName ? [effectiveProjectName.toLowerCase()] : [],
+          );
+          if (Array.isArray(req.projectAliases)) {
+            for (const alias of req.projectAliases) {
+              if (typeof alias === "string" && alias.trim()) {
+                allowedProjs.add(alias.trim().toLowerCase());
+              }
+            }
+          }
+          if (!memProj || !allowedProjs.has(memProj)) {
+            return false;
+          }
+        }
+      }
+
+      return true;
     });
 
     const eligibleIdSet = new Set(validMemories.map((m) => m.id));
@@ -691,7 +733,28 @@ export class AdaptiveContextRetriever {
       const matchInfo = matchById.get(m.id);
       const knowledgeType =
         m.knowledgeType ?? resolveKnowledgeCategory(m.category, m.cognitiveMeta?.category);
+      const freshness = memoryFreshnessEngine.toFreshnessMetadata(m);
+      const isContradictedMem =
+        Boolean(matchInfo?.hasContradiction) ||
+        m.verificationStatus === "contradicted" ||
+        Boolean(m.relationships?.contradicts && m.relationships.contradicts.length > 0);
       const flag = m.status === "needs_revalidation" ? " [needs review]" : undefined;
+
+      const sa = m.structuredAttributes || {};
+      const canonicalUrl =
+        typeof sa.canonicalUrl === "string" && sa.canonicalUrl.trim()
+          ? this._sanitizeSourceField(sa.canonicalUrl.trim(), `memory_url_${m.id}`).text
+          : typeof sa.sourceUrl === "string" && sa.sourceUrl.trim()
+            ? this._sanitizeSourceField(sa.sourceUrl.trim(), `memory_url_${m.id}`).text
+            : m.sourceProvenance?.reference;
+      const publishedAt =
+        typeof sa.publishedAt === "string" && sa.publishedAt.trim() ? sa.publishedAt.trim() : undefined;
+      const fetchedAt =
+        typeof sa.fetchedAt === "string" && sa.fetchedAt.trim() ? sa.fetchedAt.trim() : undefined;
+      const citationId =
+        typeof sa.citationId === "string" && sa.citationId.trim() ? sa.citationId.trim() : undefined;
+      const sourceReliabilityComposite =
+        typeof sa.sourceReliabilityComposite === "number" ? sa.sourceReliabilityComposite : undefined;
 
       retrievedItems.push({
         id: m.id,
@@ -709,10 +772,17 @@ export class AdaptiveContextRetriever {
         ...(m.verificationStatus ? { verificationStatus: m.verificationStatus } : {}),
         status: m.status,
         relevanceScore: matchInfo ? Number(matchInfo.hybridScore.toFixed(3)) : Math.max(1, 15 - i),
-        ...(matchInfo?.hasContradiction ? { hasContradiction: true } : {}),
+        ...(isContradictedMem ? { hasContradiction: true } : {}),
         ...(matchInfo?.isInferredMatch ? { isInferredMatch: true } : {}),
         ...(matchInfo?.isInferredAssertion ? { isInferredAssertion: true } : {}),
-        ...(matchInfo?.freshnessAction ? { freshnessAction: matchInfo.freshnessAction } : {}),
+        freshnessAction: matchInfo?.freshnessAction || freshness.suggestedAction,
+        isStale: freshness.isStale,
+        ...(typeof freshness.ageDays === "number" ? { ageDays: freshness.ageDays } : {}),
+        ...(publishedAt ? { publishedAt } : {}),
+        ...(fetchedAt ? { fetchedAt } : {}),
+        ...(canonicalUrl ? { canonicalUrl } : {}),
+        ...(citationId ? { citationId } : {}),
+        ...(sourceReliabilityComposite !== undefined ? { sourceReliabilityComposite } : {}),
         ...(matchInfo?.scoreBreakdown ? { scoreBreakdown: matchInfo.scoreBreakdown } : {}),
         flag,
       });
@@ -814,11 +884,20 @@ export class AdaptiveContextRetriever {
         ? " | verification: inferred_match"
         : "";
     const contraLabel = m.hasContradiction ? " | [CONTRADICTION]" : "";
-    const staleLabel =
-      m.freshnessAction === "propose_reverify" || m.freshnessAction === "review"
-        ? " | [stale]"
+    const isStale = Boolean(
+      m.isStale || m.freshnessAction === "propose_reverify" || m.freshnessAction === "review",
+    );
+    const ageLabel = typeof m.ageDays === "number" ? ` (${m.ageDays}d)` : "";
+    const staleLabel = isStale
+      ? ` | [stale${ageLabel}]`
+      : m.knowledgeType === "research_knowledge" && typeof m.ageDays === "number"
+        ? ` | freshness: fresh (${m.ageDays}d)`
         : "";
-    const provenanceLabel = `[category: ${m.category} | provenance: ${m.source} | confidence: ${m.confidence}${verLabel}${contraLabel}${staleLabel}${flag}]`;
+    const citationLabel =
+      m.knowledgeType === "research_knowledge" && (m.canonicalUrl || m.sourceProvenance?.reference)
+        ? ` | source: ${m.canonicalUrl || m.sourceProvenance?.reference}${m.publishedAt ? ` | published: ${m.publishedAt}` : ""}`
+        : "";
+    const provenanceLabel = `[category: ${m.category} | provenance: ${m.source} | confidence: ${m.confidence}${verLabel}${contraLabel}${staleLabel}${citationLabel}${flag}]`;
     const body = preferSummaries && m.summary ? m.summary : m.text;
     return `- ${provenanceLabel}: ${body}\n`;
   }
@@ -830,11 +909,16 @@ export class AdaptiveContextRetriever {
   ): RetrievedSourceReference[] {
     const refs: RetrievedSourceReference[] = [];
     for (const m of memories) {
+      const refUrl = m.sourceProvenance?.reference || m.canonicalUrl;
       refs.push({
         id: m.id,
         source: m.sourceProvenance?.sourceType || m.source,
         ...(m.verificationStatus ? { verificationStatus: m.verificationStatus } : {}),
-        ...(m.sourceProvenance?.reference ? { reference: m.sourceProvenance.reference } : {}),
+        ...(refUrl ? { reference: refUrl } : {}),
+        ...(m.publishedAt ? { publishedAt: m.publishedAt } : {}),
+        ...(m.fetchedAt ? { fetchedAt: m.fetchedAt } : {}),
+        ...(m.isStale !== undefined ? { isStale: m.isStale } : {}),
+        ...(m.freshnessAction ? { freshnessAction: m.freshnessAction } : {}),
       });
     }
     if (project && project.status === "resolved" && project.projectId) {
@@ -977,8 +1061,10 @@ export class AdaptiveContextRetriever {
         let refSection = "=== RELEVANT SOURCE REFERENCES ===\n";
         for (const r of refs.slice(0, 10)) {
           const ver = r.verificationStatus ? ` | ${r.verificationStatus}` : "";
+          const fresh = r.isStale ? " | stale" : "";
+          const pub = r.publishedAt ? ` | published=${r.publishedAt}` : "";
           const ref = r.reference ? ` | ref=${r.reference}` : "";
-          refSection += `- [${r.id} | source=${r.source}${ver}${ref}]\n`;
+          refSection += `- [${r.id} | source=${r.source}${ver}${fresh}${pub}${ref}]\n`;
         }
         sections.push(refSection.trim());
       }

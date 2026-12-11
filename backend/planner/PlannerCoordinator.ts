@@ -37,6 +37,8 @@ import { taskPlanner } from "./TaskPlanner.ts";
 import { planStore } from "./PlanStore.ts";
 import { checkpointManager } from "./CheckpointManager.ts";
 import { stepExecutor } from "./StepExecutor.ts";
+import { hashArgs } from "./CheckpointManager.ts";
+import { changeSetManager } from "../coding/ChangeSetManager.ts";
 import { resultEvaluator } from "./ResultEvaluator.ts";
 import { recoveryEngine } from "./RecoveryEngine.ts";
 import { completionVerifier } from "./CompletionVerifier.ts";
@@ -210,7 +212,13 @@ export class PlannerCoordinator {
    */
   async createPlan(
     rawGoal: string,
-    options?: { deviceId?: string; preferredLanguage?: string; projectId?: string },
+    options?: {
+      deviceId?: string;
+      preferredLanguage?: string;
+      projectId?: string;
+      proposedPatch?: string;
+      workspaceRoot?: string;
+    },
   ): Promise<TaskPlan> {
     if (emergencyStopCoordinator.isActive()) {
       throw new Error("EMERGENCY_STOP_ACTIVE: Cannot create new task plans while emergency stop is active. Reset emergency stop first.");
@@ -235,7 +243,33 @@ export class PlannerCoordinator {
       deviceId: options?.deviceId,
       preferredLanguage: options?.preferredLanguage,
       ...(canonicalProjectId ? { projectId: canonicalProjectId } : {}),
+      ...(options?.proposedPatch ? { proposedPatch: options.proposedPatch } : {}),
+      ...(options?.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
     });
+
+    // Attach unified ChangeSet & real pre-edit snapshots when a proposed diff is supplied
+    const modifyStep = plan.steps.find((s) => s.phase === "modify");
+    if (modifyStep && modifyStep.toolArgs?.workflowMode === "unified_diff_changeset") {
+      const targetFiles = Array.isArray(modifyStep.toolArgs.files)
+        ? (modifyStep.toolArgs.files as string[])
+        : [String(modifyStep.toolArgs.path || "output.md")];
+      const patchText =
+        typeof modifyStep.toolArgs.patch === "string" ? modifyStep.toolArgs.patch : "";
+      const cs = changeSetManager.createChangeSet({
+        taskId: plan.id,
+        patch: patchText,
+        files: targetFiles,
+        risk: "HIGH",
+        operations: ["file.applyPatch"],
+        workspaceRoot: options?.workspaceRoot,
+        captureSnapshots: true,
+      });
+      modifyStep.toolArgs = {
+        ...modifyStep.toolArgs,
+        changeSetId: cs.changeSetId,
+      };
+      modifyStep.argsHash = hashArgs(modifyStep.toolArgs);
+    }
     if (options?.deviceId) plan.deviceId = options.deviceId;
     if (options?.preferredLanguage) plan.preferredLanguage = options.preferredLanguage;
     if (canonicalProjectId) {
@@ -620,6 +654,19 @@ export class PlannerCoordinator {
       destroyStep?.phase === "modify" ? "high" : "medium";
 
     const checkpointStep = destroyStep ?? step;
+    // Capture fresh pre-edit disk snapshots before user confirms checkpoint
+    if (destroyStep?.toolArgs?.changeSetId && typeof destroyStep.toolArgs.changeSetId === "string") {
+      try {
+        const ws =
+          typeof destroyStep.toolArgs.workspaceRoot === "string"
+            ? destroyStep.toolArgs.workspaceRoot
+            : undefined;
+        changeSetManager.captureDiskSnapshots(destroyStep.toolArgs.changeSetId, ws);
+      } catch {
+        // Non-fatal if target path is external/deferred
+      }
+    }
+
     const cp = checkpointManager.issue(plan.id, {
       ...checkpointStep,
       id: destroyStep?.id ?? step.id,

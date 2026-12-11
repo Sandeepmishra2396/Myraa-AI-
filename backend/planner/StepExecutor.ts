@@ -16,6 +16,7 @@
  *   5. Execution timeout is enforced by `Promise.race` with a configurable limit.
  */
 
+import path from "path";
 import type {
   PlanStep,
   StepExecutionResult,
@@ -28,6 +29,9 @@ import { recoveryEngine } from "./RecoveryEngine.ts";
 import { callDesktopAgent, DESKTOP_TOOLS } from "../tasks/TaskManager.ts";
 import { projectManager } from "../projects/ProjectManager.ts";
 import { knowledgeManager } from "../knowledge/KnowledgeManager.ts";
+import { changeSetManager } from "../coding/ChangeSetManager.ts";
+import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
+import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { isPathWithinWorkspace, isPathWithinSafeRoots, sanitizeError } from "../security/PermissionManager.ts";
 import { desktopSecurityGate } from "../security/DesktopSecurityGate.ts";
 
@@ -44,6 +48,9 @@ const PATH_KEYS = [
   "directory",
   "folder",
   "filename",
+  "cwd",
+  "workingDirectory",
+  "workdir",
 ];
 
 export function extractPathArgs(args: Record<string, unknown>): string[] {
@@ -64,6 +71,7 @@ export function extractPathArgs(args: Record<string, unknown>): string[] {
 async function dispatchTool(
   toolName: string,
   toolArgs: Record<string, unknown>,
+  verifiedCheckpointId?: string,
 ): Promise<unknown> {
   const args = toolArgs as any;
 
@@ -113,6 +121,81 @@ async function dispatchTool(
       limit: args.limit ? Number(args.limit) : 5,
     });
     return { summary: res.summary, matchCount: res.matches.length };
+  }
+
+  // ── Unified Diff & ChangeSet Atomic Patch Execution (Phase 16.4) ───────
+  if (
+    (toolName === "modifyFile" || toolName === "writeCodeFile") &&
+    (args.workflowMode === "unified_diff_changeset" ||
+      typeof args.patch === "string" ||
+      typeof args.changeSetId === "string")
+  ) {
+    if (emergencyStopCoordinator.isActive()) {
+      throw new Error("EMERGENCY_STOP_ACTIVE: Patch execution blocked during Emergency Stop.");
+    }
+    if (securityPolicyEngine.getMode() === "LOCKDOWN") {
+      throw new Error("SECURITY_LOCKDOWN_ACTIVE: Patch execution blocked in Security Lockdown mode.");
+    }
+    if (!verifiedCheckpointId) {
+      throw new Error("CONFIRMATION_REQUIRED: Valid consumed planner checkpoint is required before applying patches.");
+    }
+
+    const patchText = typeof args.patch === "string" ? args.patch : "";
+    if (!patchText.trim()) {
+      throw new Error(
+        "PATCH_REQUIRED: Real unified diff patch is required before modifying workspace files (placeholder overwrites are prohibited).",
+      );
+    }
+
+    const wsRoot =
+      typeof args.workspaceRoot === "string" && args.workspaceRoot.trim()
+        ? path.resolve(args.workspaceRoot)
+        : path.resolve(WORKSPACE);
+    if (!isPathWithinWorkspace(wsRoot, WORKSPACE) && !isPathWithinSafeRoots(wsRoot, WORKSPACE)) {
+      throw new Error(
+        `Access denied: workspaceRoot '${sanitizeError(wsRoot)}' is outside the active workspace boundary.`,
+      );
+    }
+
+    const targetFiles = Array.isArray(args.files)
+      ? (args.files as string[])
+      : [String(args.path || "")].filter(Boolean);
+
+    let csId = typeof args.changeSetId === "string" ? args.changeSetId : undefined;
+    let cs = csId ? changeSetManager.getChangeSet(csId) : undefined;
+    if (!cs) {
+      cs = changeSetManager.createChangeSet({
+        taskId: `planner_${verifiedCheckpointId}`,
+        patch: patchText,
+        files: targetFiles,
+        risk: "HIGH",
+        operations: ["file.applyPatch"],
+        workspaceRoot: wsRoot,
+        captureSnapshots: true,
+      });
+      csId = cs.changeSetId;
+    }
+
+    if (cs.executionStatus === "PENDING") {
+      changeSetManager.approveChangeSet(csId!, "USER_EXPLICIT", cs.approvalToken);
+    }
+
+    const txRes = changeSetManager.applyApprovedChangeSet(csId!, {
+      workspaceRoot: wsRoot,
+    });
+    if (!txRes.ok) {
+      throw new Error(txRes.error || "Atomic patch transaction failed.");
+    }
+
+    return {
+      ok: true,
+      applied: true,
+      changeSetId: csId,
+      modifiedFiles: txRes.modifiedFiles,
+      createdFiles: txRes.createdFiles,
+      deletedFiles: txRes.deletedFiles,
+      result: `Applied unified diff ChangeSet '${csId}' atomically (${txRes.modifiedFiles.length} modified, ${txRes.createdFiles.length} created, ${txRes.deletedFiles.length} deleted).`,
+    };
   }
 
   // ── Desktop agent tools (including file operations) ────────────────────
@@ -349,24 +432,21 @@ export class StepExecutor {
       MODIFYING_TOOLS.has(step.toolName);
 
     if (isModifying) {
-      const isOperatorAuthorized = desktopSecurityGate.isUnlocked();
-      if (!isOperatorAuthorized && !step.checkpointId) {
+      if (!step.checkpointId) {
         return this._blockedResult(step, "No checkpoint token found for destructive step — execution refused.");
       }
-      if (step.checkpointId) {
-        const approved = checkpointManager.consumeApproval(
-          step.checkpointId,
-          step.id,
-          step.toolName,
-          step.toolArgs,
+      const approved = checkpointManager.consumeApproval(
+        step.checkpointId,
+        step.id,
+        step.toolName,
+        step.toolArgs,
+      );
+      if (!approved) {
+        return this._blockedResult(
+          step,
+          `Checkpoint '${step.checkpointId}' for step '${step.id}' failed validation ` +
+            "(missing / expired / consumed / tampered args). Execution refused.",
         );
-        if (!approved && !isOperatorAuthorized) {
-          return this._blockedResult(
-            step,
-            `Checkpoint '${step.checkpointId}' for step '${step.id}' failed validation ` +
-              "(missing / expired / consumed / tampered args). Execution refused.",
-          );
-        }
       }
     }
 
@@ -375,6 +455,7 @@ export class StepExecutor {
     let currentTool = step.toolName;
     let currentArgs = { ...step.toolArgs };
     let lastError = "";
+    const verifiedCheckpointId = isModifying ? step.checkpointId : undefined;
 
     for (let attempt = 0; attempt <= step.maxRetries; attempt++) {
       if (attempt > 0) {
@@ -393,7 +474,7 @@ export class StepExecutor {
       const start = Date.now();
       try {
         const output = await this._withTimeout(
-          dispatchTool(currentTool, currentArgs),
+          dispatchTool(currentTool, currentArgs, verifiedCheckpointId),
           policy.timeoutMs,
         );
         const elapsedMs = Date.now() - start;

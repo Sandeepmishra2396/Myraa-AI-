@@ -22,64 +22,80 @@ export class BrowserDomExtractor {
   public extract(
     rawHtmlOrText: string,
     url: string,
-    titleHint = ""
+    titleHint = "",
+    runtimeVisibleText?: string
   ): BrowserExtractedContent {
     const capturedAt = Date.now();
     const raw = rawHtmlOrText || "";
+    const runtimeText = typeof runtimeVisibleText === "string" ? runtimeVisibleText.trim() : "";
 
-    // 1. Scan for prompt injection upfront
+    // 1. Scan raw HTML/text ONCE, then runtime visibleText ONCE (avoids duplicate audit escalations)
     const injectionScan = contentSanitizer.scanForPromptInjection(raw, {
       source: "browser_page",
       identifier: url,
     });
+    const sanitizedRaw = injectionScan.sanitizedText;
+    const runtimeScan =
+      runtimeText && runtimeText !== raw
+        ? contentSanitizer.scanForPromptInjection(runtimeText, {
+            source: "browser_runtime_visible_text",
+            identifier: url,
+          })
+        : null;
+    const hasInjection =
+      injectionScan.hasInjectionAttempt || Boolean(runtimeScan?.hasInjectionAttempt);
 
-    const isHtml = /<[a-z][\s\S]*>/i.test(raw);
+    const isHtml = /<[a-z][\s\S]*>/i.test(sanitizedRaw);
 
     if (!isHtml) {
-      // Plain text extraction
-      const lines = raw.split("\n").map((l) => l.trim()).filter(Boolean);
+      const baseText = sanitizedRaw || runtimeScan?.sanitizedText || "";
+      const lines = baseText.split("\n").map((l) => l.trim()).filter(Boolean);
       const title = titleHint || lines[0] || url;
       const headings = lines.slice(0, 5).filter((l) => l.length < 80);
 
       return {
         url,
-        title,
-        visibleText: injectionScan.sanitizedText.slice(0, 50_000),
+        title: title.slice(0, 200),
+        visibleText: (runtimeScan?.sanitizedText || sanitizedRaw).slice(0, 50_000),
         headings,
         tables: [],
         links: [],
         accessibilityTree: this._buildPlainTextA11y(lines),
         capturedAt,
         sanitized: true,
-        injectionDetected: injectionScan.hasInjectionAttempt,
+        injectionDetected: hasInjection,
       };
     }
 
-    // 2. HTML Structured Extraction
-    const title = this._extractTitle(raw) || titleHint || url;
-    const headings = this._extractHeadings(raw);
-    const tables = this._extractTables(raw);
-    const links = this._extractLinks(raw, url);
-    const visibleText = this._extractVisibleText(raw);
-    const accessibilityTree = this._buildHtmlA11y(raw);
+    // 2. HTML Structured Extraction from already-defanged HTML
+    const title = this._extractTitle(sanitizedRaw) || titleHint || url;
+    const headings = this._extractHeadings(sanitizedRaw);
+    const tables = this._extractTables(sanitizedRaw);
+    const links = this._extractLinks(sanitizedRaw, url);
+    const htmlVisibleText = this._extractVisibleText(sanitizedRaw);
+    const accessibilityTree = this._buildHtmlA11y(sanitizedRaw);
 
-    // Sanitize visible text and tables
-    const sanitizedText = contentSanitizer.scanForPromptInjection(visibleText, {
-      source: "browser_visible_text",
-      identifier: url,
-    }).sanitizedText.slice(0, 50_000);
+    const normalizedRuntimeText = runtimeScan
+      ? runtimeScan.sanitizedText.replace(/\s+/g, " ").trim()
+      : "";
+    const chosenVisibleText =
+      normalizedRuntimeText.length > 0 &&
+      (normalizedRuntimeText.length >= htmlVisibleText.length * 0.5 ||
+        htmlVisibleText.length < 50)
+        ? normalizedRuntimeText
+        : htmlVisibleText;
 
     return {
       url,
       title: title.slice(0, 200),
-      visibleText: sanitizedText,
+      visibleText: chosenVisibleText.slice(0, 50_000),
       headings: headings.slice(0, 20),
       tables: tables.slice(0, 10),
       links: links.slice(0, 30),
       accessibilityTree: accessibilityTree.slice(0, 10_000),
       capturedAt,
       sanitized: true,
-      injectionDetected: injectionScan.hasInjectionAttempt,
+      injectionDetected: hasInjection,
     };
   }
 
@@ -217,7 +233,14 @@ export class BrowserDomExtractor {
   }
 
   private _stripTags(str: string): string {
-    return str.replace(/<[^>]+>/g, " ");
+    return str
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
   }
 }
 

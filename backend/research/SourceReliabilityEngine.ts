@@ -30,11 +30,14 @@ interface ScoringInput {
   sourceType: SourceType;
   contentLength: number;
   publishedAt?: string;
+  lastUpdatedAt?: string;
+  author?: string;
   projectVersion?: string;
   sourceVersion?: string;
   corroborationCount?: number;
   independence?: number;
   relevance?: number;
+  evidenceQuality?: number;
   isDuplicateOrSyndicated?: boolean;
   canonicalUrl?: string;
   queryKeywords?: string[];
@@ -48,7 +51,7 @@ export class SourceReliabilityEngine {
   public score(input: ScoringInput): SourceReliabilityScore {
     const sourceAuthority = SOURCE_AUTHORITY_MAP[input.sourceType] ?? 0.20;
 
-    const recency = this._scoreRecency(input.publishedAt);
+    const recency = this._scoreRecency(input.lastUpdatedAt || input.publishedAt);
 
     const specificity = this._scoreSpecificity(input.contentLength);
 
@@ -69,6 +72,12 @@ export class SourceReliabilityEngine {
 
     // Topical relevance
     const relevance = input.relevance ?? this._scoreRelevance(input.content || "", input.queryKeywords || []);
+
+    // Evidence quality: directness + specificity + attribution cues
+    const authorBonus = input.author ? 0.05 : 0;
+    const evidenceQuality =
+      input.evidenceQuality ??
+      Math.min(1.0, (directEvidence ? 0.45 : 0.2) + specificity * 0.35 + (relevance ?? 0.5) * 0.15 + authorBonus);
 
     // Composite: weighted average with independence factor
     let composite =
@@ -95,9 +104,12 @@ export class SourceReliabilityEngine {
       composite: Math.min(1.0, composite),
       independence,
       relevance,
+      evidenceQuality,
       isDuplicateOrSyndicated,
       canonicalUrl: input.canonicalUrl,
       publishedAt: input.publishedAt,
+      ...(input.lastUpdatedAt ? { lastUpdatedAt: input.lastUpdatedAt } : {}),
+      ...(input.author ? { author: input.author } : {}),
     };
   }
 

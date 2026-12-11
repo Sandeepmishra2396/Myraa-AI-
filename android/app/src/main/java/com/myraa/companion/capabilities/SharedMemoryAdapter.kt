@@ -14,8 +14,8 @@ import java.util.UUID
  * - Handles 'get', 'create', 'update', 'delete', 'search', 'sync' capability requests.
  * - Enqueues mutations to SharedMemoryQueue when offline for deterministic batch sync.
  */
-class SharedMemoryAdapter(
-    private val context: Context,
+class SharedMemoryAdapter @JvmOverloads constructor(
+    private val context: Context? = null,
     private val memoryQueue: SharedMemoryQueue = SharedMemoryQueue()
 ) {
     companion object {
@@ -79,8 +79,14 @@ class SharedMemoryAdapter(
 
                 "get", "recall" -> {
                     val id = args.optString("id", "")
+                    val projectId = args.optString("projectId", "").trim()
+                    val knowledgeType = args.optString("knowledgeType", "").trim()
                     synchronized(_cachedMemories) {
-                        val activeList = _cachedMemories.filter { it.isActiveCanonical() }
+                        val activeList = _cachedMemories.filter { mem ->
+                            mem.isActiveCanonical() &&
+                                (knowledgeType.isBlank() || mem.knowledgeType == knowledgeType) &&
+                                matchesProjectScope(mem, projectId)
+                        }
                         if (id.isNotBlank()) {
                             val match = activeList.find { it.id == id }
                             if (match != null) {
@@ -99,14 +105,18 @@ class SharedMemoryAdapter(
                 "search" -> {
                     val query = args.optString("query", "").lowercase()
                     val category = args.optString("category", "").lowercase()
+                    val projectId = args.optString("projectId", "").trim()
+                    val knowledgeType = args.optString("knowledgeType", "").trim()
 
                     synchronized(_cachedMemories) {
                         val filtered = _cachedMemories
                             .filter { it.isActiveCanonical() }
                             .filter { mem ->
                                 val matchesCat = category.isBlank() || mem.category.lowercase() == category
+                                val matchesType = knowledgeType.isBlank() || mem.knowledgeType == knowledgeType
+                                val matchesProject = matchesProjectScope(mem, projectId)
                                 val matchesQ = query.isBlank() || mem.text.lowercase().contains(query) || (mem.key?.lowercase()?.contains(query) == true)
-                                matchesCat && matchesQ
+                                matchesCat && matchesType && matchesProject && matchesQ
                             }
                         AndroidCapabilityResult.success(
                             SharedMemoryResult(true, "search", memories = filtered).toJsonObject()
@@ -117,6 +127,11 @@ class SharedMemoryAdapter(
                 "create", "remember" -> {
                     val category = args.optString("category", "fact")
                     val rawText = args.optString("text", "")
+                    val projectId = args.optString("projectId", "").trim().takeIf { it.isNotBlank() }
+                    val requestedKnowledgeType = args.optString("knowledgeType", "").trim()
+                    if (requestedKnowledgeType == "research_knowledge") {
+                        return AndroidCapabilityResult.failure("RESEARCH_KNOWLEDGE_SERVER_ONLY: Clients cannot directly fabricate research_knowledge without server verification and human approval.")
+                    }
                     if (rawText.isBlank()) {
                         return AndroidCapabilityResult.failure("MISSING_REQUIRED_FIELDS: Memory text cannot be blank.")
                     }
@@ -134,7 +149,8 @@ class SharedMemoryAdapter(
                         key = if (args.has("key")) args.getString("key") else null,
                         importance = args.optString("importance", "medium"),
                         confidence = args.optString("confidence", "medium"),
-                        timestamp = timestamp
+                        timestamp = timestamp,
+                        projectId = projectId
                     )
 
                     memoryQueue.enqueue(op)
@@ -155,7 +171,9 @@ class SharedMemoryAdapter(
                         createdAt = timestamp,
                         updatedAt = timestamp,
                         clientMutationId = mutationId,
-                        status = "pending_approval"
+                        status = "pending_approval",
+                        projectId = projectId,
+                        memoryScope = if (projectId != null) "project" else "global"
                     )
 
                     synchronized(_pendingProposals) {
@@ -262,6 +280,21 @@ class SharedMemoryAdapter(
         } catch (e: Exception) {
             Log.e(TAG, "Error executing shared memory action: $action", e)
             AndroidCapabilityResult.failure("EXECUTION_ERROR: ${e.message}")
+        }
+    }
+
+    private fun matchesProjectScope(mem: SharedMemoryItem, requestedProjectId: String): Boolean {
+        val memProj = mem.projectId?.trim() ?: ""
+        return if (requestedProjectId.isNotBlank()) {
+            if (memProj.isNotEmpty()) {
+                memProj == requestedProjectId
+            } else {
+                // Project-scoped items without projectId never match an explicit project query
+                mem.memoryScope != "project"
+            }
+        } else {
+            // Without an explicit project context, keep project-scoped research_knowledge isolated
+            !(mem.knowledgeType == "research_knowledge" && mem.memoryScope == "project" && memProj.isNotEmpty())
         }
     }
 }

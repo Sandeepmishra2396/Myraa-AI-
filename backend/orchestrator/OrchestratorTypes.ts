@@ -292,6 +292,17 @@ export interface CodeInspectionReport {
   functionsAndClasses: string[];
   diagnostics: CodeInspectionDiagnostic[];
   summary: string;
+  exports?: string[];
+  dependencies?: string[];
+  symbols?: Array<{
+    name: string;
+    kind: string;
+    line: number;
+    endLine: number;
+    exported: boolean;
+    parentName?: string;
+  }>;
+  parseError?: string;
 }
 
 export interface CodeComparisonReport {

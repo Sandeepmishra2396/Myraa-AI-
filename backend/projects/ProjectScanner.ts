@@ -102,12 +102,20 @@ export class ProjectScanner {
       extensionCounts: {},
     };
 
-    async function walk(currentDir: string, depth: number) {
-      if (depth > maxDepth || result.totalFiles >= maxFiles) {
-        if (result.totalFiles >= maxFiles) {
-          result.truncated = true;
-        }
-        return;
+    // Breadth-first traversal ensures root files and all top-level layers
+    // are discovered before deep subtrees can exhaust maxFiles.
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 1 }];
+    let head = 0;
+
+    while (head < queue.length) {
+      if (result.totalFiles >= maxFiles) {
+        result.truncated = true;
+        break;
+      }
+
+      const { dir: currentDir, depth } = queue[head++];
+      if (depth > maxDepth) {
+        continue;
       }
 
       assertWithinWorkspace(currentDir, root);
@@ -117,8 +125,10 @@ export class ProjectScanner {
         entries = await fs.readdir(currentDir, { withFileTypes: true });
       } catch (err) {
         // Skip unreadable directories
-        return;
+        continue;
       }
+
+      entries.sort((a, b) => a.name.localeCompare(b.name));
 
       for (const entry of entries) {
         if (result.totalFiles >= maxFiles) {
@@ -136,7 +146,9 @@ export class ProjectScanner {
           }
           result.totalDirectories++;
           result.directories.push(relPath);
-          await walk(fullPath, depth + 1);
+          if (depth + 1 <= maxDepth) {
+            queue.push({ dir: fullPath, depth: depth + 1 });
+          }
         } else if (entry.isFile()) {
           const ext = path.extname(name).toLowerCase();
           result.totalFiles++;
@@ -146,7 +158,6 @@ export class ProjectScanner {
       }
     }
 
-    await walk(root, 1);
     return result;
   }
 }

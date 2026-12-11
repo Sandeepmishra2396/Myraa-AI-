@@ -10,11 +10,36 @@
  */
 
 import type {
+  ResearchDepth,
   ResearchQueryPlan,
+  ResearchScope,
+  ResearchSubtask,
   QueryRefinementStep,
   RefinedQueryPlan,
 } from "./AdvancedResearchTypes.ts";
 import { multiAgentContextManager } from "../multiagent/MultiAgentContextManager.ts";
+
+export interface ResearchPlanOptions {
+  depth?: ResearchDepth;
+  scope?: ResearchScope;
+  maxSources?: number;
+  allowedDomains?: string[];
+  maxSubtasks?: number;
+  requireOfficial?: boolean;
+}
+
+const OFFICIAL_FALLBACK_DOMAINS = [
+  "ai.google.dev",
+  "developers.google.com",
+  "developer.mozilla.org",
+  "github.com",
+];
+
+const DEPTH_DEFAULTS: Record<ResearchDepth, { maxSources: number; maxSubtasks: number }> = {
+  quick: { maxSources: 3, maxSubtasks: 2 },
+  standard: { maxSources: 5, maxSubtasks: 4 },
+  deep: { maxSources: 8, maxSubtasks: 6 },
+};
 
 // ---------------------------------------------------------------------------
 // Domain-specific query templates
@@ -66,27 +91,59 @@ const QUERY_TEMPLATES: QueryTemplate[] = [
 
 export class ResearchQueryPlanner {
   /**
-   * Decompose a user question into a structured, multi-angle query plan.
+   * Decompose a user question into a structured, multi-angle query plan with
+   * configurable depth, scope, domain boundaries, and structured subtasks.
    * Sanitizes input before any processing to prevent injection.
    */
-  public plan(rawQuestion: string): ResearchQueryPlan {
+  public plan(rawQuestion: string, opts?: ResearchPlanOptions): ResearchQueryPlan {
     const sanitized = multiAgentContextManager.sanitizeUntrustedInput(rawQuestion);
     const lower = sanitized.toLowerCase();
 
     const template = this._matchTemplate(lower);
 
+    const depth: ResearchDepth =
+      opts?.depth === "quick" || opts?.depth === "deep" ? opts.depth : "standard";
+    const depthConfig = DEPTH_DEFAULTS[depth];
+    const scope: ResearchScope =
+      opts?.requireOfficial || opts?.scope === "official_only"
+        ? "official_only"
+        : opts?.scope === "workspace_plus_web"
+          ? "workspace_plus_web"
+          : "web_and_docs";
+
+    const maxSources = Math.min(
+      10,
+      Math.max(1, typeof opts?.maxSources === "number" ? Math.floor(opts.maxSources) : depthConfig.maxSources),
+    );
+    const maxSubtasks = Math.min(
+      6,
+      Math.max(1, typeof opts?.maxSubtasks === "number" ? Math.floor(opts.maxSubtasks) : depthConfig.maxSubtasks),
+    );
+
+    const normalizedAllowedDomains = (opts?.allowedDomains || [])
+      .map((d) => String(d || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0])
+      .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(d));
+
     const primaryQuery = sanitized;
 
-    const secondaryQueries: string[] = [
+    const allSecondaryQueries: string[] = [
       `${sanitized} example`,
       `${sanitized} best practices`,
       `how to ${sanitized}`,
       `${sanitized} tutorial`,
     ];
+    const secondaryQueries =
+      depth === "quick"
+        ? allSecondaryQueries.slice(0, 1)
+        : depth === "standard"
+          ? allSecondaryQueries.slice(0, 2)
+          : allSecondaryQueries;
 
     const officialDocQuery = template
       ? `site:${template.officialDomain} ${sanitized}`
-      : `${sanitized} official documentation`;
+      : normalizedAllowedDomains.length > 0
+        ? `site:${normalizedAllowedDomains[0]} ${sanitized}`
+        : `${sanitized} official documentation`;
 
     const versionSpecificQuery = template
       ? `${sanitized} ${template.versionKeywords[0]}`
@@ -98,20 +155,72 @@ export class ResearchQueryPlanner {
 
     const implementationQuery = `${sanitized} implementation code example typescript`;
 
-    const searchDomains: string[] = [
-      "ai.google.dev",
-      "developers.google.com",
-      "github.com",
-      "stackoverflow.com",
-      "developer.mozilla.org",
-    ];
+    let searchDomains: string[] =
+      scope === "official_only"
+        ? [...OFFICIAL_FALLBACK_DOMAINS]
+        : [...OFFICIAL_FALLBACK_DOMAINS, "stackoverflow.com"];
+
     if (template) {
       searchDomains.unshift(template.officialDomain);
     }
+    if (normalizedAllowedDomains.length > 0) {
+      searchDomains = [...normalizedAllowedDomains];
+    }
+    searchDomains = [...new Set(searchDomains)];
 
     const wordCount = sanitized.split(/\s+/).length;
     const estimatedComplexity: ResearchQueryPlan["estimatedComplexity"] =
       wordCount <= 5 ? "SIMPLE" : wordCount <= 15 ? "MODERATE" : "COMPLEX";
+
+    const decomposedParts = this.decompose(sanitized);
+    const researchGoals: string[] = [
+      `Establish verified facts for: ${sanitized.slice(0, 120)}`,
+    ];
+    if (decomposedParts.length > 1) {
+      for (const part of decomposedParts.slice(0, 3)) {
+        researchGoals.push(`Evaluate sub-topic: ${part.slice(0, 100)}`);
+      }
+    }
+    if (scope === "official_only") {
+      researchGoals.push("Restrict evidence to official/primary documentation sources");
+    } else if (depth !== "quick") {
+      researchGoals.push("Cross-check official documentation against known issues and compatibility notes");
+    }
+
+    const candidateSubtasks: ResearchSubtask[] = [
+      {
+        id: "subtask-official",
+        goal: "Verify primary and official documentation",
+        query: officialDocQuery,
+        angle: "OFFICIAL_DOCS",
+      },
+      {
+        id: "subtask-primary",
+        goal: decomposedParts[0] ? `Investigate ${decomposedParts[0].slice(0, 80)}` : "Gather primary technical evidence",
+        query: primaryQuery,
+        angle: "PRIMARY",
+      },
+      {
+        id: "subtask-version",
+        goal: "Check version constraints, deprecations, and release dates",
+        query: versionSpecificQuery,
+        angle: "VERSION_COMPATIBILITY",
+      },
+      {
+        id: "subtask-issues",
+        goal: "Identify known issues, limitations, or contradictions",
+        query: knownIssueQuery,
+        angle: "KNOWN_ISSUES",
+      },
+      ...decomposedParts.slice(1, 3).map((part, idx) => ({
+        id: `subtask-compare-${idx + 1}`,
+        goal: `Investigate comparison aspect: ${part.slice(0, 80)}`,
+        query: part,
+        angle: "COMPARISON" as const,
+      })),
+    ];
+
+    const subtasks = candidateSubtasks.slice(0, maxSubtasks);
 
     return {
       originalQuestion: sanitized,
@@ -121,8 +230,14 @@ export class ResearchQueryPlanner {
       versionSpecificQuery,
       knownIssueQuery,
       implementationQuery,
-      searchDomains: [...new Set(searchDomains)],
+      searchDomains,
       estimatedComplexity,
+      depth,
+      scope,
+      maxSources,
+      ...(normalizedAllowedDomains.length > 0 ? { allowedDomains: normalizedAllowedDomains } : {}),
+      researchGoals,
+      subtasks,
     };
   }
 

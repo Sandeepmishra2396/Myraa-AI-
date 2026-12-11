@@ -126,6 +126,14 @@ export const MALICIOUS_SHELL_PATTERNS = [
   /\btype\s+.*\.env\b/i,
   /\bcat\s+.*\.env\b/i,
   /\b(passwords?|secret|token|credential)\.txt\b/i,
+  /;/,
+  /&&/,
+  /\|\|/,
+  /\|/,
+  /`/,
+  /\$\(/,
+  /[\r\n\0]/,
+  /&/,
 ];
 
 // Sensitive filenames/paths protected from inspection/modification

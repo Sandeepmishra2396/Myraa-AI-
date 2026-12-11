@@ -73,7 +73,13 @@ export class TaskPlanner {
    */
   buildPlan(
     goal: Goal,
-    options?: { deviceId?: string; preferredLanguage?: string; projectId?: string },
+    options?: {
+      deviceId?: string;
+      preferredLanguage?: string;
+      projectId?: string;
+      proposedPatch?: string;
+      workspaceRoot?: string;
+    },
   ): TaskPlan {
     const planId = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -174,9 +180,9 @@ export class TaskPlanner {
       lastBeforeModify = checkpointStep;
 
       // ── Phase 5: Modify ─────────────────────────────────────────────────
-      // Determine the appropriate write tool based on goal category
+      // Route coding/file edits through unified diff + ChangeSet lifecycle (no placeholder overwrites)
       const writeTool = this._selectWriteTool(goal);
-      const writeArgs = this._buildWriteArgs(goal);
+      const writeArgs = this._buildWriteArgs(goal, options);
       const modifyStep = makeStep(
         "modify",
         `Execute modification: ${this._modifyDescription(goal)}`,
@@ -280,22 +286,39 @@ export class TaskPlanner {
 
   private _selectWriteTool(goal: Goal): string {
     switch (goal.category) {
-      case "documentation": return "writeCodeFile";
-      case "feature":       return "writeCodeFile";
-      case "bugfix":        return "writeCodeFile";
-      case "refactor":      return "writeCodeFile";
-      case "testing":       return "writeCodeFile";
+      case "documentation": return "modifyFile";
+      case "feature":       return "modifyFile";
+      case "bugfix":        return "modifyFile";
+      case "refactor":      return "modifyFile";
+      case "testing":       return "modifyFile";
       case "build":         return "runPythonScript";
-      default:              return "writeCodeFile";
+      default:              return "modifyFile";
     }
   }
 
-  private _buildWriteArgs(goal: Goal): Record<string, unknown> {
-    const targetFile = goal.scope.targetFiles[0] ?? "output.md";
+  private _buildWriteArgs(
+    goal: Goal,
+    options?: { proposedPatch?: string; workspaceRoot?: string },
+  ): Record<string, unknown> {
+    if (goal.category === "build") {
+      return {
+        scriptPath: goal.scope.targetFiles[0] ?? "build.py",
+        objective: goal.objective,
+        workflowMode: "build_verification",
+      };
+    }
+
+    const targetFiles = goal.scope.targetFiles.length > 0 ? [...goal.scope.targetFiles] : ["output.md"];
+    const primaryFile = targetFiles[0];
     return {
-      path: targetFile,
-      content: `<!-- Myraa will generate and write content here based on research and inspection results. -->`,
-      language: this._detectLanguage(targetFile),
+      path: primaryFile,
+      files: targetFiles,
+      ...(options?.proposedPatch ? { patch: options.proposedPatch } : {}),
+      ...(options?.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
+      objective: goal.objective,
+      category: goal.category,
+      language: this._detectLanguage(primaryFile),
+      workflowMode: "unified_diff_changeset",
     };
   }
 

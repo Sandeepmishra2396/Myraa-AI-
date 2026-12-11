@@ -35,6 +35,8 @@ export class CitationManager {
       sourceType: claim.sourceType,
       relevantSection: this._extractSection(claim.evidence),
       publishedAt: claim.publishedAt,
+      ...(claim.lastUpdatedAt ? { lastUpdatedAt: claim.lastUpdatedAt } : {}),
+      ...(claim.author ? { author: claim.author } : {}),
       reliability: claim.reliability.composite,
     };
 

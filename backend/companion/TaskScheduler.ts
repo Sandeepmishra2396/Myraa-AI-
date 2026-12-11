@@ -26,6 +26,9 @@ import { deploymentMonitor } from "./DeploymentMonitor.ts";
 import { MODIFYING_TOOLS } from "../planner/PlannerTypes.ts";
 import { checkpointManager } from "../planner/CheckpointManager.ts";
 import { notificationManager } from "./NotificationManager.ts";
+import { researchMemoryBridge } from "../research/ResearchMemoryBridge.ts";
+import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
+import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 
 export type TaskRunnerFn = (task: BackgroundTask) => Promise<unknown>;
 
@@ -33,6 +36,7 @@ export class TaskScheduler {
   private _timers = new Map<string, NodeJS.Timeout>();
   private _activeLocks = new Set<string>(); // per-task concurrency lock
   private _runners = new Map<TaskType, TaskRunnerFn>();
+  private _runtimeParams = new Map<string, Record<string, unknown>>();
 
   constructor() {
     this._registerDefaultRunners();
@@ -59,6 +63,32 @@ export class TaskScheduler {
 
     this._runners.set("event_waiter", async (task) => {
       return { status: "waiting_for_event", eventName: task.params?.eventName };
+    });
+
+    this._runners.set("research_freshness_monitor", async (task) => {
+      if (emergencyStopCoordinator.isActive() || securityPolicyEngine.getMode() === "LOCKDOWN") {
+        return {
+          status: "blocked_by_security",
+          readOnly: true,
+          proposedCount: 0,
+        };
+      }
+      const p = {
+        ...((task.params || {}) as Record<string, any>),
+        ...(this._runtimeParams.get(task.id) || {}),
+      };
+      return researchMemoryBridge.proposeReverificationSweep({
+        ownerId: typeof p.ownerId === "string" ? p.ownerId : undefined,
+        actorRole: typeof p.actorRole === "string" ? p.actorRole : "standard",
+        projectId: typeof p.projectId === "string" ? p.projectId : undefined,
+        sessionId: typeof p.sessionId === "string" ? p.sessionId : undefined,
+        isStepUpAuthenticated: Boolean(p.isStepUpAuthenticated),
+        performLiveCheck: Boolean(p.performLiveCheck),
+        maxProposals: typeof p.maxProposals === "number" ? p.maxProposals : undefined,
+        reverifyFn: typeof p.reverifyFn === "function" ? p.reverifyFn : undefined,
+        memoryManagerOverride: p.memoryManagerOverride,
+        gateOverride: p.gateOverride,
+      });
     });
   }
 
@@ -90,13 +120,28 @@ export class TaskScheduler {
       timeoutMs: opts.timeoutMs,
     };
 
+    const taskId = opts.id || crypto.randomUUID();
+    const rawParams = opts.params || {};
+    const serializableParams: Record<string, unknown> = {};
+    const runtimeHooks: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawParams)) {
+      if (typeof v === "function" || k.endsWith("Override")) {
+        runtimeHooks[k] = v;
+      } else {
+        serializableParams[k] = v;
+      }
+    }
+    if (Object.keys(runtimeHooks).length > 0) {
+      this._runtimeParams.set(taskId, runtimeHooks);
+    }
+
     const task: BackgroundTask = {
-      id: opts.id || crypto.randomUUID(),
+      id: taskId,
       name: opts.name,
       type: opts.type,
       schedule,
       status: "scheduled",
-      params: opts.params || {},
+      params: serializableParams,
       isReadOnly: true, // Strict invariant: background tasks are read-only
       iterationCount: 0,
       createdAt: now,
@@ -328,6 +373,12 @@ export class TaskScheduler {
     return { ok: true, result: { executed: toolName, args } };
   }
 
+  /** Trigger one immediate tick for an active/scheduled task (uses the same concurrency lock & runner). */
+  async triggerTask(taskId: string): Promise<BackgroundTask | undefined> {
+    await this._executeTick(taskId);
+    return companionStore.getTask(taskId);
+  }
+
   /** Stop all active timers for clean server shutdown. */
   stopAll(): void {
     for (const [id, timer] of this._timers.entries()) {
@@ -335,6 +386,7 @@ export class TaskScheduler {
     }
     this._timers.clear();
     this._activeLocks.clear();
+    this._runtimeParams.clear();
   }
 }
 

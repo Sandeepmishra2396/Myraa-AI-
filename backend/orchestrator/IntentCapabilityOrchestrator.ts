@@ -13,6 +13,7 @@
  */
 
 import fs from "fs";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { actionContextManager } from "./ActionContext.ts";
@@ -33,6 +34,14 @@ import {
   productionUxController,
 } from "../device/index.ts";
 import { contentSanitizer } from "../security/ContentSanitizer.ts";
+import {
+  isPathWithinSafeRoots,
+  isPathWithinWorkspace,
+} from "../security/PermissionManager.ts";
+import {
+  isProtectedSecretPath,
+  projectAstIndexer,
+} from "../projects/ProjectAstIndexer.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { securityRiskEngine } from "../security/SecurityRiskEngine.ts";
 import { toolExecutionFirewall } from "../security/ToolExecutionFirewall.ts";
@@ -923,103 +932,31 @@ export class IntentCapabilityOrchestrator {
   // ---------------------------------------------------------------------------
 
   /**
-   * Analyze a code file on disk for structure, imports, symbols, and diagnostics.
+   * Analyze a code file on disk for structure, imports, symbols, exports,
+   * resolved workspace dependencies, and AST diagnostics.
    */
-  inspectCodeFile(filePath: string): CodeInspectionReport {
-    const absPath = path.isAbsolute(filePath)
-      ? filePath
-      : path.resolve(WORKSPACE, filePath);
-
-    if (!fs.existsSync(absPath)) {
-      return {
-        filePath,
-        exists: false,
-        language: path.extname(filePath).slice(1) || "unknown",
-        lineCount: 0,
-        imports: [],
-        functionsAndClasses: [],
-        diagnostics: [
-          {
-            severity: "error",
-            category: "syntax",
-            message: `FILE_NOT_FOUND: '${filePath}' does not exist in workspace.`,
-          },
-        ],
-        summary: `File '${filePath}' was not found on disk.`,
-      };
+  inspectCodeFile(filePath: string, workspaceRoot?: string): CodeInspectionReport {
+    let report: CodeInspectionReport;
+    if (workspaceRoot) {
+      report = projectAstIndexer.inspectFile(workspaceRoot, filePath);
+    } else if (path.isAbsolute(filePath) && !isPathWithinWorkspace(filePath, WORKSPACE)) {
+      if (
+        !isProtectedSecretPath(filePath) &&
+        (isPathWithinSafeRoots(filePath, WORKSPACE) ||
+          isPathWithinWorkspace(filePath, os.tmpdir()))
+      ) {
+        report = projectAstIndexer.inspectFile(path.dirname(filePath), path.basename(filePath));
+      } else {
+        report = projectAstIndexer.inspectFile(WORKSPACE, filePath);
+      }
+    } else {
+      report = projectAstIndexer.inspectFile(WORKSPACE, filePath);
     }
 
-    const content = fs.readFileSync(absPath, "utf-8");
-    const lines = content.split(/\r?\n/);
-    const ext = path.extname(filePath).slice(1).toLowerCase() || "ts";
-
-    const imports: string[] = [];
-    const functionsAndClasses: string[] = [];
-    const diagnostics: CodeInspectionDiagnostic[] = [];
-
-    lines.forEach((line, idx) => {
-      const lineNum = idx + 1;
-      const trimmed = line.trim();
-
-      // Extract imports
-      if (/^(import\s+.+|from\s+['"].+['"]\s+import\s+.+)/.test(trimmed)) {
-        imports.push(trimmed);
-      }
-
-      // Extract functions/classes/exports
-      const fnMatch =
-        trimmed.match(/(?:export\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_]+)/) ||
-        trimmed.match(/(?:export\s+)?class\s+([a-zA-Z0-9_]+)/) ||
-        trimmed.match(/(?:export\s+)?const\s+([a-zA-Z0-9_]+)\s*=\s*(?:async\s*)?\(/) ||
-        trimmed.match(/^def\s+([a-zA-Z0-9_]+)\s*\(/);
-      if (fnMatch?.[1]) {
-        functionsAndClasses.push(fnMatch[1]);
-      }
-
-      // Detect code quality / security / type issues
-      if (/\b:\s*any\b/.test(trimmed)) {
-        diagnostics.push({
-          line: lineNum,
-          severity: "warning",
-          category: "type",
-          message: `Line ${lineNum}: Explicit 'any' type weakens TypeScript type safety.`,
-        });
-      }
-      if (/\beval\s*\(/.test(trimmed)) {
-        diagnostics.push({
-          line: lineNum,
-          severity: "error",
-          category: "security",
-          message: `Line ${lineNum}: Dangerous use of 'eval()' detected.`,
-        });
-      }
-      if (/catch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(trimmed)) {
-        diagnostics.push({
-          line: lineNum,
-          severity: "warning",
-          category: "maintainability",
-          message: `Line ${lineNum}: Empty catch block swallows runtime errors silently.`,
-        });
-      }
-      if (/var\s+[a-zA-Z0-9_]+\s*=/.test(trimmed)) {
-        diagnostics.push({
-          line: lineNum,
-          severity: "info",
-          category: "maintainability",
-          message: `Line ${lineNum}: Legacy 'var' declaration; prefer 'const' or 'let'.`,
-        });
-      }
-    });
-
+    const extLang = path.extname(filePath).slice(1).toLowerCase();
     return {
-      filePath,
-      exists: true,
-      language: ext,
-      lineCount: lines.length,
-      imports,
-      functionsAndClasses,
-      diagnostics,
-      summary: `Analyzed '${filePath}' (${lines.length} lines, ${imports.length} imports, ${functionsAndClasses.length} symbols, ${diagnostics.length} diagnostics).`,
+      ...report,
+      language: extLang || report.language,
     };
   }
 

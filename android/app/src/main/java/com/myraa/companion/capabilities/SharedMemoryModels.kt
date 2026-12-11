@@ -31,14 +31,30 @@ data class SharedMemoryItem(
     val lastSyncedAt: String? = null,
     val clientMutationId: String? = null,
     val status: String = "active",
-    val requestId: String? = null
+    val requestId: String? = null,
+    val knowledgeType: String? = null,
+    val projectId: String? = null,
+    val memoryScope: String? = null,
+    val verificationStatus: String? = null,
+    val sourceUrl: String? = null,
+    val publishedAt: String? = null
 ) {
-    fun isActiveCanonical(): Boolean =
-        status != "pending_approval" &&
-            status != "rejected" &&
-            status != "cancelled" &&
-            status != "expired" &&
-            status != "archived"
+    fun isActiveCanonical(): Boolean {
+        if (
+            status == "pending_approval" ||
+            status == "rejected" ||
+            status == "cancelled" ||
+            status == "expired" ||
+            status == "archived"
+        ) {
+            return false
+        }
+        // Research knowledge is only active/retrievable on companion when approved/verified
+        if (knowledgeType == "research_knowledge" && verificationStatus == "unverified") {
+            return false
+        }
+        return true
+    }
 
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -57,10 +73,29 @@ data class SharedMemoryItem(
         if (clientMutationId != null) put("clientMutationId", clientMutationId)
         put("status", status)
         if (requestId != null) put("requestId", requestId)
+        if (knowledgeType != null) put("knowledgeType", knowledgeType)
+        if (projectId != null) put("projectId", projectId)
+        if (memoryScope != null) put("memoryScope", memoryScope)
+        if (verificationStatus != null) put("verificationStatus", verificationStatus)
+        if (sourceUrl != null) put("sourceUrl", sourceUrl)
+        if (publishedAt != null) put("publishedAt", publishedAt)
     }
 
     companion object {
         fun fromJson(json: JSONObject): SharedMemoryItem {
+            val provenance = json.optJSONObject("sourceProvenance")
+            val attrs = json.optJSONObject("structuredAttributes")
+            val resolvedSourceUrl = when {
+                json.has("sourceUrl") && !json.isNull("sourceUrl") -> json.getString("sourceUrl")
+                attrs != null && attrs.has("canonicalUrl") && !attrs.isNull("canonicalUrl") -> attrs.getString("canonicalUrl")
+                provenance != null && provenance.has("reference") && !provenance.isNull("reference") -> provenance.getString("reference")
+                else -> null
+            }
+            val resolvedPublishedAt = when {
+                json.has("publishedAt") && !json.isNull("publishedAt") -> json.getString("publishedAt")
+                attrs != null && attrs.has("publishedAt") && !attrs.isNull("publishedAt") -> attrs.getString("publishedAt")
+                else -> null
+            }
             return SharedMemoryItem(
                 id = json.optString("id", ""),
                 category = json.optString("category", "fact"),
@@ -77,7 +112,13 @@ data class SharedMemoryItem(
                 lastSyncedAt = if (json.has("lastSyncedAt") && !json.isNull("lastSyncedAt")) json.getString("lastSyncedAt") else null,
                 clientMutationId = if (json.has("clientMutationId") && !json.isNull("clientMutationId")) json.getString("clientMutationId") else null,
                 status = json.optString("status", "active"),
-                requestId = if (json.has("requestId") && !json.isNull("requestId")) json.getString("requestId") else null
+                requestId = if (json.has("requestId") && !json.isNull("requestId")) json.getString("requestId") else null,
+                knowledgeType = if (json.has("knowledgeType") && !json.isNull("knowledgeType")) json.getString("knowledgeType") else null,
+                projectId = if (json.has("projectId") && !json.isNull("projectId")) json.getString("projectId") else null,
+                memoryScope = if (json.has("memoryScope") && !json.isNull("memoryScope")) json.getString("memoryScope") else null,
+                verificationStatus = if (json.has("verificationStatus") && !json.isNull("verificationStatus")) json.getString("verificationStatus") else null,
+                sourceUrl = resolvedSourceUrl,
+                publishedAt = resolvedPublishedAt
             )
         }
     }
@@ -94,7 +135,9 @@ data class MemorySyncOperation(
     val confidence: String? = null,
     val source: String? = null,
     val timestamp: String,
-    val clientVersion: Int? = null
+    val clientVersion: Int? = null,
+    val projectId: String? = null,
+    val knowledgeType: String? = null
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("clientMutationId", clientMutationId)
@@ -110,6 +153,8 @@ data class MemorySyncOperation(
         if (importance != null) dataObj.put("importance", importance)
         if (confidence != null) dataObj.put("confidence", confidence)
         if (source != null) dataObj.put("source", source)
+        if (projectId != null) dataObj.put("projectId", projectId)
+        if (knowledgeType != null) dataObj.put("knowledgeType", knowledgeType)
 
         if (dataObj.length() > 0) {
             put("data", dataObj)
@@ -130,7 +175,9 @@ data class MemorySyncOperation(
                 confidence = dataObj?.optString("confidence"),
                 source = dataObj?.optString("source"),
                 timestamp = json.optString("timestamp", ""),
-                clientVersion = if (json.has("clientVersion") && !json.isNull("clientVersion")) json.getInt("clientVersion") else null
+                clientVersion = if (json.has("clientVersion") && !json.isNull("clientVersion")) json.getInt("clientVersion") else null,
+                projectId = dataObj?.optString("projectId"),
+                knowledgeType = dataObj?.optString("knowledgeType")
             )
         }
     }

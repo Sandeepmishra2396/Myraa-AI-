@@ -14,7 +14,11 @@ import { emergencyStopCoordinator } from "../../remote/EmergencyStopCoordinator.
 import { securityPolicyEngine } from "../../security/SecurityPolicyEngine.ts";
 import { researchSecurityGate } from "../ResearchSecurityGate.ts";
 import { sourceFetcher } from "../SourceFetcher.ts";
-import { callDesktopAgent } from "../../tasks/TaskManager.ts";
+import {
+  callDesktopAgent,
+  extractDesktopBrowserDom,
+  type DesktopBrowserDomSnapshot,
+} from "../../tasks/TaskManager.ts";
 import { browserDomExtractor } from "./BrowserDomExtractor.ts";
 import { browserTabManager } from "./BrowserTabManager.ts";
 import { browserElementTargeter } from "./BrowserElementTargeter.ts";
@@ -163,51 +167,76 @@ export class BrowserActionExecutor {
       return originCheck;
     }
 
-    // Try desktop agent Playwright
-    let agentRes = await callDesktopAgent("desktopBrowserOpen", { url });
+    // Try desktop agent Playwright with live DOM capture
+    let agentRes = await callDesktopAgent("desktopBrowserOpen", { url, extractDom: true });
     if (!agentRes.ok) {
-      agentRes = await callDesktopAgent("desktopBrowserNavigate", { url });
+      agentRes = await callDesktopAgent("desktopBrowserNavigate", { url, extractDom: true });
+    }
+
+    const liveDom = this._extractDomFromAgentResult(agentRes);
+    const effectiveUrl = liveDom?.url && liveDom.url !== "about:blank" ? liveDom.url : url;
+    if (effectiveUrl !== url) {
+      const redirectCheck = await this._validateOriginAndSsrf(effectiveUrl, context.allowedOrigins, context.taskId);
+      if (!redirectCheck.ok) {
+        return redirectCheck;
+      }
     }
 
     // Update active tab in TabManager
     const activeTab = browserTabManager.getActiveTab();
     if (activeTab) {
-      browserTabManager.navigateTab(activeTab.tabId, url);
+      browserTabManager.navigateTab(activeTab.tabId, effectiveUrl, liveDom?.title || "Browser Navigation");
     } else {
-      browserTabManager.createTab(url, "Browser Navigation");
+      browserTabManager.createTab(effectiveUrl, liveDom?.title || "Browser Navigation");
     }
 
-    // Fetch and extract DOM representation
-    const page = await this._fetchAndExtractDom(url, "", context.signal);
-    if (activeTab && page) {
-      activeTab.extractedContent = page;
+    // Extract from Playwright DOM first, falling back to /browser/extract (when agent ran) or SourceFetcher
+    const page = await this._fetchAndExtractDom(effectiveUrl, liveDom?.title || "", context.signal, {
+      liveDom,
+      tryActivePlaywright: agentRes.ok && !liveDom,
+      allowedOrigins: context.allowedOrigins,
+      taskId: context.taskId,
+    });
+    const currentActiveTab = browserTabManager.getActiveTab();
+    if (currentActiveTab && page) {
+      currentActiveTab.extractedContent = page;
     }
 
     return {
       ok: true,
       extractedPage: page || undefined,
-      activeTab: browserTabManager.getActiveTab(),
-      evidenceSnippet: `Navigated to ${url}. Extracted ${page?.visibleText?.slice(0, 150) || "page content"}...`,
+      activeTab: currentActiveTab,
+      evidenceSnippet: `Navigated to ${effectiveUrl}. Extracted ${page?.visibleText?.slice(0, 150) || "page content"}...`,
     };
   }
 
   private async _handleSearch(
     step: BrowserTaskStep,
-    context: { currentUrl?: string; allowedOrigins: string[]; signal?: AbortSignal }
+    context: { currentUrl?: string; allowedOrigins: string[]; signal?: AbortSignal; taskId?: string }
   ): Promise<ActionResult> {
     const query = String(step.params?.query || step.target || "");
     const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
 
-    // Try desktop agent Playwright search
-    await callDesktopAgent("desktopBrowserSearch", { query });
+    // Try desktop agent Playwright search with live DOM snapshot
+    const agentRes = await callDesktopAgent("desktopBrowserSearch", { query, extractDom: true });
+    const liveDom = this._extractDomFromAgentResult(agentRes);
+    const effectiveUrl = liveDom?.url && liveDom.url !== "about:blank" ? liveDom.url : searchUrl;
 
     // Update active tab in TabManager
     const activeTab = browserTabManager.getActiveTab();
     if (activeTab) {
-      browserTabManager.navigateTab(activeTab.tabId, searchUrl, `Search: ${query}`);
+      browserTabManager.navigateTab(activeTab.tabId, effectiveUrl, liveDom?.title || `Search: ${query}`);
     }
 
-    const page = await this._fetchAndExtractDom(searchUrl, `Search: ${query}`, context.signal);
+    const page = await this._fetchAndExtractDom(effectiveUrl, liveDom?.title || `Search: ${query}`, context.signal, {
+      liveDom,
+      tryActivePlaywright: agentRes.ok && !liveDom,
+      allowedOrigins: context.allowedOrigins,
+      taskId: context.taskId,
+    });
+    if (activeTab && page) {
+      activeTab.extractedContent = page;
+    }
     return {
       ok: true,
       extractedPage: page || undefined,
@@ -218,8 +247,51 @@ export class BrowserActionExecutor {
 
   private async _handleExtract(
     step: BrowserTaskStep,
-    context: { currentUrl?: string; lastExtracted?: BrowserExtractedContent; signal?: AbortSignal }
+    context: {
+      currentUrl?: string;
+      allowedOrigins?: string[];
+      lastExtracted?: BrowserExtractedContent;
+      signal?: AbortSignal;
+      taskId?: string;
+    }
   ): Promise<ActionResult> {
+    const selector = typeof step.params?.selector === "string" ? step.params.selector : undefined;
+    const activeTab = browserTabManager.getActiveTab();
+    const targetUrl = context.currentUrl || activeTab?.url || step.target || "";
+
+    // 1. Prefer live Playwright DOM when active browser session responds
+    const liveRes = await extractDesktopBrowserDom(selector, context.signal);
+    if (liveRes.ok && liveRes.dom && (liveRes.dom.html || liveRes.dom.visibleText)) {
+      const domUrl = liveRes.dom.url && liveRes.dom.url !== "about:blank" ? liveRes.dom.url : targetUrl;
+      if (domUrl && domUrl !== "about:blank") {
+        const originCheck = await this._validateOriginAndSsrf(
+          domUrl,
+          context.allowedOrigins || [],
+          context.taskId
+        );
+        if (!originCheck.ok) {
+          return originCheck;
+        }
+      }
+      const rawDom = liveRes.dom.html || liveRes.dom.visibleText || "";
+      const extracted = browserDomExtractor.extract(
+        rawDom,
+        domUrl || "about:blank",
+        liveRes.dom.title || activeTab?.title || "",
+        liveRes.dom.visibleText
+      );
+      if (activeTab) {
+        activeTab.extractedContent = extracted;
+      }
+      return {
+        ok: true,
+        extractedPage: extracted,
+        activeTab: browserTabManager.getActiveTab(),
+        evidenceSnippet: `Extracted live Playwright DOM (${extracted.tables.length} tables, ${extracted.headings.length} headings, ${extracted.visibleText.length} bytes text).`,
+      };
+    }
+
+    // 2. Fall back to cached extracted page or SSRF-safe SourceFetcher HTTP fallback
     if (context.lastExtracted) {
       return {
         ok: true,
@@ -229,15 +301,16 @@ export class BrowserActionExecutor {
       };
     }
 
-    const activeTab = browserTabManager.getActiveTab();
-    const url = context.currentUrl || activeTab?.url || step.target;
-    if (url && url !== "about:blank") {
-      const page = await this._fetchAndExtractDom(url, "", context.signal);
+    if (targetUrl && targetUrl !== "about:blank") {
+      const page = await this._fetchAndExtractDom(targetUrl, "", context.signal);
+      if (activeTab && page) {
+        activeTab.extractedContent = page;
+      }
       return {
         ok: true,
         extractedPage: page || undefined,
         activeTab: browserTabManager.getActiveTab(),
-        evidenceSnippet: `Extracted structured page from ${url}.`,
+        evidenceSnippet: `Extracted structured page from ${targetUrl}.`,
       };
     }
 
@@ -257,9 +330,25 @@ export class BrowserActionExecutor {
         }
 
         const newTab = browserTabManager.createTab(targetUrl, String(step.params?.title || "New Tab"));
-        await callDesktopAgent("desktopBrowserOpenTab", { url: targetUrl });
+        const tabRes = await callDesktopAgent("desktopBrowserOpenTab", {
+          url: targetUrl,
+          extractDom: targetUrl !== "about:blank",
+        });
+        const liveDom = this._extractDomFromAgentResult(tabRes);
+        if (targetUrl !== "about:blank" && liveDom && (liveDom.html || liveDom.visibleText)) {
+          const domUrl = liveDom.url && liveDom.url !== "about:blank" ? liveDom.url : targetUrl;
+          const originCheck = await this._validateOriginAndSsrf(domUrl, _context.allowedOrigins, _context.taskId);
+          if (!originCheck.ok) return originCheck;
+          newTab.extractedContent = browserDomExtractor.extract(
+            liveDom.html || liveDom.visibleText || "",
+            domUrl,
+            liveDom.title || newTab.title,
+            liveDom.visibleText
+          );
+        }
         return {
           ok: true,
+          extractedPage: newTab.extractedContent,
           activeTab: newTab,
           evidenceSnippet: `Opened new tab (ID: ${newTab.tabId}) at ${targetUrl}.`,
         };
@@ -390,12 +479,21 @@ export class BrowserActionExecutor {
       target?: string;
       params?: Record<string, unknown>;
     }>;
-    const getLiveDom = typeof step.params?.getLiveDom === "function" ? step.params.getLiveDom : (context as any)?.getLiveDom;
+    const getLiveDom =
+      typeof step.params?.getLiveDom === "function"
+        ? step.params.getLiveDom
+        : typeof (context as any)?.getLiveDom === "function"
+        ? (context as any).getLiveDom
+        : async () => {
+            const res = await extractDesktopBrowserDom(undefined, context.signal);
+            return res.ok ? res.dom?.html || res.dom?.visibleText || "" : "";
+          };
 
     let currentDom = context.lastExtracted?.accessibilityTree || browserTabManager.getActiveTab()?.extractedContent?.accessibilityTree || "";
     if (typeof getLiveDom === "function") {
       try {
-        currentDom = await getLiveDom();
+        const live = await getLiveDom();
+        if (live) currentDom = live;
       } catch { /* ignore */ }
     }
 
@@ -619,7 +717,15 @@ export class BrowserActionExecutor {
     const expectedText = step.params?.text ? String(step.params.text).toLowerCase() : undefined;
     const started = Date.now();
 
-    const getLiveDom = typeof step.params?.getLiveDom === "function" ? step.params.getLiveDom : (context as any)?.getLiveDom;
+    const getLiveDom =
+      typeof step.params?.getLiveDom === "function"
+        ? step.params.getLiveDom
+        : typeof (context as any)?.getLiveDom === "function"
+        ? (context as any).getLiveDom
+        : async () => {
+            const res = await extractDesktopBrowserDom(undefined, context.signal);
+            return res.ok ? res.dom?.html || res.dom?.visibleText || "" : "";
+          };
 
     while (Date.now() - started < timeoutMs) {
       if (context.signal?.aborted) {
@@ -633,7 +739,8 @@ export class BrowserActionExecutor {
       let domHtml = context.lastExtracted?.accessibilityTree || browserTabManager.getActiveTab()?.extractedContent?.accessibilityTree || "";
       if (typeof getLiveDom === "function") {
         try {
-          domHtml = await getLiveDom();
+          const live = await getLiveDom();
+          if (live) domHtml = live;
         } catch { /* ignore */ }
       }
 
@@ -810,11 +917,60 @@ export class BrowserActionExecutor {
     return { ok: true };
   }
 
+  private _extractDomFromAgentResult(
+    agentRes: { ok: boolean; result?: unknown } | undefined
+  ): DesktopBrowserDomSnapshot | undefined {
+    if (!agentRes?.ok || !agentRes.result || typeof agentRes.result !== "object") {
+      return undefined;
+    }
+    const candidate = (agentRes.result as Record<string, unknown>).dom;
+    if (!candidate || typeof candidate !== "object") {
+      return undefined;
+    }
+    const dom = candidate as DesktopBrowserDomSnapshot;
+    if (!dom.html && !dom.visibleText) {
+      return undefined;
+    }
+    return dom;
+  }
+
   private async _fetchAndExtractDom(
     url: string,
     titleHint = "",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    opts?: {
+      liveDom?: DesktopBrowserDomSnapshot;
+      tryActivePlaywright?: boolean;
+      allowedOrigins?: string[];
+      taskId?: string;
+    }
   ): Promise<BrowserExtractedContent | null> {
+    // 1. Live Playwright DOM supplied directly by navigation/search/tab tool
+    let liveDom = opts?.liveDom;
+    if (!liveDom && opts?.tryActivePlaywright) {
+      const probed = await extractDesktopBrowserDom(undefined, signal);
+      if (probed.ok && probed.dom && (probed.dom.html || probed.dom.visibleText)) {
+        liveDom = probed.dom;
+      }
+    }
+
+    if (liveDom && (liveDom.html || liveDom.visibleText)) {
+      const effectiveUrl = liveDom.url && liveDom.url !== "about:blank" ? liveDom.url : url;
+      if (effectiveUrl !== url && opts?.allowedOrigins) {
+        const originCheck = await this._validateOriginAndSsrf(effectiveUrl, opts.allowedOrigins, opts.taskId);
+        if (!originCheck.ok) {
+          return null;
+        }
+      }
+      return browserDomExtractor.extract(
+        liveDom.html || liveDom.visibleText || "",
+        effectiveUrl,
+        titleHint || liveDom.title || "",
+        liveDom.visibleText
+      );
+    }
+
+    // 2. Fallback to SSRF-safe SourceFetcher HTTP fetch
     try {
       const source = await sourceFetcher.fetch(url, { signal });
       if (source && source.sanitizedContent) {

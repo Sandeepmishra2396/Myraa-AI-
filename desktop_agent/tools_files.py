@@ -16,11 +16,67 @@ from __future__ import annotations
 import fnmatch
 import os
 import platform
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .registry import ToolError, register
+
+IGNORED_SEARCH_DIRS = {
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+    "coverage",
+    ".turbo",
+    "release",
+    ".cache",
+    ".svn",
+    ".hg",
+    "bower_components",
+    ".electron",
+    "agent_dist",
+    "scratch",
+    "logs",
+    ".pytest_cache",
+}
+
+BINARY_EXTENSIONS = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".iso", ".zip", ".tar", ".gz", ".7z", ".rar",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".mp3", ".mp4", ".wav", ".ogg",
+    ".vrm", ".glb", ".gltf", ".pdf", ".woff", ".woff2", ".ttf", ".eot", ".pyc", ".pyo",
+    ".pyd", ".map", ".sqlite", ".db",
+}
+
+_SECRET_PATH_PATTERNS = (
+    re.compile(r"(?:^|[\\/])\.ssh(?:$|[\\/])", re.I),
+    re.compile(r"(?:^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(?:$|\.)", re.I),
+    re.compile(r"(?:^|[\\/])known_hosts(?:$|\.)", re.I),
+    re.compile(r"(?:^|[\\/])authorized_keys(?:$|\.)", re.I),
+    re.compile(r"(?:^|[\\/])\.aws(?:$|[\\/])", re.I),
+    re.compile(r"(?:^|[\\/])\.azure(?:$|[\\/])", re.I),
+    re.compile(r"(?:^|[\\/])\.config[\\/]gcloud(?:$|[\\/])", re.I),
+    re.compile(r"(?:^|[\\/])\.gnupg(?:$|[\\/])", re.I),
+    re.compile(r"\.env(?:\..+)?$", re.I),
+    re.compile(r"(?:^|[\\/])secrets?\.json$", re.I),
+    re.compile(r"(?:^|[\\/])credentials?\.json$", re.I),
+)
+
+
+def _is_protected_secret_path(p: Path) -> bool:
+    s = str(p).lower()
+    return any(pat.search(s) for pat in _SECRET_PATH_PATTERNS)
 
 HOME = Path(os.path.expanduser("~")).resolve()
 
@@ -357,16 +413,133 @@ def create_file(args: Dict[str, Any]) -> Dict[str, Any]:
 @register("readFile")
 def read_file(args: Dict[str, Any]) -> Dict[str, Any]:
     path = args.get("path")
-    max_chars = int(args.get("max_chars", 8000))
+    raw_max_chars = args.get("max_chars", args.get("maxChars", 8000))
+    try:
+        max_chars = max(1, min(40000, int(raw_max_chars)))
+    except (TypeError, ValueError):
+        raise ToolError("Parameter 'max_chars' must be an integer.")
+
+    raw_start = args.get("startLine", args.get("start_line"))
+    raw_end = args.get("endLine", args.get("end_line"))
+    line_numbers_flag = bool(
+        args.get("lineNumbers", args.get("line_numbers", args.get("numbered", False)))
+    )
+
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
+    if raw_start is not None:
+        try:
+            start_line = int(raw_start)
+        except (TypeError, ValueError):
+            raise ToolError("Parameter 'startLine' must be an integer.")
+        if start_line < 1:
+            raise ToolError("Parameter 'startLine' must be >= 1.")
+    if raw_end is not None:
+        try:
+            end_line = int(raw_end)
+        except (TypeError, ValueError):
+            raise ToolError("Parameter 'endLine' must be an integer.")
+        if end_line < 1:
+            raise ToolError("Parameter 'endLine' must be >= 1.")
+    if start_line is not None and end_line is not None and end_line < start_line:
+        raise ToolError("Parameter 'endLine' must be >= 'startLine'.")
+
     p = _resolve_file(path, must_exist=True)
     _ensure_safe(p)
+    if not p.is_file():
+        raise ToolError(f"Path is not a regular file: {p}")
+
+    file_size = p.stat().st_size
+    if p.suffix.lower() in BINARY_EXTENSIONS:
+        return {"result": f"(Binary file, {file_size} bytes): {p}", "path": str(p), "isBinary": True}
+
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except UnicodeDecodeError:
-        return {"result": f"(Binary file, {p.stat().st_size} bytes): {p}"}
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n…[truncated, {len(text) - max_chars} more chars]"
-    return {"result": text, "path": str(p)}
+        with p.open("rb") as bf:
+            sample = bf.read(4096)
+            if b"\x00" in sample:
+                return {"result": f"(Binary file, {file_size} bytes): {p}", "path": str(p), "isBinary": True}
+    except Exception as e:
+        raise ToolError(f"Could not read file '{p}': {e}") from e
+
+    # Bounded streaming line-by-line read (protects RAM on very large files)
+    MAX_SCAN_BYTES = 5 * 1024 * 1024  # 5 MB streaming scan limit per call
+    eff_start = start_line if start_line is not None else 1
+    selected_raw: List[str] = []
+    selected_numbered: List[str] = []
+    total_lines = 0
+    bytes_scanned = 0
+    raw_len = 0
+    num_len = 0
+    truncated = False
+    scan_capped = False
+    actual_end = eff_start - 1
+
+    with p.open("r", encoding="utf-8", errors="replace") as f:
+        for idx, line in enumerate(f, start=1):
+            total_lines = idx
+            bytes_scanned += len(line.encode("utf-8", errors="replace"))
+            stripped_line = line.rstrip("\r\n")
+
+            if idx >= eff_start and (end_line is None or idx <= end_line):
+                numbered_line = f"{idx}: {stripped_line}"
+                # Enforce bounded character budget while streaming
+                if (raw_len + len(stripped_line) + 1) <= max_chars and (num_len + len(numbered_line) + 1) <= max_chars + 4096:
+                    selected_raw.append(stripped_line)
+                    selected_numbered.append(numbered_line)
+                    raw_len += len(stripped_line) + 1
+                    num_len += len(numbered_line) + 1
+                    actual_end = idx
+                else:
+                    truncated = True
+                    if end_line is None and bytes_scanned >= MAX_SCAN_BYTES:
+                        scan_capped = True
+                        break
+
+            if end_line is not None and idx >= end_line:
+                # Finish counting total_lines only up to MAX_SCAN_BYTES
+                for extra_idx, extra_line in enumerate(f, start=idx + 1):
+                    total_lines = extra_idx
+                    bytes_scanned += len(extra_line.encode("utf-8", errors="replace"))
+                    if bytes_scanned >= MAX_SCAN_BYTES:
+                        scan_capped = True
+                        break
+                break
+
+            if bytes_scanned >= MAX_SCAN_BYTES:
+                scan_capped = True
+                if idx >= eff_start:
+                    truncated = True
+                break
+
+    if start_line is not None and total_lines > 0 and start_line > total_lines:
+        return {
+            "result": f"(No lines in range {start_line}-{end_line or start_line}; file has {total_lines} lines)",
+            "path": str(p),
+            "startLine": start_line,
+            "endLine": actual_end,
+            "totalLines": total_lines,
+            "truncated": False,
+        }
+
+    # Preserve exact raw formatting when no line-range/numbered mode requested (FIX-04 compat)
+    raw_joined = "\n".join(selected_raw)
+    numbered_joined = "\n".join(selected_numbered)
+    if truncated:
+        trunc_note = f"\n…[truncated at {max_chars} chars]"
+        raw_joined = raw_joined[:max_chars] + trunc_note
+        numbered_joined = numbered_joined[: max_chars + 4096] + trunc_note
+
+    use_numbered_result = (start_line is not None) or (end_line is not None) or line_numbers_flag
+    return {
+        "result": numbered_joined if use_numbered_result else raw_joined,
+        "numberedResult": numbered_joined,
+        "path": str(p),
+        "startLine": eff_start if selected_raw else start_line,
+        "endLine": actual_end if selected_raw else (end_line or 0),
+        "totalLines": total_lines,
+        "truncated": truncated,
+        "scanCapped": scan_capped,
+    }
 
 
 @register("renameFile")
@@ -559,46 +732,142 @@ def list_files(args: Dict[str, Any]) -> Dict[str, Any]:
 
 @register("searchFiles")
 def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
-    """Find files by name glob or extension under a folder.
+    """Search for files by filename/extension OR search file contents safely.
 
+    Excludes .git, node_modules, dist, build, binaries, and protected secrets.
     Examples:
       name="*.py" under "Documents"          -> all python files
       extension="py"                          -> same as name="*.py"
-      name="report*" under "Desktop"
+      query="def main" path="."               -> content search with line numbers
     """
     raw_folder = args.get("path") or args.get("folder") or args.get("under") or "."
     folder = _resolve_folder(raw_folder)
     _ensure_safe(folder)
     name = args.get("name") or args.get("pattern")
     extension = args.get("extension")
-    limit = int(args.get("limit", 100))
+    content_query = args.get("query") or args.get("content")
+    is_regex = bool(args.get("isRegex", args.get("is_regex", False)))
+    case_sensitive = bool(args.get("caseSensitive", args.get("case_sensitive", False)))
+    raw_limit = args.get("limit", args.get("maxResults", args.get("max_results", 100)))
+    try:
+        limit = max(1, min(500, int(raw_limit)))
+    except (TypeError, ValueError):
+        raise ToolError("Parameter 'limit' must be an integer.")
 
-    if extension:
-        if not str(extension).startswith("."):
-            extension = "." + str(extension)
-        pattern = "*" + str(extension)
-    elif name:
-        pattern = str(name)
-    else:
-        raise ToolError("Provide 'name' glob or 'extension'.")
-
-    if not folder.exists():
+    if not folder.exists() or not folder.is_dir():
         raise ToolError(f"Folder does not exist: {folder}")
 
+    if extension:
+        ext_str = str(extension).strip()
+        if not ext_str.startswith("."):
+            ext_str = "." + ext_str
+        file_pattern: Optional[str] = "*" + ext_str
+    elif name:
+        file_pattern = str(name).strip()
+    else:
+        file_pattern = None
+
+    if not file_pattern and not content_query:
+        raise ToolError("Provide 'query' for content search or 'name'/'extension' for filename search.")
+
+    # Compile content matcher if content search requested
+    content_matcher: Optional[re.Pattern[str]] = None
+    if content_query is not None:
+        q_str = str(content_query)
+        if not q_str.strip():
+            raise ToolError("Parameter 'query' cannot be empty.")
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            content_matcher = re.compile(q_str if is_regex else re.escape(q_str), flags)
+        except re.error as exc:
+            raise ToolError(f"Invalid search regex: {exc}") from exc
+
+    MAX_CONTENT_FILE_BYTES = 512 * 1024  # 512 KB cap per file
+
+    if content_matcher is not None:
+        content_limit = min(limit, 100)
+        content_matches: List[Dict[str, Any]] = []
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in IGNORED_SEARCH_DIRS and not d.startswith(".")
+            ]
+            for fname in sorted(files):
+                if file_pattern and not fnmatch.fnmatch(fname.lower(), file_pattern.lower()):
+                    continue
+                fpath = Path(root) / fname
+                if _is_protected_secret_path(fpath):
+                    continue
+                if fpath.suffix.lower() in BINARY_EXTENSIONS:
+                    continue
+                try:
+                    if fpath.stat().st_size > MAX_CONTENT_FILE_BYTES:
+                        continue
+                    with fpath.open("rb") as bf:
+                        if b"\x00" in bf.read(2048):
+                            continue
+                    lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except Exception:
+                    continue
+
+                rel = str(fpath.relative_to(folder)).replace("\\", "/")
+                for idx, line_text in enumerate(lines):
+                    m = content_matcher.search(line_text)
+                    if m:
+                        prev_line = lines[idx - 1] if idx > 0 else ""
+                        next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+                        snippet_parts = []
+                        if idx > 0:
+                            snippet_parts.append(f"{idx}: {prev_line}")
+                        snippet_parts.append(f"{idx + 1}: {line_text}")
+                        if idx + 1 < len(lines):
+                            snippet_parts.append(f"{idx + 2}: {next_line}")
+                        content_matches.append({
+                            "file": rel,
+                            "path": str(fpath),
+                            "line": idx + 1,
+                            "column": m.start() + 1,
+                            "content": line_text.strip()[:300],
+                            "snippet": "\n".join(snippet_parts)[:800],
+                        })
+                        if len(content_matches) >= content_limit:
+                            break
+                if len(content_matches) >= content_limit:
+                    break
+            if len(content_matches) >= content_limit:
+                break
+
+        return {
+            "result": f"Found {len(content_matches)} content match(es) for '{content_query}' under {folder}",
+            "matches": content_matches,
+            "count": len(content_matches),
+            "mode": "content",
+        }
+
+    # Filename glob search (excluding ignored dirs, binaries? No, keep non-secret filenames, skip ignored dirs & secrets)
     matches: List[str] = []
-    for root, _dirs, files in os.walk(folder):
-        for fname in files:
-            if fnmatch.fnmatch(fname.lower(), pattern.lower()):
-                matches.append(os.path.join(root, fname))
+    assert file_pattern is not None
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if d not in IGNORED_SEARCH_DIRS and not d.startswith(".")
+        ]
+        for fname in sorted(files):
+            fpath = Path(root) / fname
+            if _is_protected_secret_path(fpath):
+                continue
+            if fnmatch.fnmatch(fname.lower(), file_pattern.lower()):
+                matches.append(str(fpath))
                 if len(matches) >= limit:
                     break
         if len(matches) >= limit:
             break
 
     return {
-        "result": f"Found {len(matches)} file(s) matching '{pattern}' under {folder}",
+        "result": f"Found {len(matches)} file(s) matching '{file_pattern}' under {folder}",
         "matches": matches,
         "count": len(matches),
+        "mode": "filename",
     }
 
 

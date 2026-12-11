@@ -52,6 +52,7 @@ import {
   securityPolicyEngine,
   securityAuditLogger,
   outputDataFirewall,
+  sanitizePayloadForPromptInjection,
   type SecurityContext,
 } from "../security/index.ts";
 import { llmToolRateLimiter } from "../security/LlmToolRateLimiter.ts";
@@ -1321,7 +1322,7 @@ export class ToolOrchestrator {
 
 
       try {
-        await this._handleDesktopTool(fc, guardedSession, contextId, sendToClient);
+        await this._handleDesktopTool(fc, guardedSession, contextId, sendToClient, true);
       } catch (err) {
         console.error(`[Desktop Agent] Unhandled error for ${fc.name}:`, err);
       }
@@ -1507,6 +1508,16 @@ export class ToolOrchestrator {
 
       if (fc.name === "analyzeProject") {
         const proj = await projectManager.analyzeProject((args.path as string) || undefined);
+        let astSummary: { indexedFiles: number; circularDependenciesCount: number } | undefined;
+        try {
+          const idx = projectManager.getCodeIndex();
+          astSummary = {
+            indexedFiles: idx.fileCount,
+            circularDependenciesCount: idx.dependencyGraph.circularDependencies.length,
+          };
+        } catch {
+          // Best-effort AST summary
+        }
         output = {
           name: proj.name,
           type: proj.type,
@@ -1514,6 +1525,7 @@ export class ToolOrchestrator {
           frameworks: proj.frameworks,
           summary: proj.summary,
           architecture: proj.architectureMap,
+          ...(astSummary ? { astSummary } : {}),
         };
       } else if (fc.name === "getProjectArchitecture") {
         const proj = await projectManager.analyzeProject();
@@ -1528,10 +1540,21 @@ export class ToolOrchestrator {
           caseSensitive: args.caseSensitive === true,
           maxResults: args.maxResults ? Number(args.maxResults) : 20,
         });
+        let symbolMatches: unknown[] = [];
+        try {
+          symbolMatches = projectManager.searchSymbols({
+            query,
+            filePattern: args.filePattern as string,
+            limit: 10,
+          });
+        } catch {
+          // Best-effort symbol enrichment
+        }
         output = {
           query,
           matchCount: matches.length,
           matches: matches.slice(0, 15), // Bounded payload
+          symbolMatches,
         };
       } else if (fc.name === "getProjectGitStatus") {
         output = await projectManager.getGitStatus();
@@ -1875,31 +1898,44 @@ export class ToolOrchestrator {
         const maxResults = args.maxResults ? Number(args.maxResults) : 5;
         const fetchTopContent = args.fetchTopContent === true;
         const res = await knowledgeManager.researchWeb(query, { maxResults, fetchTopContent });
+        const fenced = contentSanitizer.sanitizeWebContent(res.summary, {
+          url: `search:${query.slice(0, 80)}`,
+        });
         output = {
-          summary: res.summary,
+          summary: fenced.fencedText,
           citations: res.citations,
           resultCount: res.results.length,
           timestamp: res.timestamp,
+          isUntrusted: true,
         };
       } else if (fc.name === "fetchOfficialDocs") {
         const technology = (args.technology as string) || "";
         const topic = (args.topic as string) || "";
         const res = await knowledgeManager.fetchOfficialDocs(technology, topic);
+        const fenced = contentSanitizer.sanitizeWebContent(res.summary, {
+          url: `docs:${technology.slice(0, 40)}`,
+        });
         output = {
-          summary: res.summary,
+          summary: fenced.fencedText,
           citations: res.citations,
           resultCount: res.results.length,
           timestamp: res.timestamp,
+          isUntrusted: true,
         };
       } else if (fc.name === "readUrl") {
         const url = (args.url as string) || "";
         const res = await knowledgeManager.readUrl(url);
+        const rawSnippet = res.text.substring(0, 600);
+        const rawContent = res.text.length > 2000 ? res.text.substring(0, 2000) + "\n[...]" : res.text;
+        const fencedSnippet = contentSanitizer.sanitizeWebContent(rawSnippet, { url: res.url, title: res.title });
+        const fencedContent = contentSanitizer.sanitizeWebContent(rawContent, { url: res.url, title: res.title });
         output = {
-          title: res.title,
+          title: contentSanitizer.scanForPromptInjection(res.title, { source: "readUrl.title", identifier: res.url }).sanitizedText,
           url: res.url,
           wordCount: res.wordCount,
-          snippet: res.text.substring(0, 600),
-          content: res.text.length > 2000 ? res.text.substring(0, 2000) + "\n[...]" : res.text,
+          snippet: fencedSnippet.fencedText,
+          content: fencedContent.fencedText,
+          isUntrusted: true,
         };
       } else if (fc.name === "ingestKnowledge") {
         const source = (args.source as string) || "";
@@ -1923,10 +1959,14 @@ export class ToolOrchestrator {
         const limit = args.limit ? Number(args.limit) : 5;
         const tags = Array.isArray(args.tags) ? (args.tags as string[]) : undefined;
         const res = await knowledgeManager.queryKnowledge(query, { limit, tags });
+        const fenced = contentSanitizer.sanitizeDocumentContent(res.summary, {
+          title: `knowledge_query:${query.slice(0, 60)}`,
+        });
         output = {
-          summary: res.summary,
+          summary: fenced.fencedText,
           citations: res.citations,
           matchCount: res.matches.length,
+          isUntrusted: true,
         };
       } else if (fc.name === "checkFreshness") {
         const topic = (args.topic as string) || "";
@@ -1941,11 +1981,12 @@ export class ToolOrchestrator {
         };
       }
 
+      const sanitizedOutput = sanitizePayloadForPromptInjection(output, "research_tool", fc.name);
       session.sendToolResponse({
         functionResponses: [
           {
             name: fc.name,
-            response: { output },
+            response: { output: sanitizedOutput },
             id: fc.id,
           },
         ],
@@ -2080,9 +2121,10 @@ export class ToolOrchestrator {
     session: LiveSession,
     contextId = "default",
     sendToClient?: SendToClientFn,
+    policyAuthorized = false,
   ): Promise<void> {
     // ── FINAL DISPATCH-LAYER SAFETY GATE: modifying / destructive tools ───
-    if (MODIFYING_TOOLS.has(fc.name)) {
+    if (MODIFYING_TOOLS.has(fc.name) || fc.name === "runShellCommand") {
       // 1. Direct workspace boundary & path traversal check independent of hash
       const candidatePaths = extractPathArgs(fc.args || {});
       for (const p of candidatePaths) {
@@ -2103,14 +2145,13 @@ export class ToolOrchestrator {
         }
       }
 
-      // 2. Checkpoint authorization check: require valid approved checkpoint token
-      // When Desktop Security Gate is UNLOCKED, operator has explicitly authorized direct desktop execution!
-      const isOperatorAuthorized = desktopSecurityGate.isUnlocked();
+      // 2. Cryptographic confirmation / checkpoint check:
+      // Unlocked DesktopSecurityGate NEVER bypasses per-action confirmation for modifying/critical tools.
       const checkpointId = (fc.args.checkpointId ?? fc.args._checkpointId ?? fc.args.confirmationToken) as string | undefined;
 
-      if (!isOperatorAuthorized && !checkpointId) {
-        const err = `Desktop control is locked: '${fc.name}' requires desktop control authorization. Please ask Sandeep to authorize by speaking the security code and call unlockDesktopControl(passcode="..."), after which direct file and code writing will proceed smoothly. Do NOT use planTask for direct code requests.`;
-        console.warn(`[Dispatch Safety Gate] Blocked direct invocation of ${fc.name}: missing authorization.`);
+      if (!policyAuthorized && !checkpointId) {
+        const err = `Safety gate blocked execution: '${fc.name}' requires cryptographic single-use confirmation or an approved checkpoint token.`;
+        console.warn(`[Dispatch Safety Gate] Blocked direct invocation of ${fc.name}: missing cryptographic authorization.`);
         session.sendToolResponse({
           functionResponses: [
             {
@@ -2129,8 +2170,10 @@ export class ToolOrchestrator {
         return;
       }
 
-      // 3. Verify and consume the checkpoint token if one is provided
-      if (checkpointId) {
+      // 3. When not already verified & consumed by SecurityPolicyEngine in _dispatchAuthorized,
+      // strictly verify & consume either a Planner Checkpoint UUID or a cryptographic sora_conf_ token.
+      // Plain-text strings ("yes", "haan", "ok") are strictly rejected.
+      if (!policyAuthorized && checkpointId) {
         const stepId = (fc.args.stepId as string) || "direct";
         let approved = checkpointManager.consumeApproval(
           checkpointId,
@@ -2139,16 +2182,16 @@ export class ToolOrchestrator {
           fc.args,
         );
 
-        // If not in checkpointManager, check if it's a valid sora_conf_ confirmation token or operator approval
-        const isVerbalApproved =
-          ["approve", "confirm", "approved", "confirmed", "yes", "user_confirmed"].includes(
-            String(checkpointId).trim().toLowerCase(),
+        if (!approved && typeof checkpointId === "string" && checkpointId.startsWith("sora_conf_")) {
+          const verifyRes = securityPolicyEngine.verifyAndConsumeConfirmation(
+            checkpointId,
+            fc.name,
+            fc.args || {},
           );
-        if (!approved && (checkpointId.startsWith("sora_conf_") || isVerbalApproved)) {
-          approved = true;
+          approved = verifyRes.valid;
         }
 
-        if (!approved && !isOperatorAuthorized) {
+        if (!approved) {
           const err = `Safety gate blocked execution: checkpoint '${checkpointId}' for '${fc.name}' failed validation (missing, expired, already consumed, or arguments tampered). Execution refused.`;
           console.warn(`[Dispatch Safety Gate] Blocked ${fc.name}: invalid checkpoint approval.`);
           session.sendToolResponse({
@@ -2452,13 +2495,38 @@ export class ToolOrchestrator {
 
         const currentPlan = planId ? await plannerCoordinator.getPlan(planId) : undefined;
 
-        // If checkpointId is a sora_conf_ token, verify and map to pending checkpoint
+        // If checkpointId is a sora_conf_ token, strictly verify and consume (or revoke on rejection)
+        let verifiedSoraToken = false;
         if (checkpointId.startsWith("sora_conf_")) {
-          securityPolicyEngine.verifyAndConsumeConfirmation(
-            checkpointId,
-            "confirmCheckpoint",
-            args as Record<string, unknown>,
-          );
+          if (approved) {
+            const verifyRes = securityPolicyEngine.verifyAndConsumeConfirmation(
+              checkpointId,
+              "confirmCheckpoint",
+              args as Record<string, unknown>,
+              secContext?.sessionId,
+            );
+            if (!verifyRes.valid) {
+              output = {
+                approved: false,
+                blocked: true,
+                checkpointId,
+                error: verifyRes.reason || "CONFIRMATION_INVALID",
+              };
+              session.sendToolResponse({
+                functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+              });
+              return;
+            }
+            verifiedSoraToken = true;
+          } else if (secContext?.sessionId) {
+            securityPolicyEngine.revokeConfirmationToken(
+              checkpointId,
+              "confirmCheckpoint",
+              args as Record<string, unknown>,
+              secContext.sessionId,
+            );
+            verifiedSoraToken = true;
+          }
           if (currentPlan?.pendingCheckpointId) {
             checkpointId = currentPlan.pendingCheckpointId;
           }
@@ -2478,7 +2546,7 @@ export class ToolOrchestrator {
               : "Checkpoint rejected. The modifying step has been skipped and the plan has been cancelled.",
           };
           sendToClient({ type: "planner_event", event: "checkpoint_resolved", planId: plan.id, approved, checkpointId });
-        } else {
+        } else if (verifiedSoraToken) {
           let targetTool = "action";
           if (checkpointId.startsWith("sora_conf_")) {
             try {
@@ -2494,6 +2562,12 @@ export class ToolOrchestrator {
             message: approved
               ? `Confirmation for '${targetTool}' approved successfully! Pre-approval registered. You can now execute the action.`
               : `Confirmation for '${targetTool}' rejected. Action cancelled.`,
+          };
+        } else {
+          output = {
+            approved: false,
+            blocked: true,
+            error: "CONFIRMATION_TOKEN_REQUIRED: Valid plan checkpoint or cryptographic confirmationToken is required.",
           };
         }
 

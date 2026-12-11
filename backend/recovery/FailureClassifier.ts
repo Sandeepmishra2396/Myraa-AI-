@@ -166,13 +166,31 @@ export class FailureClassifier {
       combined.includes("compilation error") ||
       combined.includes("build failed") ||
       combined.includes("transform failed") ||
-      combined.includes("failed to compile")
+      combined.includes("failed to compile") ||
+      (params.operation && /\b(tsc|build|py_compile)\b/i.test(params.operation) && params.exitCode !== 0)
     ) {
       return {
         errorType: "BUILD_ERROR",
         severity: "HIGH",
         confidence: 0.95,
         reason: "TypeScript, compiler, or build syntax error detected.",
+        isSecurityBoundary: false,
+        epistemicStatus: "OBSERVED_FACT",
+      };
+    }
+
+    // ── 7b. Lint Diagnostics (ESLint / Ruff) ─────────────────────────────────
+    if (
+      (params.operation && /\b(eslint|ruff|lint)\b/i.test(params.operation) && params.exitCode !== 0) ||
+      combined.includes("lint violation") ||
+      combined.includes("eslint") ||
+      combined.includes("ruff check")
+    ) {
+      return {
+        errorType: "LINT_ERROR",
+        severity: "LOW",
+        confidence: 0.92,
+        reason: "Static linter (ESLint/Ruff) reported code quality or style errors.",
         isSecurityBoundary: false,
         epistemicStatus: "OBSERVED_FACT",
       };
@@ -186,7 +204,8 @@ export class FailureClassifier {
       combined.includes("vitest failed") ||
       combined.includes("jest failed") ||
       combined.includes("expect(") ||
-      (params.operation && /test/i.test(params.operation) && params.exitCode !== 0)
+      /\bfailed\s+.*::|\b\d+\s+failed\b/i.test(combined) ||
+      (params.operation && /\b(test|vitest|jest|pytest)\b/i.test(params.operation) && params.exitCode !== 0)
     ) {
       return {
         errorType: "TEST_FAILURE",
@@ -202,9 +221,12 @@ export class FailureClassifier {
     if (
       combined.includes("cannot find module") ||
       combined.includes("module not found") ||
+      combined.includes("modulenotfounderror") ||
+      combined.includes("no module named") ||
       combined.includes("err_module_not_found") ||
       combined.includes("package not found") ||
-      combined.includes("unresolved dependency")
+      combined.includes("unresolved dependency") ||
+      combined.includes("ts2307")
     ) {
       return {
         errorType: "DEPENDENCY_ERROR",

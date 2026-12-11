@@ -18,6 +18,11 @@ import { ProjectGit } from "./ProjectGit.ts";
 import { ProjectSearch, type SearchOptions } from "./ProjectSearch.ts";
 import { ProjectStore, projectStore } from "./ProjectStore.ts";
 import {
+  projectAstIndexer,
+  type ReferenceLookupResult,
+  type SymbolSearchOptions,
+} from "./ProjectAstIndexer.ts";
+import {
   contentSanitizer,
   UNTRUSTED_DOC_START,
   UNTRUSTED_DOC_END,
@@ -43,6 +48,9 @@ import type {
   ProjectContext,
   ArchitectureMap,
   ProjectTask,
+  AstSymbolInfo,
+  DependencyGraphResult,
+  WorkspaceCodeIndex,
   TaskStatus,
   LastSessionContext,
   CodeSearchResult,
@@ -51,13 +59,15 @@ import type {
 
 export class ProjectManager {
   private store: ProjectStore;
+  private readonly baseWorkspace: string;
   private currentWorkspace: string;
 
   constructor(store: ProjectStore = projectStore, initialWorkspace?: string) {
     this.store = store;
-    this.currentWorkspace = path.resolve(
+    this.baseWorkspace = path.resolve(
       initialWorkspace || process.env.SORA_WORKSPACE_DIR || process.cwd(),
     );
+    this.currentWorkspace = this.baseWorkspace;
   }
 
   /**
@@ -68,10 +78,11 @@ export class ProjectManager {
   }
 
   /**
-   * Sets the active workspace root.
+   * Sets the active workspace root after validating workspace containment.
    */
   setActiveWorkspace(workspacePath: string): string {
-    const resolved = path.resolve(workspacePath);
+    const resolved = path.resolve(this.baseWorkspace, workspacePath);
+    assertWithinWorkspace(resolved, this.baseWorkspace);
     this.currentWorkspace = resolved;
     return resolved;
   }
@@ -80,8 +91,10 @@ export class ProjectManager {
    * Performs an end-to-end analysis of the workspace and updates the store.
    */
   async analyzeProject(workspacePath?: string): Promise<ProjectContext> {
-    const root = path.resolve(workspacePath || this.currentWorkspace);
-    assertWithinWorkspace(root, root);
+    const root = workspacePath
+      ? path.resolve(this.baseWorkspace, workspacePath)
+      : this.currentWorkspace;
+    assertWithinWorkspace(root, this.baseWorkspace);
     this.currentWorkspace = root;
 
     // 1. Scan filesystem tree
@@ -95,6 +108,13 @@ export class ProjectManager {
 
     // 4. Generate Architecture Map
     const architectureMap = this.generateArchitectureMap(scanned.files, detected.frameworks);
+
+    // 4b. Refresh bounded AST index for the active workspace (non-blocking if exotic project)
+    try {
+      projectAstIndexer.buildOrRefreshIndex(root, { refresh: true, maxFiles: 600 });
+    } catch {
+      // Non-fatal fallback for non-code workspaces
+    }
 
     // 5. Generate human-readable summary
     const projectName = detected.manifest?.name || path.basename(root);
@@ -131,6 +151,50 @@ export class ProjectManager {
    */
   async searchCode(query: string, options: SearchOptions = {}): Promise<CodeSearchResult[]> {
     return ProjectSearch.search(this.currentWorkspace, query, options);
+  }
+
+  /**
+   * Returns (or refreshes) the AST code index for the active workspace.
+   */
+  getCodeIndex(options: { refresh?: boolean; workspacePath?: string } = {}): WorkspaceCodeIndex {
+    const root = options.workspacePath
+      ? path.resolve(this.baseWorkspace, options.workspacePath)
+      : this.currentWorkspace;
+    assertWithinWorkspace(root, this.baseWorkspace);
+    return projectAstIndexer.buildOrRefreshIndex(root, { refresh: options.refresh });
+  }
+
+  /**
+   * Searches indexed AST symbols across the active workspace.
+   */
+  searchSymbols(options: SymbolSearchOptions = {}): AstSymbolInfo[] {
+    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    return projectAstIndexer.searchSymbols(this.currentWorkspace, options);
+  }
+
+  /**
+   * Finds declarations and AST references for a symbol in the active workspace.
+   */
+  findSymbolReferences(
+    symbolName: string,
+    options: { filePattern?: string; limit?: number; refresh?: boolean } = {},
+  ): ReferenceLookupResult {
+    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    return projectAstIndexer.findReferences(this.currentWorkspace, symbolName, options);
+  }
+
+  /**
+   * Returns file-to-file dependency graph and detected circular dependencies.
+   */
+  getDependencyGraph(
+    options: { filePath?: string; refresh?: boolean } = {},
+  ): DependencyGraphResult & {
+    focusedFile?: string;
+    focusedDependencies?: string[];
+    focusedDependents?: string[];
+  } {
+    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    return projectAstIndexer.getDependencyGraph(this.currentWorkspace, options);
   }
 
   /**
@@ -249,13 +313,21 @@ export class ProjectManager {
     files: string[],
     frameworks: string[],
   ): ArchitectureMap {
-    const fileSet = new Set(files.map((f) => f.toLowerCase()));
+    const normFiles = files.map((f) => f.replace(/\\/g, "/"));
+    const lowerToActual = new Map<string, string>();
+    for (const f of normFiles) {
+      lowerToActual.set(f.toLowerCase(), f);
+    }
     const entryPoints: string[] = [];
 
-    // Detect common entry points
+    // Detect actual MYRAA / repo entry points (and legacy src/ layouts)
     const potentialEntries = [
+      "backend/server.ts",
       "server.ts",
       "server.js",
+      "frontend/main.tsx",
+      "frontend/index.tsx",
+      "frontend/App.tsx",
       "src/main.tsx",
       "src/index.tsx",
       "src/main.ts",
@@ -265,69 +337,180 @@ export class ProjectManager {
       "main.py",
       "app.py",
       "electron/main.cjs",
+      "electron/main.ts",
       "src/index.js",
     ];
 
     for (const entry of potentialEntries) {
-      if (fileSet.has(entry.toLowerCase())) {
-        entryPoints.push(entry);
+      const actual = lowerToActual.get(entry.toLowerCase());
+      if (actual) {
+        entryPoints.push(actual);
       }
     }
 
-    // Classify architecture layers
+    // Classify architecture layers from actual scanned files
     const layers: ArchitectureMap["layers"] = [];
 
-    const hasFrontend =
-      files.some((f) => f.startsWith("src/components") || f.startsWith("src/views") || f.startsWith("src/pages")) ||
-      frameworks.includes("React") ||
-      frameworks.includes("Vue");
-    if (hasFrontend) {
+    const frontendPaths = normFiles.filter(
+      (f) =>
+        f.startsWith("frontend/") ||
+        f.startsWith("src/components/") ||
+        f.startsWith("src/views/") ||
+        f.startsWith("src/pages/") ||
+        f.startsWith("src/App."),
+    );
+    if (frontendPaths.length > 0 || frameworks.includes("React") || frameworks.includes("Vue")) {
       layers.push({
         name: "Frontend UI & Interaction",
-        description: "Interactive visual interfaces, HUDs, and components.",
-        paths: files.filter((f) => f.startsWith("src/components") || f.startsWith("src/views") || f.startsWith("src/App.")).slice(0, 8),
+        description: "Interactive visual interfaces, dashboards, HUDs, and React components.",
+        paths: frontendPaths.slice(0, 8),
       });
     }
 
-    const hasBackend = files.some((f) => f.startsWith("src/backend") || f.startsWith("server."));
-    if (hasBackend) {
+    const gatewayPaths = normFiles.filter(
+      (f) =>
+        f.startsWith("backend/gateway/") ||
+        f.startsWith("backend/conversation/") ||
+        f.startsWith("backend/ai/") ||
+        f.startsWith("backend/tools/") ||
+        f === "backend/server.ts" ||
+        f.startsWith("src/backend/gateway/") ||
+        f.startsWith("src/backend/conversation/") ||
+        f.startsWith("src/backend/ai/") ||
+        f.startsWith("server."),
+    );
+    if (gatewayPaths.length > 0) {
       layers.push({
         name: "Backend Gateway & Core Engine",
-        description: "Express HTTP gateway, live WebSocket channels, session management, and routing.",
-        paths: files.filter((f) => f.startsWith("src/backend/gateway") || f.startsWith("src/backend/conversation") || f.startsWith("src/backend/ai")).slice(0, 8),
-      });
-      layers.push({
-        name: "Cognitive Memory & Project Intelligence",
-        description: "Structured memory store, context retrieval, and workspace intelligence.",
-        paths: files.filter((f) => f.startsWith("src/backend/memory") || f.startsWith("src/backend/projects")).slice(0, 8),
+        description: "Express HTTP gateway, live WebSocket channels, AI session orchestration, and tool routing.",
+        paths: gatewayPaths.slice(0, 8),
       });
     }
 
-    const hasDesktopAgent = files.some((f) => f.startsWith("desktop_agent"));
-    if (hasDesktopAgent) {
+    const securityPaths = normFiles.filter(
+      (f) =>
+        f.startsWith("backend/security/") ||
+        f.startsWith("backend/remote/") ||
+        f.startsWith("src/backend/security/"),
+    );
+    if (securityPaths.length > 0) {
+      layers.push({
+        name: "Security, RBAC & Execution Control",
+        description: "Authentication, RBAC, policy/risk engines, Emergency Stop, and DLP/SSRF guards.",
+        paths: securityPaths.slice(0, 8),
+      });
+    }
+
+    const intelPaths = normFiles.filter(
+      (f) =>
+        f.startsWith("backend/projects/") ||
+        f.startsWith("backend/memory/") ||
+        f.startsWith("backend/coding/") ||
+        f.startsWith("backend/planner/") ||
+        f.startsWith("backend/orchestrator/") ||
+        f.startsWith("src/backend/memory/") ||
+        f.startsWith("src/backend/projects/"),
+    );
+    if (intelPaths.length > 0) {
+      layers.push({
+        name: "Cognitive Memory & Repository Intelligence",
+        description: "AST indexing, coding analysis, structured memory store, and planning workflows.",
+        paths: intelPaths.slice(0, 8),
+      });
+    }
+
+    const desktopAgentPaths = normFiles.filter(
+      (f) => f.startsWith("desktop_agent/") || f.startsWith("platform/"),
+    );
+    if (desktopAgentPaths.length > 0) {
       layers.push({
         name: "Desktop Control Agent",
-        description: "FastAPI / Python automation engine for OS and application control.",
-        paths: files.filter((f) => f.startsWith("desktop_agent")).slice(0, 8),
+        description: "FastAPI / Python automation engine for OS, terminal, and file inspection.",
+        paths: desktopAgentPaths.slice(0, 8),
       });
     }
 
-    // Key components
+    const electronPaths = normFiles.filter((f) => f.startsWith("electron/"));
+    if (electronPaths.length > 0) {
+      layers.push({
+        name: "Electron Desktop Shell",
+        description: "Desktop window lifecycle, preload bridges, and local host packaging.",
+        paths: electronPaths.slice(0, 8),
+      });
+    }
+
+    const testPaths = normFiles.filter((f) => f.startsWith("tests/"));
+    if (testPaths.length > 0) {
+      layers.push({
+        name: "Verification & Test Suites",
+        description: "Unit, integration, and Python security regression test suites.",
+        paths: testPaths.slice(0, 8),
+      });
+    }
+
+    // Key components checked against actual repository files
     const keyComponents: ArchitectureMap["keyComponents"] = [];
-    if (fileSet.has("server.ts")) {
-      keyComponents.push({ name: "Server Entry", path: "server.ts", purpose: "Application bootstrapping and server lifecycle" });
-    }
-    if (fileSet.has("src/backend/gateway/httpgateway.ts")) {
-      keyComponents.push({ name: "HttpGateway", path: "src/backend/gateway/HttpGateway.ts", purpose: "REST API endpoints and logging" });
-    }
-    if (fileSet.has("src/backend/tools/toolorchestrator.ts")) {
-      keyComponents.push({ name: "ToolOrchestrator", path: "src/backend/tools/ToolOrchestrator.ts", purpose: "Dispatches tool calls to in-process handlers or desktop agent" });
-    }
-    if (fileSet.has("src/backend/memory/memorymanager.ts")) {
-      keyComponents.push({ name: "MemoryManager", path: "src/backend/memory/MemoryManager.ts", purpose: "Structured persistent memory and context ranking" });
-    }
-    if (fileSet.has("desktop_agent/main.py")) {
-      keyComponents.push({ name: "Desktop Agent", path: "desktop_agent/main.py", purpose: "Python automation server for Windows controls" });
+    const componentCandidates: Array<{ candidates: string[]; name: string; purpose: string }> = [
+      {
+        candidates: ["backend/server.ts", "server.ts"],
+        name: "Server Entry",
+        purpose: "Application bootstrapping and server lifecycle",
+      },
+      {
+        candidates: ["backend/gateway/HttpGateway.ts", "src/backend/gateway/HttpGateway.ts"],
+        name: "HttpGateway",
+        purpose: "Authenticated REST API endpoints and dashboard streaming",
+      },
+      {
+        candidates: ["backend/tools/ToolOrchestrator.ts", "src/backend/tools/ToolOrchestrator.ts"],
+        name: "ToolOrchestrator",
+        purpose: "Dispatches tool calls to in-process handlers or desktop agent",
+      },
+      {
+        candidates: ["backend/projects/ProjectManager.ts", "src/backend/projects/ProjectManager.ts"],
+        name: "ProjectManager",
+        purpose: "Workspace analysis, architecture mapping, and AST/code search coordination",
+      },
+      {
+        candidates: ["backend/projects/ProjectAstIndexer.ts"],
+        name: "ProjectAstIndexer",
+        purpose: "TypeScript & Python AST indexing, symbol search, references, and dependency graphs",
+      },
+      {
+        candidates: ["backend/memory/MemoryManager.ts", "src/backend/memory/MemoryManager.ts"],
+        name: "MemoryManager",
+        purpose: "Structured persistent memory and context ranking",
+      },
+      {
+        candidates: ["backend/security/SecurityPolicyEngine.ts"],
+        name: "SecurityPolicyEngine",
+        purpose: "Risk gating, confirmation tokens, and execution-boundary enforcement",
+      },
+      {
+        candidates: ["frontend/App.tsx", "src/App.tsx"],
+        name: "Frontend App",
+        purpose: "Primary React client interface and HUD panels",
+      },
+      {
+        candidates: ["desktop_agent/main.py"],
+        name: "Desktop Agent",
+        purpose: "Python FastAPI automation server for local OS, terminal, and file tools",
+      },
+      {
+        candidates: ["electron/main.cjs", "electron/main.ts"],
+        name: "Electron Main",
+        purpose: "Desktop shell host and IPC preload management",
+      },
+    ];
+
+    for (const item of componentCandidates) {
+      for (const candidate of item.candidates) {
+        const actual = lowerToActual.get(candidate.toLowerCase());
+        if (actual) {
+          keyComponents.push({ name: item.name, path: actual, purpose: item.purpose });
+          break;
+        }
+      }
     }
 
     return {

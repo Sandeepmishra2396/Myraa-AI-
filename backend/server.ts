@@ -767,7 +767,23 @@ export function mountCompanionRoutes(app: import("express").Application): void {
       }
 
       const filterActor = session.role === "admin" ? undefined : session.identityId;
-      const requests = governingMemoryGate.listPendingRequests(filterActor);
+      const rawStatus = typeof req.query?.status === "string" ? req.query.status.toLowerCase() : "pending";
+      const statusFilter: "pending" | "approved" | "rejected" | "all" =
+        rawStatus === "all" || rawStatus === "approved" || rawStatus === "rejected"
+          ? rawStatus
+          : "pending";
+      const knowledgeTypeFilter =
+        typeof req.query?.knowledgeType === "string" && req.query.knowledgeType.trim()
+          ? req.query.knowledgeType.trim()
+          : undefined;
+      const requests =
+        statusFilter === "pending" && !knowledgeTypeFilter
+          ? governingMemoryGate.listPendingRequests(filterActor)
+          : governingMemoryGate.listRequests({
+              filterActorId: filterActor,
+              status: statusFilter,
+              knowledgeType: knowledgeTypeFilter,
+            });
       let enriched = requests;
       const needsPreview = requests.some(
         (r) =>

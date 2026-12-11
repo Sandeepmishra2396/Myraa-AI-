@@ -35,7 +35,7 @@
  *  31. REST Endpoints Integration (/api/multiagent/*)
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import http from "http";
 import {
   multiAgentBrainCoordinator,
@@ -69,6 +69,7 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     }
     securityPolicyEngine.setMode("BALANCED");
     multiAgentBrainCoordinator.reset();
+    vi.restoreAllMocks();
   });
 
   // ── 1. Agent Routing ───────────────────────────────────────────────────────
@@ -133,10 +134,41 @@ describe("Phase 22 — Multi-Agent Brain", () => {
   // ── 3. Researcher Delegation & Untrusted Input ─────────────────────────────
   describe("3. Researcher Delegation", () => {
     it("gathers technical findings and treats external input as untrusted", async () => {
+      const { advancedResearchCoordinator } = await import("../../backend/research/AdvancedResearchCoordinator.ts");
+      vi.spyOn(advancedResearchCoordinator, "query").mockResolvedValue({
+        sessionId: "p22_mock_sess",
+        query: "JWT token refresh best practices",
+        answer: "JWT best practices require short-lived access tokens and rotated refresh tokens.",
+        confidence: "HIGH",
+        confidenceScore: 0.92,
+        keyFindings: [
+          {
+            finding: "Enforce short-lived access tokens with single-use refresh token rotation.",
+            supportingClaims: ["c1"],
+            citationSummary: "[RFC 7519 JWT](https://datatracker.ietf.org/doc/html/rfc7519)",
+          },
+        ],
+        contradictions: [],
+        citations: [
+          {
+            citationId: "cit_1",
+            claimId: "c1",
+            claim: "JWT refresh tokens should be rotated on use.",
+            evidence: "OAuth 2.0 Security Best Current Practice recommends sender-constrained or rotating refresh tokens.",
+            sourceUrl: "https://datatracker.ietf.org/doc/html/rfc7519",
+            sourceTitle: "RFC 7519 JSON Web Token",
+            sourceType: "OFFICIAL_DOCUMENTATION",
+            reliability: 0.95,
+          },
+        ],
+        generatedAt: Date.now(),
+        securityFlags: [],
+      });
+
       const res = await researcherAgent.research("JWT token refresh best practices");
       expect(res.status).toBe("SUCCESS");
       expect(res.confidence).toBe("HIGH");
-      expect(res.result.sources.length).toBeGreaterThan(0);
+      expect(res.result.sources).toContain("https://datatracker.ietf.org/doc/html/rfc7519");
       expect(res.result.recommendations.length).toBeGreaterThan(0);
       expect(res.result.untrustedExternalInputFiltered).toBe(true);
       // Researcher NEVER proposes state-changing actions

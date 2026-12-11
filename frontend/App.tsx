@@ -3278,6 +3278,7 @@ export default function App() {
           isOpen={showResearchWorkspace}
           onClose={() => setShowResearchWorkspace(false)}
           themeColor={themeColor}
+          getAuthHeaders={getAuthHeaders}
         />
       </ErrorBoundary>
 
@@ -3287,6 +3288,7 @@ export default function App() {
           isOpen={showAgentWorkspace}
           onClose={() => setShowAgentWorkspace(false)}
           themeColor={themeColor}
+          getAuthHeaders={getAuthHeaders}
         />
       </ErrorBoundary>
 

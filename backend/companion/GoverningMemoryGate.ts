@@ -1924,6 +1924,42 @@ export class GoverningMemoryGate {
     return pending;
   }
 
+  /**
+   * Lists public memory proposals filtered by status ("pending" | "approved" | "rejected" | "all"),
+   * owner scope, and optional `knowledgeType`. ALWAYS strips `oneTimeToken`.
+   */
+  listRequests(opts: {
+    filterActorId?: string;
+    status?: "pending" | "approved" | "rejected" | "all";
+    knowledgeType?: string;
+  } = {}): PublicMemoryWriteRequest[] {
+    const statusMode = opts.status || "pending";
+    const now = Date.now();
+    const out: PublicMemoryWriteRequest[] = [];
+    for (const req of this._requests.values()) {
+      if (opts.filterActorId && req.userId !== opts.filterActorId && req.userId !== "system") {
+        continue;
+      }
+      if (opts.knowledgeType && req.proposedMemory?.knowledgeType !== opts.knowledgeType) {
+        continue;
+      }
+      const isPending = req.approved === undefined && new Date(req.expiresAt).getTime() >= now;
+      const isApproved = req.approved === true || req.status === "approved";
+      const isRejected =
+        req.status === "rejected" ||
+        (req.approved === false && req.status !== "cancelled" && req.status !== "expired");
+
+      if (statusMode === "pending" && !isPending) continue;
+      if (statusMode === "approved" && !isApproved) continue;
+      if (statusMode === "rejected" && !isRejected) continue;
+
+      const { oneTimeToken: _redacted, ...publicReq } = req;
+      out.push({ ...publicReq });
+    }
+    out.sort((a, b) => Date.parse(b.requestedAt || "") - Date.parse(a.requestedAt || ""));
+    return out;
+  }
+
   getRequest(requestId: string): MemoryWriteRequest | undefined {
     const req = this._requests.get(requestId);
     return req ? { ...req } : undefined;

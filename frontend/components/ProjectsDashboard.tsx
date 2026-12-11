@@ -38,6 +38,22 @@ import type {
   ArchitectureMap,
   ProjectType,
 } from "../lib/projectTypes";
+import { getAccessToken, getDeviceToken } from "../lib/secureTokenStore";
+
+function projectAuthFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const token = getAccessToken() || getDeviceToken();
+  const headers: Record<string, string> = {
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (token && !headers["Authorization"]) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  return fetch(url, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
+}
 
 export interface ProjectsDashboardProps {
   isOpen: boolean;
@@ -100,14 +116,14 @@ export function ProjectsDashboard({
     setErrorMsg(null);
     try {
       // 1. Fetch active project
-      const activeRes = await fetch("/api/projects/active");
+      const activeRes = await projectAuthFetch("/api/projects/active");
       if (activeRes.ok) {
         const activeData: ProjectContext = await activeRes.json();
         setCurrentProject(activeData);
       }
 
       // 2. Fetch all projects list
-      const listRes = await fetch("/api/projects");
+      const listRes = await projectAuthFetch("/api/projects");
       if (listRes.ok) {
         const listData = await listRes.json();
         if (listData && Array.isArray(listData.projects)) {
@@ -116,14 +132,14 @@ export function ProjectsDashboard({
       }
 
       // 3. Fetch git info
-      const gitRes = await fetch("/api/projects/git");
+      const gitRes = await projectAuthFetch("/api/projects/git");
       if (gitRes.ok) {
         const gitData: ProjectGitInfo = await gitRes.json();
         setGitInfo(gitData);
       }
 
       // 4. Fetch architecture
-      const archRes = await fetch("/api/projects/architecture");
+      const archRes = await projectAuthFetch("/api/projects/architecture");
       if (archRes.ok) {
         const archData: ArchitectureMap = await archRes.json();
         setArchitecture(archData);
@@ -187,7 +203,7 @@ export function ProjectsDashboard({
   // Switch Active Project
   const handleSelectProject = async (proj: ProjectContext) => {
     try {
-      await fetch("/api/projects/active", {
+      await projectAuthFetch("/api/projects/active", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: proj.id }),
@@ -207,7 +223,7 @@ export function ProjectsDashboard({
 
     setIsLoading(true);
     try {
-      const res = await fetch("/api/projects/analyze", {
+      const res = await projectAuthFetch("/api/projects/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -256,7 +272,7 @@ export function ProjectsDashboard({
     if (!newTaskTitle.trim()) return;
 
     try {
-      const res = await fetch("/api/projects/tasks", {
+      const res = await projectAuthFetch("/api/projects/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -313,7 +329,7 @@ export function ProjectsDashboard({
     const updatedStatus = nextStatus[task.status] || "todo";
 
     try {
-      const res = await fetch(`/api/projects/tasks/${task.id}`, {
+      const res = await projectAuthFetch(`/api/projects/tasks/${task.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: updatedStatus }),
@@ -333,7 +349,7 @@ export function ProjectsDashboard({
   // Delete Task
   const handleDeleteTask = async (taskId: string) => {
     try {
-      await fetch(`/api/projects/tasks/${taskId}`, { method: "DELETE" });
+      await projectAuthFetch(`/api/projects/tasks/${taskId}`, { method: "DELETE" });
       if (currentProject) {
         setCurrentProject({
           ...currentProject,
@@ -365,7 +381,7 @@ export function ProjectsDashboard({
 
   const handleDeleteProject = async (projId: string) => {
     try {
-      await fetch(`/api/projects/${projId}`, { method: "DELETE" });
+      await projectAuthFetch(`/api/projects/${projId}`, { method: "DELETE" });
       setProjectsList((prev) => prev.filter((p) => p.id !== projId));
       if (currentProject && currentProject.id === projId) {
         const remaining = projectsList.filter((p) => p.id !== projId);

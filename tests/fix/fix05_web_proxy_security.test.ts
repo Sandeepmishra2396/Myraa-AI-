@@ -19,12 +19,21 @@ import http from "http";
 import express from "express";
 import { createHttpApp } from "../../backend/gateway/HttpGateway";
 import { networkSecurityManager } from "../../backend/security/NetworkSecurityManager";
+import { identityAuthManager } from "../../backend/security/IdentityAuthManager";
 import type { GuardedResponse } from "../../backend/security/SecurityTypes";
 
 describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
   let app: any;
   let server: http.Server;
   let baseUrl: string;
+  let authToken: string;
+
+  function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      Authorization: `Bearer ${authToken}`,
+      ...extra,
+    };
+  }
 
   function createMockGuarded(
     url: string,
@@ -57,6 +66,15 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
     });
     const addr = server.address() as any;
     baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const session = identityAuthManager.createSession({
+      deviceId: "dev_fix05_proxy",
+      identityId: "op_fix05_proxy",
+      role: "standard",
+      ipAddress: "127.0.0.1",
+      userAgent: "Vitest/1.0",
+    });
+    authToken = session.tokens.accessToken;
   });
 
   afterAll(async () => {
@@ -66,37 +84,42 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
     }
   });
 
-  describe("1. URL Validation and Dangerous Scheme Defense", () => {
+  describe("1. URL Validation, Auth & Dangerous Scheme Defense", () => {
+    it("rejects unauthenticated requests to /api/web-proxy with 401", async () => {
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=https://example.com`);
+      expect(res.status).toBe(401);
+    });
+
     it("rejects missing url parameter with 400 Bad Request", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy`);
+      const res = await fetch(`${baseUrl}/api/web-proxy`, { headers: authHeaders() });
       expect(res.status).toBe(400);
       const text = await res.text();
       expect(text).toContain("Missing target 'url' parameter");
     });
 
     it("rejects javascript: scheme with 400 Bad Request", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=javascript:alert(document.cookie)`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=javascript:alert(document.cookie)`, { headers: authHeaders() });
       expect(res.status).toBe(400);
       const text = await res.text();
       expect(text).toContain("Unsupported or dangerous URL scheme");
     });
 
     it("rejects data: scheme with 400 Bad Request", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=data:text/html,<script>alert(1)</script>`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=data:text/html,<script>alert(1)</script>`, { headers: authHeaders() });
       expect(res.status).toBe(400);
       const text = await res.text();
       expect(text).toContain("Unsupported or dangerous URL scheme");
     });
 
     it("rejects file: scheme with 400 Bad Request", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=file:///C:/Windows/win.ini`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=file:///C:/Windows/win.ini`, { headers: authHeaders() });
       expect(res.status).toBe(400);
       const text = await res.text();
       expect(text).toContain("Unsupported or dangerous URL scheme");
     });
 
     it("rejects relative path target with 400 Bad Request", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=/api/settings`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=/api/settings`, { headers: authHeaders() });
       expect(res.status).toBe(400);
       const text = await res.text();
       expect(text).toContain("Unsupported or dangerous URL scheme");
@@ -105,28 +128,28 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
 
   describe("2. Internal Loopback & Private Network SSRF Defense", () => {
     it("blocks access to localhost with 403 Forbidden", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://localhost:3000/api/settings`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://localhost:3000/api/settings`, { headers: authHeaders() });
       expect(res.status).toBe(403);
       const text = await res.text();
       expect(text).toContain("Access to internal or loopback destinations is forbidden");
     });
 
     it("blocks access to 127.0.0.1 with 403 Forbidden", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://127.0.0.1:4000/api/security/gate`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://127.0.0.1:4000/api/security/gate`, { headers: authHeaders() });
       expect(res.status).toBe(403);
       const text = await res.text();
       expect(text).toContain("Access to internal or loopback destinations is forbidden");
     });
 
     it("blocks access to IPv6 loopback [::1] with 403 Forbidden", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://[::1]:8080/`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://[::1]:8080/`, { headers: authHeaders() });
       expect(res.status).toBe(403);
       const text = await res.text();
       expect(text).toContain("Access to internal or loopback destinations is forbidden");
     });
 
     it("blocks access to 169.254.169.254 (AWS metadata) with 403 Forbidden", async () => {
-      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://169.254.169.254/latest/meta-data/`);
+      const res = await fetch(`${baseUrl}/api/web-proxy?url=http://169.254.169.254/latest/meta-data/`, { headers: authHeaders() });
       expect(res.status).toBe(403);
       const text = await res.text();
       expect(text).toContain("Access to internal or loopback destinations is forbidden");
@@ -134,7 +157,7 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
 
     it("blocks access to RFC 1918 private subnets (10.x, 192.168.x, 172.16.x) with 403 Forbidden", async () => {
       for (const ip of ["10.0.0.1", "192.168.1.1", "172.16.0.1"]) {
-        const res = await fetch(`${baseUrl}/api/web-proxy?url=http://${ip}:8080/`);
+        const res = await fetch(`${baseUrl}/api/web-proxy?url=http://${ip}:8080/`, { headers: authHeaders() });
         expect(res.status).toBe(403);
         const text = await res.text();
         expect(text).toContain("Access to internal or loopback destinations is forbidden");
@@ -158,7 +181,7 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
       });
 
       try {
-        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`);
+        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`, { headers: authHeaders() });
         expect(res.status).toBe(200);
 
         const csp = res.headers.get("content-security-policy");
@@ -194,7 +217,7 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
       });
 
       try {
-        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`);
+        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`, { headers: authHeaders() });
         expect(res.status).toBe(200);
 
         const csp = res.headers.get("content-security-policy");
@@ -214,7 +237,7 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
       });
 
       try {
-        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`);
+        const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`, { headers: authHeaders() });
         expect(res.status).toBe(200);
         expect(res.headers.get("content-type")).toBe("image/png");
         expect(res.headers.get("x-content-type-options")).toBe("nosniff");
@@ -239,9 +262,9 @@ describe("FIX-05: SEC-05 Web Proxy Security & CSP Isolation", () => {
       try {
         const clientOrigin = "http://127.0.0.1:4000";
         const res = await fetch(`${baseUrl}/api/web-proxy?url=${encodeURIComponent(targetUrl)}`, {
-          headers: {
+          headers: authHeaders({
             Origin: clientOrigin,
-          },
+          }),
         });
         expect(res.status).toBe(200);
         const html = await res.text();

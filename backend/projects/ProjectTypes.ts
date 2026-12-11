@@ -196,3 +196,98 @@ export interface HistoricalTasksResult {
   hasHistoricalEvidence: boolean;
 }
 
+// ── Phase 16.3: AST & Repository Intelligence Types ────────────────────────
+
+export type AstSymbolKind =
+  | "class"
+  | "interface"
+  | "type"
+  | "enum"
+  | "function"
+  | "method"
+  | "variable";
+
+export interface AstSymbolInfo {
+  name: string;
+  kind: AstSymbolKind;
+  filePath: string;
+  line: number;
+  endLine: number;
+  exported: boolean;
+  parentName?: string;
+  isAsync?: boolean;
+  signature?: string;
+}
+
+export interface AstImportInfo {
+  specifier: string;
+  names: string[];
+  line: number;
+  resolvedPath?: string;
+  isTypeOnly?: boolean;
+  isDynamic?: boolean;
+}
+
+export interface AstExportInfo {
+  name: string;
+  kind: AstSymbolKind | "default" | "reexport";
+  line: number;
+  source?: string;
+}
+
+export type AstReferenceKind =
+  | "call"
+  | "instantiation"
+  | "import"
+  | "heritage"
+  | "type";
+
+export interface AstReferenceInfo {
+  symbolName: string;
+  kind: AstReferenceKind;
+  filePath: string;
+  line: number;
+  column: number;
+  callerName?: string;
+}
+
+export interface AstDiagnostic {
+  line?: number;
+  severity: "info" | "warning" | "error";
+  category: "syntax" | "type" | "security" | "performance" | "maintainability";
+  message: string;
+}
+
+export interface IndexedFileAst {
+  filePath: string;
+  language: string;
+  lineCount: number;
+  sizeBytes: number;
+  mtimeMs: number;
+  symbols: AstSymbolInfo[];
+  imports: AstImportInfo[];
+  exports: AstExportInfo[];
+  references: AstReferenceInfo[];
+  diagnostics: AstDiagnostic[];
+  parseError?: string;
+}
+
+export interface DependencyGraphResult {
+  totalFiles: number;
+  totalEdges: number;
+  dependencies: Record<string, string[]>;
+  dependents: Record<string, string[]>;
+  circularDependencies: string[][];
+}
+
+export interface WorkspaceCodeIndex {
+  workspaceRoot: string;
+  indexedAt: string;
+  fileCount: number;
+  truncated: boolean;
+  skippedFiles: number;
+  files: Record<string, IndexedFileAst>;
+  dependencyGraph: DependencyGraphResult;
+}
+
+

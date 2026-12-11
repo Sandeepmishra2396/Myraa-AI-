@@ -3,19 +3,25 @@
  * MultiSourceSearchEngine
  *
  * Executes a ResearchQueryPlan against multiple URL sources:
- *   1. Generates search URLs from the query plan
- *   2. Uses safeSsrfFetch for SSRF-safe HTTP fetching
- *   3. Returns fetched ResearchSources (already sanitized by SourceFetcher)
- *
- * Note: This uses the existing /api/web-proxy route pattern + safeSsrfFetch.
- * It does NOT open real browser windows — that would require Electron/Puppeteer.
- * For full browser automation, use BrowserContextResearcher via Electron.
+ *   1. Executes WebSearchEngine.search() to discover and unwrap actual destination URLs
+ *   2. Falls back to pre-approved documentation endpoints when search yields too few URLs
+ *   3. Uses SourceFetcher (safeSsrfFetch + ResearchSecurityGate) to fetch and sanitize pages
+ *   4. Returns deduplicated, reliability-sorted ResearchSources
  */
 
 import type { ResearchQueryPlan, ResearchSource } from "./AdvancedResearchTypes.ts";
-import { sourceFetcher } from "./SourceFetcher.ts";
+import { classifySourceType, sourceFetcher, type SourceFetchOptions } from "./SourceFetcher.ts";
+import { isTargetAllowedByOrigins } from "./browser/BrowserQueryPlanner.ts";
+import { WebSearchEngine } from "../knowledge/WebSearchEngine.ts";
 
-// Pre-approved search/documentation endpoints (SSRF-safe, not user-supplied IPs)
+const OFFICIAL_SCOPE_TYPES = new Set([
+  "OFFICIAL_DOCUMENTATION",
+  "OFFICIAL_API_REFERENCE",
+  "OFFICIAL_GITHUB",
+  "ACADEMIC",
+]);
+
+// Pre-approved search/documentation fallback endpoints (SSRF-safe, not user-supplied IPs)
 const SEARCH_ENDPOINTS: Record<string, string> = {
   // Google AI documentation
   "ai.google.dev": "https://ai.google.dev/gemini-api/docs",
@@ -28,27 +34,51 @@ const SEARCH_ENDPOINTS: Record<string, string> = {
   "react.dev": "https://react.dev/reference/react",
   // Vite
   "vitejs.dev": "https://vitejs.dev/guide/",
+  "vite.dev": "https://vite.dev/guide/",
 };
+
+export interface MultiSourceSearchOptions extends SourceFetchOptions {
+  excludeUrls?: string[];
+}
 
 export class MultiSourceSearchEngine {
   /**
-   * Execute a research query plan and fetch sources.
+   * Execute a research query plan and fetch unwrapped destination URLs.
    * Returns deduplicated, security-validated ResearchSources.
    */
   public async search(
     plan: ResearchQueryPlan,
-    maxSources = 5
+    maxSources?: number,
+    opts?: MultiSourceSearchOptions
   ): Promise<ResearchSource[]> {
-    const urlsToFetch = this._generateUrls(plan, maxSources);
+    const effectiveMax = maxSources ?? plan.maxSources ?? 5;
+    const boundedMax = Math.min(Math.max(1, effectiveMax), 10);
+    const requireOfficial = opts?.requireOfficial ?? (plan.scope === "official_only");
+    const allowedDomains =
+      opts?.allowedDomains && opts.allowedDomains.length > 0
+        ? opts.allowedDomains
+        : plan.allowedDomains;
+
+    const urlsToFetch = await this._discoverUrls(plan, boundedMax, {
+      excludeUrls: opts?.excludeUrls,
+      requireOfficial,
+      allowedDomains,
+    });
     const sources: ResearchSource[] = [];
     const seenUrls = new Set<string>();
 
-    // Fetch in parallel (max 5 concurrent)
-    const fetchPromises = urlsToFetch.slice(0, maxSources).map(async (url) => {
+    // Fetch actual destination pages in parallel (bounded by boundedMax)
+    const fetchPromises = urlsToFetch.slice(0, boundedMax).map(async (url) => {
       if (seenUrls.has(url)) return null;
       seenUrls.add(url);
       try {
-        return await sourceFetcher.fetch(url);
+        return await sourceFetcher.fetch(url, {
+          signal: opts?.signal,
+          projectVersion: opts?.projectVersion,
+          queryKeywords: opts?.queryKeywords,
+          allowedDomains,
+          requireOfficial,
+        });
       } catch {
         return null;
       }
@@ -66,37 +96,103 @@ export class MultiSourceSearchEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // URL generation from query plan
+  // URL discovery via WebSearchEngine.search() + official hub fallback
   // ---------------------------------------------------------------------------
 
-  private _generateUrls(plan: ResearchQueryPlan, maxSources: number): string[] {
-    const urls: string[] = [];
+  private _normalizeUrlKey(rawUrl: string): string | null {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}`.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
 
-    // Priority 1: Official documentation domains matching the query
-    for (const domain of plan.searchDomains) {
-      const base = SEARCH_ENDPOINTS[domain];
-      if (base) {
-        urls.push(base);
-        if (urls.length >= maxSources) return urls;
+  private async _discoverUrls(
+    plan: ResearchQueryPlan,
+    maxSources: number,
+    opts?: {
+      excludeUrls?: string[];
+      requireOfficial?: boolean;
+      allowedDomains?: string[];
+    }
+  ): Promise<string[]> {
+    const excludeUrls = opts?.excludeUrls || [];
+    const requireOfficial = Boolean(opts?.requireOfficial);
+    const allowedDomains = opts?.allowedDomains;
+    const candidateUrls: string[] = [];
+    const seenNormalized = new Set<string>();
+    for (const ex of excludeUrls) {
+      const normEx = this._normalizeUrlKey(ex);
+      if (normEx) seenNormalized.add(normEx);
+    }
+
+    const addUrl = (rawUrl: string): void => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+        const host = parsed.hostname.toLowerCase();
+        // Never fetch raw search-engine SERP pages directly as content sources
+        if (host === "duckduckgo.com" || host.endsWith(".duckduckgo.com")) return;
+
+        // Enforce explicit allowedDomains / official_only scope
+        if (allowedDomains && allowedDomains.length > 0) {
+          if (!isTargetAllowedByOrigins(host, allowedDomains)) return;
+        } else if (requireOfficial) {
+          if (!OFFICIAL_SCOPE_TYPES.has(classifySourceType(rawUrl))) return;
+        }
+
+        const norm = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}`.toLowerCase();
+        if (!seenNormalized.has(norm)) {
+          seenNormalized.add(norm);
+          candidateUrls.push(rawUrl);
+        }
+      } catch {
+        // Ignore malformed URLs
+      }
+    };
+
+    // 1. Live search via WebSearchEngine (bounded by depth/subtasks)
+    const queryLimit = plan.depth === "quick" ? 1 : plan.depth === "deep" ? 4 : 3;
+    const subtaskQueries = (plan.subtasks || []).map((s) => s.query);
+    const searchQueries = Array.from(
+      new Set(
+        [
+          plan.officialDocQuery,
+          plan.primaryQuery,
+          plan.versionSpecificQuery,
+          ...subtaskQueries,
+        ].filter((q): q is string => typeof q === "string" && q.trim().length > 0),
+      ),
+    ).slice(0, queryLimit);
+
+    const searchRuns = await Promise.allSettled(
+      searchQueries.map((q) => WebSearchEngine.search(q.slice(0, 200), maxSources))
+    );
+
+    for (const run of searchRuns) {
+      if (run.status === "fulfilled") {
+        for (const item of run.value) {
+          addUrl(item.url);
+          if (candidateUrls.length >= maxSources + 3) break;
+        }
+      }
+      if (candidateUrls.length >= maxSources + 3) break;
+    }
+
+    // 2. Fallback to pre-approved official documentation endpoints if search yielded < maxSources
+    if (candidateUrls.length < maxSources) {
+      for (const domain of plan.searchDomains || []) {
+        const base = SEARCH_ENDPOINTS[domain];
+        if (base) {
+          addUrl(base);
+          if (candidateUrls.length >= maxSources) break;
+        }
       }
     }
 
-    // Priority 2: Official doc query using DuckDuckGo HTML (no JS required, SSRF-safe)
-    // We fetch the DuckDuckGo HTML results page — no API key needed
-    const duckDuckGoBase = "https://html.duckduckgo.com/html/?q=";
-    const queries = [
-      plan.officialDocQuery,
-      plan.primaryQuery,
-      plan.versionSpecificQuery,
-    ];
-
-    for (const q of queries) {
-      const encoded = encodeURIComponent(q.slice(0, 200));
-      urls.push(`${duckDuckGoBase}${encoded}`);
-      if (urls.length >= maxSources + 3) break; // Fetch a few extra, filter by reliability
-    }
-
-    return urls;
+    return candidateUrls.slice(0, maxSources);
   }
 }
 

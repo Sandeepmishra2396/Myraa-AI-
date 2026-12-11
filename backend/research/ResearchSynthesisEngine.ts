@@ -23,7 +23,7 @@ import type {
   CitationEntry,
   ProjectResearchContext,
 } from "./AdvancedResearchTypes.ts";
-import { citationManager } from "./CitationManager.ts";
+import { CitationManager } from "./CitationManager.ts";
 
 export class ResearchSynthesisEngine {
   /**
@@ -43,10 +43,10 @@ export class ResearchSynthesisEngine {
     // 1. Filter and rank claims
     const rankedClaims = this._rankClaims(claims);
 
-    // 2. Register citations for top claims (preserving provenance and timestamps)
-    citationManager.reset();
+    // 2. Register citations in a session-isolated CitationManager (no shared mutable global state)
+    const sessionCitationManager = new CitationManager();
     const topClaims = rankedClaims.slice(0, 15);
-    const citations: CitationEntry[] = citationManager.registerAll(topClaims);
+    const citations: CitationEntry[] = sessionCitationManager.registerAll(topClaims);
 
     // 3. Epistemic Categorization
     const verifiedConclusions = rankedClaims.filter(
@@ -119,6 +119,7 @@ export class ResearchSynthesisEngine {
       citations,
       avgConfidence,
       keyFindings,
+      sessionCitationManager,
     });
 
     // 8. Collect security flags
@@ -221,7 +222,8 @@ export class ResearchSynthesisEngine {
     keyFindings: SynthesizedResearchResult["keyFindings"],
     contradictions: ContradictionRecord[],
     citations: CitationEntry[],
-    avgConfidence: number
+    avgConfidence: number,
+    sessionCitationManager: CitationManager
   ): string {
     const lines: string[] = [];
 
@@ -267,7 +269,7 @@ export class ResearchSynthesisEngine {
     if (citations.length > 0) {
       lines.push("### Citations");
       lines.push("");
-      lines.push(citationManager.formatBibliography());
+      lines.push(sessionCitationManager.formatBibliography());
     }
 
     return lines.join("\n");
@@ -284,6 +286,7 @@ export class ResearchSynthesisEngine {
     citations: CitationEntry[];
     avgConfidence: number;
     keyFindings: SynthesizedResearchResult["keyFindings"];
+    sessionCitationManager: CitationManager;
   }): string {
     const {
       query,
@@ -295,6 +298,7 @@ export class ResearchSynthesisEngine {
       contradictions,
       citations,
       avgConfidence,
+      sessionCitationManager,
     } = opts;
 
     const lines: string[] = [];
@@ -392,7 +396,7 @@ export class ResearchSynthesisEngine {
     if (citations.length > 0) {
       lines.push("### Citations");
       lines.push("");
-      lines.push(citationManager.formatBibliography());
+      lines.push(sessionCitationManager.formatBibliography());
     }
 
     return lines.join("\n");

@@ -588,6 +588,7 @@ export class BrowserIntelligenceCoordinator {
   private async _handoffToResearchPipeline(result: BrowserTaskResult, goal: string): Promise<void> {
     const observedFacts: string[] = [];
     const sourceUrls: string[] = [];
+    const browserContexts: import("../AdvancedResearchTypes.ts").BrowserPageContext[] = [];
 
     for (const page of result.extractedPages) {
       sourceUrls.push(page.url);
@@ -595,52 +596,46 @@ export class BrowserIntelligenceCoordinator {
       if (page.headings.length > 0) {
         observedFacts.push(`Page '${page.title}' sections: ${page.headings.slice(0, 3).join(", ")}`);
       }
+      const tableSummaries: string[] = [];
       for (const tbl of page.tables) {
         if (tbl.headers.length > 0) {
-          observedFacts.push(
-            `Table ${tbl.caption || ""} headers: [${tbl.headers.join(", ")}] with ${tbl.rows.length} rows`
-          );
+          const tableNote = `Table ${tbl.caption || ""} headers: [${tbl.headers.join(", ")}] with ${tbl.rows.length} rows`;
+          observedFacts.push(tableNote);
+          tableSummaries.push(tableNote);
         }
       }
 
-      const pageCtx = {
+      const visibleWithTables = [page.visibleText, ...tableSummaries].filter(Boolean).join("\n\n");
+
+      browserContexts.push({
         currentUrl: page.url,
         pageTitle: page.title,
-        visibleText: page.visibleText,
+        visibleText: visibleWithTables,
         pageHeadings: page.headings,
         codeSnippets: [],
         capturedAt: page.capturedAt,
-      };
-
-      try {
-        const researchOut = await browserContextResearcher.processPageContext(pageCtx);
-        if (researchOut && researchOut.claims.length > 0) {
-          for (const c of researchOut.claims.slice(0, 5)) {
-            observedFacts.push(c.claim);
-          }
-        }
-      } catch (err) {
-        console.warn(`[BrowserIntelligenceCoordinator] Research handoff error for ${page.url}:`, err);
-      }
+      });
     }
 
     try {
+      // Pass actual extractedPages into synthesis and avoid duplicate/ungrounded external searches
       const epistemicResult = await advancedResearchCoordinator.epistemicQuery({
         question: goal,
-        maxSources: Math.min(result.extractedPages.length, 3),
+        browserContexts,
+        maxSources: Math.max(1, Math.min(browserContexts.length, 5)),
         allowRefinement: false,
+        disableExternalSearch: browserContexts.length > 0,
       });
 
       result.researchResult = epistemicResult;
       result.synthesizedAnswer = epistemicResult.answer;
       const epistemicSummary = epistemicResult.epistemicSummary;
+      const allExtractedClaims = [
+        ...(epistemicSummary?.verifiedConclusions?.map((c) => c.claim) || []),
+        ...(epistemicSummary?.facts?.map((c) => c.claim) || []),
+      ];
       result.evidenceReport = {
-        observedFacts: [
-          ...new Set([
-            ...observedFacts,
-            ...(epistemicSummary?.facts?.map((c) => c.claim) || []),
-          ]),
-        ],
+        observedFacts: [...new Set([...observedFacts, ...allExtractedClaims])],
         inferences: epistemicSummary?.inferences?.map((c) => c.claim) || [],
         hypotheses: epistemicSummary?.hypotheses?.map((c) => c.claim) || [],
         verifiedConclusions: epistemicSummary?.verifiedConclusions?.map((c) => c.claim) || [],

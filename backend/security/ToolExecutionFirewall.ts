@@ -46,6 +46,37 @@ export interface GuardedExecutionResult {
   confirmationToken?: string;
 }
 
+export function sanitizePayloadForPromptInjection<T>(
+  value: T,
+  source: string,
+  identifier?: string,
+  seen = new WeakSet<object>(),
+): T {
+  if (typeof value === "string") {
+    return contentSanitizer.scanForPromptInjection(value, { source, identifier }).sanitizedText as unknown as T;
+  }
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    return value.map((item) =>
+      sanitizePayloadForPromptInjection(item, source, identifier, seen),
+    ) as unknown as T;
+  }
+
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = sanitizePayloadForPromptInjection(v, source, identifier, seen);
+    }
+    return out as T;
+  }
+
+  return value;
+}
+
 export class ToolExecutionFirewall {
   /**
    * Execute a tool through the deterministic security pipeline.
@@ -121,15 +152,8 @@ export class ToolExecutionFirewall {
       ipAddress: context.ipAddress,
     });
 
-    // ── 4. Prompt Injection Scan & Defanging ────────────────────────────
-    let finalResult = sanitized;
-    if (typeof sanitized === "string") {
-      const scan = contentSanitizer.scanForPromptInjection(sanitized, {
-        source: "tool_result",
-        identifier: toolName,
-      });
-      finalResult = scan.sanitizedText;
-    }
+    // ── 4. Recursive Prompt Injection Scan & Defanging ──────────────────
+    const finalResult = sanitizePayloadForPromptInjection(sanitized, "tool_result", toolName);
 
     return {
       ok: true,

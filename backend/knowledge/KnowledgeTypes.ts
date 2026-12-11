@@ -207,10 +207,22 @@ export interface ResearchResult {
 // Freshness report
 // ---------------------------------------------------------------------------
 
+export interface FreshnessMemoryMatch {
+  memoryId: string;
+  text: string;
+  url?: string;
+  ageDays?: number;
+  isStale: boolean;
+  isContradicted: boolean;
+  verificationStatus?: string;
+  projectId?: string;
+  suggestedAction: string;
+}
+
 export interface FreshnessReport {
-  /** Document ID from VectorStore, or "query_based" for topic queries. */
+  /** Document ID from VectorStore, or canonical research_knowledge memory ID. */
   sourceId: string;
-  /** Document title. */
+  /** Document or claim title. */
   title: string;
   /** Source URL. */
   url: string;
@@ -218,8 +230,18 @@ export interface FreshnessReport {
   ageDays: number;
   /** Computed freshness classification. */
   status: FreshnessStatus;
-  /** True when status is "stale" or "unknown/unverified". */
+  /** True when status is "stale", "unknown/unverified", or contradicted. */
   needsRefresh: boolean;
+  /** True when a matched approved research claim is contradicted / needs revalidation. */
+  isContradicted?: boolean;
+  /** Count of stale research_knowledge memory matches (30+ days). */
+  staleCount?: number;
+  /** Count of contradicted research_knowledge memory matches. */
+  contradictedCount?: number;
+  /** Which backing store produced the primary report. */
+  sourceType?: "vector_doc" | "research_memory" | "not_found";
+  /** Detailed freshness breakdown across matched canonical research_knowledge memories. */
+  memoryMatches?: FreshnessMemoryMatch[];
 }
 
 // ---------------------------------------------------------------------------

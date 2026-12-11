@@ -788,10 +788,53 @@ describe("Phase 24 — Personal Knowledge Graph", () => {
       injectionDetected: false,
     };
 
-    const res = researchBridge.ingestResearchClaim(claim, source);
-    expect(res.claimNode.type).toBe("RESEARCH_CLAIM");
-    expect(res.sourceNode?.type).toBe("SOURCE");
-    expect(res.edge?.relationType).toBe("SUPPORTED_BY");
+    // Phase 15.5 invariant: direct ungoverned KG writes are strictly blocked
+    expect(() => researchBridge.ingestResearchClaim(claim, source)).toThrow(
+      /UNGOVERNED_KG_WRITE_FORBIDDEN/,
+    );
+
+    // Governed canonical research_knowledge memory sync materializes RESEARCH_CLAIM, SOURCE, SUPPORTED_BY
+    const syncRes = memoryBridge.syncFromCanonicalMemories([
+      {
+        id: "mem_phase24_rc_01",
+        text: claim.claim,
+        summary: claim.claim,
+        category: "fact",
+        knowledgeType: "research_knowledge",
+        verificationStatus: "tool_verified",
+        confidence: "high",
+        confidenceScore: claim.confidence,
+        importance: "medium",
+        status: "active",
+        source: "imported",
+        createdAt: new Date(claim.extractedAt).toISOString(),
+        updatedAt: new Date(claim.extractedAt).toISOString(),
+        ownerId: "user_phase24",
+        projectId: "MYRAA",
+        sourceProvenance: {
+          sourceType: "imported",
+          reference: source.url,
+          capturedAt: new Date(source.fetchedAt).toISOString(),
+        },
+        structuredAttributes: {
+          canonicalUrl: source.url,
+          sourceUrl: claim.sourceUrl,
+          publishedAt: new Date(source.fetchedAt).toISOString(),
+          fetchedAt: new Date(source.fetchedAt).toISOString(),
+          sourceReliabilityComposite: claim.reliability.composite,
+          epistemicLabel: "VERIFIED_CONCLUSION",
+        },
+      } as any,
+    ]);
+    expect(syncRes.syncedCount).toBe(1);
+    const claimNode = nodeStore.getNode("kg_mem_mem_phase24_rc_01");
+    expect(claimNode?.type).toBe("RESEARCH_CLAIM");
+    const sourceNode = nodeStore.findByType("SOURCE").find((n) => n.canonicalName === source.url);
+    expect(sourceNode?.type).toBe("SOURCE");
+    const supportedEdge = edgeStore
+      .getOutgoingEdges(claimNode!.id)
+      .find((e) => e.relationType === "SUPPORTED_BY" && e.targetNodeId === sourceNode!.id);
+    expect(supportedEdge?.relationType).toBe("SUPPORTED_BY");
   });
 
   // ---------------------------------------------------------------------------
@@ -823,9 +866,16 @@ describe("Phase 24 — Personal Knowledge Graph", () => {
       contradicts: [],
     };
 
-    const res = researchBridge.ingestResearchClaim(claim);
-    expect(res.claimNode.confidence).toBeLessThan(0.5);
-    expect(res.claimNode.provenance[0].sourceType).toBe("RESEARCH_EVIDENCE");
+    // Direct ungoverned write must be blocked
+    expect(() => researchBridge.ingestResearchClaim(claim)).toThrow(/UNGOVERNED_KG_WRITE_FORBIDDEN/);
+    // Redirected governed proposal rejects prompt-injected / low-confidence unverified claim
+    const propRes = await researchBridge.proposeResearchClaim({
+      claim,
+      ownerId: "user_phase24",
+    });
+    expect(propRes.proposedCount).toBe(0);
+    expect(propRes.rejectedCount).toBe(1);
+    expect(nodeStore.findByType("RESEARCH_CLAIM").some((n) => n.canonicalName.includes("Third party blog"))).toBe(false);
   });
 
   it("30. redacts secrets and API keys from node attributes", async () => {

@@ -17,6 +17,7 @@ export type TaskType =
   | "build_monitor"
   | "git_monitor"
   | "deployment_monitor"
+  | "research_freshness_monitor"
   | "event_waiter"
   | "custom_poll";
 
