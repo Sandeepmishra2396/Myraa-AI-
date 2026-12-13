@@ -227,6 +227,30 @@ export interface LiveSession {
 /** Callback used to push messages to the browser WebSocket client. */
 export type SendToClientFn = (payload: unknown) => void;
 
+const BOUNDED_PARALLEL_READONLY_CONCURRENCY = 4;
+
+const SEQUENTIAL_OR_STATEFUL_TOOLS = new Set<string>([
+  ...Array.from(MODIFYING_TOOLS),
+  ...Array.from(PLANNER_TOOLS),
+  "runShellCommand",
+  "requestPowerAction",
+  "setDesktopControlPasscode",
+  "unlockDesktopControl",
+  "generateDevicePairCode",
+  "revokeRemoteDevice",
+  "triggerEmergencyStop",
+  "resetEmergencyStop",
+  "ingestKnowledge",
+  "saveCustomMemory",
+  "scheduleTask",
+  "cancelBackgroundTask",
+  "updateCompanionPreferences",
+  "submitStudentAnswer",
+  "configureCourseProfile",
+  "manageSyllabus",
+  "manageDailyStudySession",
+]);
+
 export class ToolOrchestrator {
   /**
    * Stage 10.3 P2: Server-side explicit project selection per trusted sessionId.
@@ -276,6 +300,47 @@ export class ToolOrchestrator {
     const sid = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!sid) return undefined;
     return this._explicitSessionProjects.get(sid);
+  }
+
+  /**
+   * Dispatch a batch of Gemini Live function calls safely:
+   *   - Never smuggles confirmation tokens across sibling calls in the same batch.
+   *   - Strictly serializes (`await`) any batch containing modifying, planner,
+   *     checkpoint, shell, or state-changing tools to eliminate race conditions.
+   *   - Allows bounded parallel execution ONLY when every call is safe/read-only.
+   */
+  async dispatchBatch(
+    calls: FunctionCall[],
+    session: LiveSession,
+    sendToClient: SendToClientFn,
+    apiKey: string,
+    context?: SecurityContext,
+  ): Promise<void> {
+    if (!Array.isArray(calls) || calls.length === 0) return;
+
+    const hasStatefulOrModifying = calls.some((c) => SEQUENTIAL_OR_STATEFUL_TOOLS.has(c.name));
+    if (hasStatefulOrModifying || calls.length === 1) {
+      for (const fc of calls) {
+        try {
+          await this.dispatch(fc, session, sendToClient, apiKey, context);
+        } catch (err) {
+          console.error(`[ToolOrchestrator] Unhandled sequential dispatch error:`, err);
+        }
+      }
+      return;
+    }
+
+    // Safe read-only calls: bounded concurrent waves
+    for (let i = 0; i < calls.length; i += BOUNDED_PARALLEL_READONLY_CONCURRENCY) {
+      const wave = calls.slice(i, i + BOUNDED_PARALLEL_READONLY_CONCURRENCY);
+      await Promise.all(
+        wave.map((fc) =>
+          this.dispatch(fc, session, sendToClient, apiKey, context).catch((err) =>
+            console.error(`[ToolOrchestrator] Unhandled read-only dispatch error:`, err),
+          ),
+        ),
+      );
+    }
   }
 
   /**
@@ -2320,15 +2385,14 @@ export class ToolOrchestrator {
       const args = fc.args || {};
       let output: unknown = { result: "Done." };
 
-      if (fc.name === "planTask") {
-        // Stage 10.3 P2: Defense-in-depth RBAC + trusted server-side context check.
-        const hasValidSecContext = Boolean(
-          secContext &&
+      const hasValidSecContext = Boolean(
+        secContext &&
           typeof secContext.identityId === "string" &&
           secContext.identityId.trim().length > 0 &&
           typeof secContext.role === "string",
-        );
-        const trustedActor = hasValidSecContext && secContext
+      );
+      const trustedActor =
+        hasValidSecContext && secContext
           ? {
               identityId: secContext.identityId.trim(),
               role: secContext.role,
@@ -2338,48 +2402,70 @@ export class ToolOrchestrator {
             }
           : { identityId: "missing_security_context", role: "guest" as const, ipAddress: "unknown" };
 
-        if (!hasValidSecContext || !secContext) {
-          securityAuditLogger.logEvent({
-            eventType: "TOOL_BLOCKED",
-            actor: trustedActor,
-            target: { toolName: "planTask", resource: "planner:plan" },
-            decision: "BLOCK",
-            reason: "MISSING_SECURITY_CONTEXT: planTask requires a valid server-side security context.",
-            riskLevel: "HIGH",
-          });
-          output = {
-            success: false,
-            blocked: true,
-            error: "MISSING_SECURITY_CONTEXT",
-            reason: "Missing or invalid trusted server-side security context.",
-          };
-          session.sendToolResponse({
-            functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
-          });
-          return;
-        }
+      if (!hasValidSecContext || !secContext) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: trustedActor,
+          target: { toolName: fc.name, resource: "planner:plan" },
+          decision: "BLOCK",
+          reason: `MISSING_SECURITY_CONTEXT: ${fc.name} requires a valid server-side security context.`,
+          riskLevel: "HIGH",
+        });
+        output = {
+          success: false,
+          approved: false,
+          blocked: true,
+          error: "MISSING_SECURITY_CONTEXT",
+          reason: "Missing or invalid trusted server-side security context.",
+        };
+        session.sendToolResponse({
+          functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+        });
+        return;
+      }
 
-        if (secContext.role === "guest" || secContext.role === "read_only") {
-          securityAuditLogger.logEvent({
-            eventType: "TOOL_BLOCKED",
-            actor: trustedActor,
-            target: { toolName: "planTask", resource: "planner:plan" },
-            decision: "BLOCK",
-            reason: `PERMISSION_DENIED: Role '${secContext.role}' is not permitted to create task plans.`,
-            riskLevel: "HIGH",
-          });
-          output = {
-            success: false,
-            blocked: true,
-            error: "PERMISSION_DENIED",
-            reason: `Role '${secContext.role}' is not permitted to create task plans.`,
-          };
-          session.sendToolResponse({
-            functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
-          });
-          return;
-        }
+      const isReadOnlyPlannerCall = fc.name === "getTaskPlanStatus";
+      if (
+        secContext.role === "guest" ||
+        (!isReadOnlyPlannerCall && secContext.role === "read_only")
+      ) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: trustedActor,
+          target: { toolName: fc.name, resource: "planner:plan" },
+          decision: "BLOCK",
+          reason: `PERMISSION_DENIED: Role '${secContext.role}' is not permitted to invoke '${fc.name}'.`,
+          riskLevel: "HIGH",
+        });
+        output = {
+          success: false,
+          approved: false,
+          blocked: true,
+          error: "PERMISSION_DENIED",
+          reason: `Role '${secContext.role}' is not permitted to invoke '${fc.name}'.`,
+        };
+        session.sendToolResponse({
+          functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+        });
+        return;
+      }
 
+      const sessionKey = secContext.sessionId ? secContext.sessionId.trim() : "";
+      const boundProjectId = sessionKey ? this._explicitSessionProjects.get(sessionKey) : undefined;
+      let resolvedProjectId: string | undefined;
+      if (boundProjectId) {
+        const resolution = await resolveCanonicalProjectId(boundProjectId, {
+          secContext,
+          requireAuthorizedContext: true,
+        });
+        if (resolution.status === "resolved") {
+          resolvedProjectId = resolution.projectId;
+        } else if (sessionKey) {
+          this._explicitSessionProjects.delete(sessionKey);
+        }
+      }
+
+      if (fc.name === "planTask") {
         // Stage 10.3 P2: Resolve project ONLY from trusted server-side session binding.
         // NEVER trust model-supplied projectId/projectName args, and NEVER infer
         // ownership from global ProjectStore.activeProjectId or arbitrary project ordering.
@@ -2398,28 +2484,12 @@ export class ToolOrchestrator {
           });
         }
 
-        let resolvedProjectId: string | undefined;
-        const sessionKey = secContext.sessionId ? secContext.sessionId.trim() : "";
-        const boundProjectId = sessionKey ? this._explicitSessionProjects.get(sessionKey) : undefined;
-        if (boundProjectId) {
-          const resolution = await resolveCanonicalProjectId(boundProjectId, {
-            secContext,
-            requireAuthorizedContext: true,
-          });
-          if (resolution.status === "resolved") {
-            resolvedProjectId = resolution.projectId;
-          } else {
-            // Project no longer exists or caller no longer authorized — clear stale binding;
-            // plan remains unscoped (fail closed, never fall back to another project).
-            this._explicitSessionProjects.delete(sessionKey);
-          }
-        }
-
         const goal = (args.goal as string) || "";
-        const plan = await plannerCoordinator.createPlan(
-          goal,
-          resolvedProjectId ? { projectId: resolvedProjectId } : undefined,
-        );
+        const plan = await plannerCoordinator.createPlan(goal, {
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ownerId: secContext.identityId,
+          ownerRole: secContext.role,
+        });
         output = {
           planId: plan.id,
           status: plan.status,
@@ -2429,7 +2499,7 @@ export class ToolOrchestrator {
           ...(plan.projectId ? { projectId: plan.projectId } : {}),
           message: `Plan created with ${plan.steps.length} steps for goal: "${plan.goal.objective}". ` +
             (plan.goal.requiresModification
-              ? "This plan includes file-modifying steps that will require your explicit confirmation before execution."
+              ? "This plan includes file-modifying steps that will require out-of-band human confirmation before execution."
               : "This is a read-only research/exploration plan."),
         };
 
@@ -2438,10 +2508,23 @@ export class ToolOrchestrator {
 
       } else if (fc.name === "executeTaskPlan") {
         const planId = (args.planId as string) || "";
-        const plan = await plannerCoordinator.executePlan(planId);
-        const pendingCp = plan.pendingCheckpointId
-          ? plannerCoordinator["checkpointManager"]?.get?.(plan.pendingCheckpointId) ?? null
-          : null;
+        const plan = await plannerCoordinator.executePlan(planId, {
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ownerId: secContext.identityId,
+          callerRole: secContext.role,
+        });
+
+        // Never expose pendingCheckpointId directly in LLM tool output (prevents AI self-approval).
+        // Send checkpoint UI prompt out-of-band to authenticated UI channel only.
+        if (plan.status === "waiting_for_approval" && plan.pendingCheckpointId) {
+          sendToClient({
+            type: "planner_event",
+            event: "checkpoint_required",
+            planId: plan.id,
+            checkpointId: plan.pendingCheckpointId,
+            message: "Human approval required for modifying plan step.",
+          });
+        }
 
         output = {
           planId: plan.id,
@@ -2449,9 +2532,10 @@ export class ToolOrchestrator {
           activeStepId: plan.activeStepId,
           completedSteps: plan.steps.filter((s) => s.status === "completed").length,
           totalSteps: plan.steps.length,
-          pendingCheckpointId: plan.pendingCheckpointId,
+          checkpointPending: Boolean(plan.pendingCheckpointId),
+          requiresHumanApproval: plan.status === "waiting_for_approval",
           message: plan.status === "waiting_for_approval"
-            ? `Plan paused at a confirmation checkpoint. Please confirm the proposed action to continue. Checkpoint ID: ${plan.pendingCheckpointId}`
+            ? "Plan paused at a confirmation checkpoint. Out-of-band human confirmation via the authenticated UI or HTTP endpoint is required before continuing."
             : plan.status === "completed"
             ? "Plan completed successfully! All steps executed and verified."
             : plan.status === "failed"
@@ -2462,54 +2546,228 @@ export class ToolOrchestrator {
 
       } else if (fc.name === "pauseTaskPlan") {
         const planId = (args.planId as string) || "";
-        const plan = await plannerCoordinator.pausePlan(planId);
+        const plan = await plannerCoordinator.pausePlan(planId, {
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ownerId: secContext.identityId,
+          callerRole: secContext.role,
+        });
         output = { planId: plan.id, status: plan.status, message: "Plan paused successfully." };
         sendToClient({ type: "planner_event", event: "plan_paused", planId: plan.id });
 
       } else if (fc.name === "resumeTaskPlan") {
         const planId = (args.planId as string) || "";
-        const plan = await plannerCoordinator.resumePlan(planId);
+        const plan = await plannerCoordinator.resumePlan(planId, {
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ownerId: secContext.identityId,
+          callerRole: secContext.role,
+        });
         output = {
           planId: plan.id,
           status: plan.status,
           message: plan.status === "waiting_for_approval"
-            ? "Plan is waiting for checkpoint approval — use confirmCheckpoint first."
+            ? "Plan is waiting for out-of-band human checkpoint approval."
             : "Plan resumed successfully.",
         };
         sendToClient({ type: "planner_event", event: "plan_resumed", planId: plan.id });
 
       } else if (fc.name === "confirmCheckpoint") {
-        let planId = (args.planId as string) || "";
-        let checkpointId = (args.checkpointId as string) || (args.confirmationToken as string) || "";
+        const planId = typeof args.planId === "string" ? args.planId.trim() : "";
+        const tokenInput =
+          (typeof args.checkpointId === "string" ? args.checkpointId.trim() : "") ||
+          (typeof args.confirmationToken === "string" ? args.confirmationToken.trim() : "");
         const approved = args.approved !== false;
         const userFeedback = args.userFeedback as string | undefined;
 
-        // Auto-resolve pending plan if planId was omitted
-        if (!planId) {
-          const plans = await plannerCoordinator.listPlans();
-          const pendingPlan = plans.find((p) => p.status === "waiting_for_approval") || plans[0];
-          if (pendingPlan) {
-            planId = pendingPlan.id;
-          }
+        // Phase 17.2: Strictly prohibit AI self-approval.
+        // Model-provided approved: true, omitted IDs, or bare planner UUIDs NEVER authorize execution.
+        if (!tokenInput || !tokenInput.startsWith("sora_conf_")) {
+          securityAuditLogger.logEvent({
+            eventType: "TOOL_BLOCKED",
+            actor: trustedActor,
+            target: { toolName: "confirmCheckpoint", resource: planId ? `planner:plan:${planId}` : "planner:checkpoint" },
+            decision: "BLOCK",
+            reason: "AI_SELF_APPROVAL_BLOCKED: confirmCheckpoint requires an out-of-band cryptographic sora_conf_ token.",
+            riskLevel: "HIGH",
+          });
+          output = {
+            approved: false,
+            blocked: true,
+            error: "AI_SELF_APPROVAL_BLOCKED: Bare checkpoint UUIDs and model-provided approved=true cannot authorize execution. An out-of-band cryptographic sora_conf_ confirmation token is required.",
+          };
+          session.sendToolResponse({
+            functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+          });
+          return;
         }
 
-        const currentPlan = planId ? await plannerCoordinator.getPlan(planId) : undefined;
+        if (planId) {
+          const currentPlan = await plannerCoordinator.getPlan(planId);
+          if (!currentPlan) {
+            output = { approved: false, blocked: true, error: `Plan '${planId}' not found.` };
+            session.sendToolResponse({
+              functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+            });
+            return;
+          }
 
-        // If checkpointId is a sora_conf_ token, strictly verify and consume (or revoke on rejection)
-        let verifiedSoraToken = false;
-        if (checkpointId.startsWith("sora_conf_")) {
+          if (
+            (currentPlan.ownerId && secContext.role !== "admin" && currentPlan.ownerId !== secContext.identityId) ||
+            (resolvedProjectId && currentPlan.projectId !== resolvedProjectId)
+          ) {
+            securityAuditLogger.logEvent({
+              eventType: "TOOL_BLOCKED",
+              actor: trustedActor,
+              target: { toolName: "confirmCheckpoint", resource: `planner:plan:${planId}` },
+              decision: "BLOCK",
+              reason: "PLAN_ACCESS_DENIED: Caller does not own plan or project scope mismatch.",
+              riskLevel: "HIGH",
+            });
+            output = {
+              approved: false,
+              blocked: true,
+              error: "PERMISSION_DENIED: Caller is not authorized for this plan or project.",
+            };
+            session.sendToolResponse({
+              functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+            });
+            return;
+          }
+
+          const pendingCpId = currentPlan.pendingCheckpointId;
+          if (!pendingCpId) {
+            output = {
+              approved: false,
+              blocked: true,
+              error: "NO_PENDING_CHECKPOINT: Plan does not have an active pending checkpoint.",
+            };
+            session.sendToolResponse({
+              functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+            });
+            return;
+          }
+
+          const pendingCp = checkpointManager.get(pendingCpId);
+          const targetStep =
+            (pendingCp ? currentPlan.steps.find((s) => s.id === pendingCp.stepId) : undefined) ||
+            currentPlan.steps.find((s) => s.phase === "modify" && s.checkpointId === pendingCpId);
+
+          if (!pendingCp || !targetStep) {
+            output = {
+              approved: false,
+              blocked: true,
+              error: "CHECKPOINT_NOT_FOUND: Pending checkpoint record unavailable.",
+            };
+            session.sendToolResponse({
+              functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+            });
+            return;
+          }
+
           if (approved) {
             const verifyRes = securityPolicyEngine.verifyAndConsumeConfirmation(
-              checkpointId,
+              tokenInput,
               "confirmCheckpoint",
               args as Record<string, unknown>,
-              secContext?.sessionId,
+              secContext.sessionId,
+              {
+                requireSessionMatch: Boolean(secContext.sessionId),
+                expectedIdentityId: secContext.identityId,
+                expectedPlanId: currentPlan.id,
+                expectedStepId: targetStep.id,
+                expectedCheckpointId: pendingCpId,
+                expectedTargetToolName: targetStep.toolName,
+                expectedToolArgs: targetStep.toolArgs,
+              },
+            );
+            if (!verifyRes.valid) {
+              securityAuditLogger.logEvent({
+                eventType: "TOOL_BLOCKED",
+                actor: trustedActor,
+                target: { toolName: "confirmCheckpoint", resource: `planner:plan:${planId}` },
+                decision: "BLOCK",
+                reason: verifyRes.reason || "CONFIRMATION_INVALID",
+                riskLevel: "HIGH",
+              });
+              output = {
+                approved: false,
+                blocked: true,
+                error: verifyRes.reason || "CONFIRMATION_INVALID",
+              };
+              session.sendToolResponse({
+                functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+              });
+              return;
+            }
+          } else if (secContext.sessionId) {
+            const revokeRes = securityPolicyEngine.revokeConfirmationToken(
+              tokenInput,
+              "confirmCheckpoint",
+              args as Record<string, unknown>,
+              secContext.sessionId,
+              {
+                requireSessionMatch: Boolean(secContext.sessionId),
+                expectedIdentityId: secContext.identityId,
+                expectedPlanId: currentPlan.id,
+                expectedStepId: targetStep.id,
+                expectedCheckpointId: pendingCpId,
+                expectedTargetToolName: targetStep.toolName,
+                expectedToolArgs: targetStep.toolArgs,
+              },
+            );
+            if (!revokeRes.revoked && revokeRes.reason !== "ALREADY_CONSUMED") {
+              output = {
+                approved: false,
+                blocked: true,
+                error: revokeRes.reason || "CONFIRMATION_INVALID",
+              };
+              session.sendToolResponse({
+                functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+              });
+              return;
+            }
+          }
+
+          const plan = await plannerCoordinator.confirmCheckpoint(
+            currentPlan.id,
+            pendingCpId,
+            approved,
+            userFeedback,
+            {
+              ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+              ownerId: secContext.identityId,
+              callerRole: secContext.role,
+            },
+          );
+          output = {
+            planId: plan.id,
+            approved,
+            newStatus: plan.status,
+            message: approved
+              ? `Checkpoint approved! Proceeding with the planned action. Plan is now ${plan.status}.`
+              : "Checkpoint rejected. The modifying step has been skipped and the plan has been cancelled.",
+          };
+          sendToClient({
+            type: "planner_event",
+            event: "checkpoint_resolved",
+            planId: plan.id,
+            approved,
+            checkpointId: pendingCpId,
+          });
+        } else {
+          // Standalone sora_conf_ token confirmation (no TaskPlan targeted)
+          let verifiedSoraToken = false;
+          if (approved) {
+            const verifyRes = securityPolicyEngine.verifyAndConsumeConfirmation(
+              tokenInput,
+              "confirmCheckpoint",
+              args as Record<string, unknown>,
+              secContext.sessionId,
+              { expectedIdentityId: secContext.identityId },
             );
             if (!verifyRes.valid) {
               output = {
                 approved: false,
                 blocked: true,
-                checkpointId,
                 error: verifyRes.reason || "CONFIRMATION_INVALID",
               };
               session.sendToolResponse({
@@ -2518,57 +2776,49 @@ export class ToolOrchestrator {
               return;
             }
             verifiedSoraToken = true;
-          } else if (secContext?.sessionId) {
-            securityPolicyEngine.revokeConfirmationToken(
-              checkpointId,
+          } else if (secContext.sessionId) {
+            const revokeRes = securityPolicyEngine.revokeConfirmationToken(
+              tokenInput,
               "confirmCheckpoint",
               args as Record<string, unknown>,
               secContext.sessionId,
+              { expectedIdentityId: secContext.identityId },
             );
+            if (!revokeRes.revoked) {
+              output = {
+                approved: false,
+                blocked: true,
+                error: revokeRes.reason || "CONFIRMATION_INVALID",
+              };
+              session.sendToolResponse({
+                functionResponses: [{ name: fc.name, response: { output }, id: fc.id }],
+              });
+              return;
+            }
             verifiedSoraToken = true;
           }
-          if (currentPlan?.pendingCheckpointId) {
-            checkpointId = currentPlan.pendingCheckpointId;
-          }
-        } else if (!checkpointId && currentPlan?.pendingCheckpointId) {
-          checkpointId = currentPlan.pendingCheckpointId;
-        }
 
-        if (currentPlan && checkpointId) {
-          const plan = await plannerCoordinator.confirmCheckpoint(planId, checkpointId, approved, userFeedback);
-          output = {
-            planId: plan.id,
-            checkpointId,
-            approved,
-            newStatus: plan.status,
-            message: approved
-              ? `Checkpoint approved! Proceeding with the planned action. Plan is now ${plan.status}.`
-              : "Checkpoint rejected. The modifying step has been skipped and the plan has been cancelled.",
-          };
-          sendToClient({ type: "planner_event", event: "checkpoint_resolved", planId: plan.id, approved, checkpointId });
-        } else if (verifiedSoraToken) {
-          let targetTool = "action";
-          if (checkpointId.startsWith("sora_conf_")) {
+          if (verifiedSoraToken) {
+            let targetTool = "action";
             try {
-              const parts = checkpointId.slice("sora_conf_".length).split(".");
+              const parts = tokenInput.slice("sora_conf_".length).split(".");
               const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
               if (payload?.toolName) targetTool = payload.toolName;
             } catch {}
+            output = {
+              approved,
+              toolName: targetTool,
+              message: approved
+                ? `Confirmation for '${targetTool}' approved successfully! Pre-approval registered. You can now execute the action.`
+                : `Confirmation for '${targetTool}' rejected. Action cancelled.`,
+            };
+          } else {
+            output = {
+              approved: false,
+              blocked: true,
+              error: "CONFIRMATION_TOKEN_REQUIRED: Valid cryptographic confirmationToken is required.",
+            };
           }
-          output = {
-            approved,
-            checkpointId,
-            toolName: targetTool,
-            message: approved
-              ? `Confirmation for '${targetTool}' approved successfully! Pre-approval registered. You can now execute the action.`
-              : `Confirmation for '${targetTool}' rejected. Action cancelled.`,
-          };
-        } else {
-          output = {
-            approved: false,
-            blocked: true,
-            error: "CONFIRMATION_TOKEN_REQUIRED: Valid plan checkpoint or cryptographic confirmationToken is required.",
-          };
         }
 
       } else if (fc.name === "getTaskPlanStatus") {
@@ -2576,6 +2826,11 @@ export class ToolOrchestrator {
         const plan = await plannerCoordinator.getPlan(planId);
         if (!plan) {
           output = { error: `Plan '${planId}' not found.` };
+        } else if (
+          (plan.ownerId && secContext.role !== "admin" && plan.ownerId !== secContext.identityId) ||
+          (resolvedProjectId && plan.projectId !== resolvedProjectId)
+        ) {
+          output = { blocked: true, error: "PERMISSION_DENIED: Not authorized to inspect this plan." };
         } else {
           output = {
             planId: plan.id,
@@ -2592,7 +2847,7 @@ export class ToolOrchestrator {
             })),
             completedSteps: plan.steps.filter((s) => s.status === "completed").length,
             totalSteps: plan.steps.length,
-            pendingCheckpointId: plan.pendingCheckpointId,
+            checkpointPending: Boolean(plan.pendingCheckpointId),
             artifacts: plan.artifacts,
             verificationReport: plan.verificationReport
               ? { verified: plan.verificationReport.verified, score: plan.verificationReport.score, summary: plan.verificationReport.summary }

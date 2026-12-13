@@ -42,6 +42,8 @@ export type EvidenceSource =
   | "reminder_store"
   | "security_policy"
   | "notification_hub"
+  | "recovery_engine"
+  | "verification_report"
   | "system_state";
 
 // ---------------------------------------------------------------------------
@@ -256,4 +258,228 @@ export interface MemoryRetrievalExplanation {
     budgetLimit?: number;
     assembledLength?: number;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 17.9 — Grounded Execution Plan & Step Explainability Types
+// ---------------------------------------------------------------------------
+
+export type DecisionFactStatus =
+  | "VERIFIED"
+  | "FAILED"
+  | "BLOCKED"
+  | "UNVERIFIED"
+  | "CONFLICTING"
+  | "STALE";
+
+export interface PaginationMeta {
+  page: number;
+  limit: number;
+  totalCount: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+export interface ExecutionDecisionFact {
+  id: string;
+  factType:
+    | "goal_decomposition"
+    | "dag_dependency"
+    | "wave_scheduling"
+    | "tool_selection"
+    | "capability_check"
+    | "policy_decision"
+    | "approval_outcome"
+    | "retry_attempt"
+    | "budget_check"
+    | "recovery_attempt"
+    | "verification_outcome"
+    | "agent_handoff";
+  stepId?: string;
+  status: DecisionFactStatus;
+  isActualExecutionFact: boolean;
+  isLlmAssisted: boolean;
+  timestamp: string;
+  sourceComponent: string;
+  toolName?: string;
+  summary: string;
+  evidenceRefs: string[];
+  details?: Record<string, unknown>;
+}
+
+export interface PlanExplanationReport {
+  explanationId: string;
+  planId: string;
+  ownerId?: string;
+  projectId?: string;
+  generatedAt: string;
+  planStatus: string;
+  consistencyStatus: string;
+  planningOrigin: "deterministic" | "llm_assisted" | "deterministic_fallback";
+  goalDecomposition: {
+    objective: string;
+    category: string;
+    complexity?: string;
+    priority?: string;
+    requiresModification: boolean;
+    objectives: string[];
+    constraints: string[];
+    expectedOutputs: string[];
+    successCriteria: string[];
+    isLlmAssistedProposal: boolean;
+    provenanceNote: string;
+  };
+  dagRationale: Array<{
+    stepId: string;
+    phase: string;
+    status: string;
+    toolName: string;
+    description?: string;
+    dependsOn: string[];
+    selectionReason: string;
+    schedulingMode?: "parallel_readonly" | "serialized";
+    isDestructive: boolean;
+    checkpointRequired: boolean;
+    checkpointId?: string;
+    assignedAgent?: string;
+    executionAttemptId?: string;
+    retryCount?: number;
+    maxRetries?: number;
+    verificationStatus?: string;
+    observedState?: string;
+    startedAt?: string;
+    completedAt?: string;
+  }>;
+  priority?: string;
+  activeStepIds?: string[];
+  pendingCheckpointId?: string;
+  uncertainStepIds?: string[];
+  cancelledAt?: string;
+  cancellationReason?: string;
+  version?: number;
+  createdAt?: string;
+  updatedAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  approvalCheckpoints?: Array<{
+    id: string;
+    stepId: string;
+    toolName: string;
+    proposedAction: string;
+    impactLevel: string;
+    status: string;
+    expiresAt: string;
+    approvedBy?: string;
+    rejectedBy?: string;
+    argsHash: string;
+  }>;
+  agentHandoffs?: Array<{
+    id: string;
+    stepId?: string;
+    fromAgent: string;
+    toAgent: string;
+    action: string;
+    status: string;
+    timestamp: string;
+    notes?: string;
+  }>;
+  recoveryAttempts?: Array<{
+    recoveryId: string;
+    failureId?: string;
+    strategyId: string;
+    status: string;
+    stepId?: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
+  verificationSummary: {
+    verified: boolean;
+    completenessStatus: CompletenessStatus;
+    consistencyStatus: string;
+    dependenciesVerified: boolean;
+    recoveryVerified?: boolean;
+    reportVerified?: boolean;
+    staleFlags: string[];
+    conflictFlags: string[];
+    unverifiedFlags: string[];
+    reportSummary?: string;
+  };
+  budgetSummary?: {
+    budget?: Record<string, unknown>;
+    usage?: Record<string, unknown>;
+    costTelemetryStatus: string;
+  };
+  decisions: ExecutionDecisionFact[];
+  auditHistory: EvidenceRecord[];
+  historyPagination: PaginationMeta;
+  limitations: string[];
+  unknowns: string[];
+  safeNextSteps: string[];
+}
+
+export interface StepExplanationReport {
+  explanationId: string;
+  planId: string;
+  stepId: string;
+  phase: string;
+  status: string;
+  verificationStatus: string;
+  toolName: string;
+  argsHash: string;
+  assignedAgent?: string;
+  executionAttemptId?: string;
+  generatedAt: string;
+  selectionRationale: string;
+  dependencies: Array<{
+    stepId: string;
+    status: string;
+    verificationStatus?: string;
+    satisfied: boolean;
+  }>;
+  schedulingRationale: string;
+  approvalOutcome?: {
+    checkpointId: string;
+    status: string;
+    approvedBy?: string;
+    rejectedBy?: string;
+    argsHashMatch: boolean;
+    expiresAt: string;
+  };
+  recoveryAttempts: Array<{
+    recoveryId: string;
+    strategyId: string;
+    status: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
+  decisions: ExecutionDecisionFact[];
+  evidence: EvidenceRecord[];
+  staleFlags: string[];
+  conflictFlags: string[];
+  unverifiedFlags: string[];
+  completenessStatus: CompletenessStatus;
+  limitations: string[];
+  safeNextSteps: string[];
+}
+
+export interface PlanExplanationListResponse {
+  plans: Array<{
+    id: string;
+    status: string;
+    consistencyStatus: string;
+    goal: string;
+    category: string;
+    priority?: string;
+    stepCount: number;
+    completedSteps: number;
+    uncertainStepCount: number;
+    verified: boolean;
+    ownerId?: string;
+    projectId?: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  pagination: PaginationMeta;
 }

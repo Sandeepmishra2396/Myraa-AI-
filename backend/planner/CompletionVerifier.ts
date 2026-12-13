@@ -116,7 +116,7 @@ export class CompletionVerifier {
     }
 
     // ── 5. Goal-specific expected outcomes ────────────────────────────────
-    for (const outcome of goal.expectedOutcomes) {
+    for (const outcome of goal.expectedOutcomes || []) {
       if (goal.category === "workflow") {
         // Zero-false-positive verification for mobile workflows:
         // Every non-sentinel step must be completed, must have a valid result, and must NOT have errors.
@@ -180,21 +180,100 @@ export class CompletionVerifier {
         s.status === "acknowledged_unverified" ||
         s.verificationStatus === "acknowledged_unverified" ||
         s.status === "outcome_unknown" ||
-        s.verificationStatus === "outcome_unknown",
+        s.verificationStatus === "outcome_unknown" ||
+        s.verificationStatus === "verified_failure",
     );
     for (const uStep of unverifiedSteps) {
       criteria.push({
         description: `Step '${uStep.description || uStep.id}' postcondition verification`,
         verificationHint: `Inspect environmental side-effects for ${uStep.toolName}`,
         satisfied: false,
-        evidence: `UNVERIFIED_ACKNOWLEDGEMENT: Step was acknowledged or interrupted (${uStep.reconciliation?.reconciledBy || "operator"}), but real-world postconditions remain unverified.`,
+        evidence:
+          uStep.verificationStatus === "verified_failure"
+            ? `VERIFIED_FAILURE: Step failed verification and cannot count toward verified completion.`
+            : `UNVERIFIED_ACKNOWLEDGEMENT: Step was acknowledged or interrupted (${uStep.reconciliation?.reconciledBy || "operator"}), but real-world postconditions remain unverified.`,
+      });
+    }
+
+    // ── 8. DAG Dependency Integrity & Causal Completion Order ─────────────
+    let dependencyIntegrityVerified = true;
+    const depViolations: string[] = [];
+    for (const s of plan.steps) {
+      if (s.status !== "completed") continue;
+      for (const depId of s.dependsOn || []) {
+        const dep = plan.steps.find((cand) => cand.id === depId);
+        if (!dep) {
+          dependencyIntegrityVerified = false;
+          depViolations.push(`Step '${s.id}' references missing dependency '${depId}'.`);
+          continue;
+        }
+        if (dep.status !== "completed" && dep.status !== "skipped") {
+          dependencyIntegrityVerified = false;
+          depViolations.push(`Completed step '${s.id}' depends on incomplete step '${depId}' (${dep.status}).`);
+        }
+      }
+    }
+    criteria.push({
+      description: "All completed steps satisfied upstream DAG dependencies cleanly.",
+      verificationHint: "Inspect step dependency completion chain.",
+      satisfied: dependencyIntegrityVerified,
+      evidence: dependencyIntegrityVerified
+        ? "All completed steps verified upstream dependency completion."
+        : depViolations.join("; "),
+    });
+
+    // ── 9. Linked Recovery & Rollback Verification (Phase 17.8 + 17.9) ────
+    let recoveryVerified: boolean | undefined = undefined;
+    if (Array.isArray(plan.recoveryResults) && plan.recoveryResults.length > 0) {
+      const latestPerKey = new Map<string, (typeof plan.recoveryResults)[number]>();
+      for (const rr of plan.recoveryResults) {
+        const key = rr.stepId || rr.failureId;
+        const prev = latestPerKey.get(key);
+        if (!prev || rr.timestamp >= prev.timestamp) {
+          latestPerKey.set(key, rr);
+        }
+      }
+      const unresolvedRecs = Array.from(latestPerKey.values()).filter((rr) => {
+        if (rr.status === "SUCCESS" && rr.rollbackVerified !== false) return false;
+        if (rr.status === "ROLLED_BACK" && rr.rollbackVerified === true) return false;
+        const linkedStep = rr.stepId ? plan.steps.find((s) => s.id === rr.stepId) : undefined;
+        return !(linkedStep && linkedStep.status === "completed" && linkedStep.verificationStatus === "verified_success");
+      });
+      recoveryVerified = unresolvedRecs.length === 0;
+      criteria.push({
+        description: "Linked self-correction / rollback recovery attempts verified.",
+        verificationHint: "Inspect RecoveryVerifier outcomes on linked TaskPlan.",
+        satisfied: recoveryVerified,
+        evidence: recoveryVerified
+          ? `Verified ${latestPerKey.size} recovery chain(s) cleanly.`
+          : `Unresolved or unverified recovery attempt(s): [${unresolvedRecs.map((r) => `${r.recoveryId}:${r.status}`).join(", ")}].`,
+      });
+    }
+
+    // ── 10. Canonical Plan Consistency & Uncertain Step Guard ─────────────
+    const hasUncertainList = Array.isArray(plan.uncertainStepIds) && plan.uncertainStepIds.length > 0;
+    const consistencyVerified =
+      plan.consistencyStatus !== "INCONSISTENT" &&
+      plan.consistencyStatus !== "UNVERIFIED" &&
+      !hasUncertainList;
+    if (!consistencyVerified) {
+      criteria.push({
+        description: "Canonical plan state consistency and uncertainty clearance.",
+        verificationHint: "Resolve uncertain steps and state conflicts.",
+        satisfied: false,
+        evidence: `Plan consistencyStatus='${plan.consistencyStatus || "UNKNOWN"}', uncertainStepIds=[${(plan.uncertainStepIds || []).join(", ")}].`,
       });
     }
 
     // ── Score and summary ─────────────────────────────────────────────────
     const satisfiedCount = criteria.filter((c) => c.satisfied).length;
     const score = criteria.length > 0 ? satisfiedCount / criteria.length : 1;
-    const verified = score >= 0.75;
+    const verified =
+      score >= 0.75 &&
+      dependencyIntegrityVerified &&
+      consistencyVerified &&
+      unverifiedSteps.length === 0 &&
+      recoveryVerified !== false;
 
     const summaryPrefix = goal.category === "workflow" ? "[Workflow Outcome Verification]" : "[Workspace Outcome Verification]";
     let summary = verified
@@ -220,6 +299,9 @@ export class CompletionVerifier {
         artifactsChecked: plan.artifacts.length,
         testsVerified,
         buildVerified,
+        dependencyIntegrityVerified,
+        ...(recoveryVerified !== undefined ? { recoveryVerified } : {}),
+        consistencyVerified,
       },
     };
   }

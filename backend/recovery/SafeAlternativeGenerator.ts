@@ -174,15 +174,34 @@ export class SafeAlternativeGenerator {
     // ── 4. BUILD_ERROR ───────────────────────────────────────────────────────
     else if (failure.errorType === "BUILD_ERROR") {
       candidates.push({
+        strategyId: "RUN_ENGINEERING_CHECKS",
+        category: "ENVIRONMENT_CHECK",
+        description: "Run controlled workspace compiler/build diagnostics (tsc / build) to verify exact failure state.",
+        requiredActions: [
+          {
+            actionId: "act_run_tsc_diag",
+            toolName: "runEngineeringChecks",
+            parameters: { checks: ["tsc"] },
+            description: "Run controlled EngineeringRunner TypeScript check.",
+          },
+        ],
+        risk: "LOW",
+        confidence: 0.85,
+        expectedOutcome: "Verified TypeScript/build diagnostics or clean exit code 0.",
+        verificationPlan: "Verify controlled compiler runner executed cleanly and exited 0.",
+        requiresApproval: false,
+      });
+
+      candidates.push({
         strategyId: "DIAGNOSE_AND_PATCH_SYNTAX",
         category: "CODE_INVESTIGATION",
         description: "Analyze compiler diagnostic output and propose targeted syntax fix.",
         requiredActions: [
           {
             actionId: "act_code_diagnosis",
-            toolName: "diagnoseCodeSyntax",
+            toolName: "modifyFile",
             parameters: { errorTrace: failure.stderr || failure.errorMessage },
-            description: "Inspect compiler diagnostic trace.",
+            description: "Prepare and apply approved minimal syntax patch via ChangeSetManager.",
           },
         ],
         risk: "MEDIUM",
@@ -190,7 +209,7 @@ export class SafeAlternativeGenerator {
         expectedOutcome: "Identified syntax fix without touching unrelated files.",
         verificationPlan: "Re-run compiler; verify 0 errors.",
         requiresApproval: true,
-        approvalPrompt: "Syntax error detected. Shall I prepare a minimal patch for your review?",
+        approvalPrompt: "Syntax error detected. Shall I apply an approved patch for your review?",
       });
     }
 
@@ -199,19 +218,19 @@ export class SafeAlternativeGenerator {
       candidates.push({
         strategyId: "ISOLATE_FAILED_TEST_FILE",
         category: "CODE_INVESTIGATION",
-        description: "Execute only the failing test file with isolated debugging output.",
+        description: "Execute only the failing test file cleanly via controlled EngineeringRunner.",
         requiredActions: [
           {
             actionId: "act_run_isolated_test",
-            toolName: "runShellCommand",
-            parameters: { command: `npm test -- ${resource}` },
-            description: `Run targeted test suite for '${resource}'`,
+            toolName: "runEngineeringChecks",
+            parameters: { targetFiles: resource && resource !== "target_resource" ? [resource] : [] },
+            description: `Run controlled test runner for '${resource}'`,
           },
         ],
         risk: "LOW",
         confidence: 0.9,
-        expectedOutcome: "Pinpoint exact failing assertion and line number.",
-        verificationPlan: "Verify targeted test run finishes and produces diagnostic trace.",
+        expectedOutcome: "Pinpoint exact failing assertion or verify tests now pass.",
+        verificationPlan: "Verify targeted test runner executes >0 tests cleanly with exit code 0.",
         requiresApproval: false,
       });
     }
@@ -292,6 +311,29 @@ export class SafeAlternativeGenerator {
         verificationPlan: "Retry file access after user confirms.",
         requiresApproval: true,
         approvalPrompt: `Permission denied accessing '${resource}'. Please unlock the resource or grant permission.`,
+      });
+    }
+
+    // ── 7b. ChangeSet Rollback Candidate (if changeSetId linked in failure context) ──
+    if (typeof failure.context?.changeSetId === "string" && failure.context.changeSetId.trim()) {
+      candidates.push({
+        strategyId: "ROLLBACK_CHANGESET",
+        category: "PARAMETER_ADJUSTMENT",
+        description: `Roll back ChangeSet '${failure.context.changeSetId}' using verified pre-edit SHA-256 disk snapshots.`,
+        requiredActions: [
+          {
+            actionId: "act_rollback_cs",
+            toolName: "rollbackChangeSet",
+            parameters: { changeSetId: failure.context.changeSetId },
+            description: `Restore pre-edit snapshots for ChangeSet '${failure.context.changeSetId}'`,
+          },
+        ],
+        risk: "HIGH",
+        confidence: 0.95,
+        expectedOutcome: "All modified/created workspace files restored and SHA-256 verified.",
+        verificationPlan: "Verify rollback snapshot hashes and workspace postconditions.",
+        requiresApproval: true,
+        approvalPrompt: `Rollback ChangeSet '${failure.context.changeSetId}' to pre-edit snapshots? Requires single-use human confirmation.`,
       });
     }
 

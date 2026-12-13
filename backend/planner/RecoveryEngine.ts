@@ -83,11 +83,27 @@ export class RecoveryEngine {
 
   /**
    * Sleep for the given number of milliseconds.
-   * Bounded by policy.timeoutMs to prevent runaway waits.
+   * Bounded by policy.timeoutMs to prevent runaway waits, and abort-safe
+   * so cancellation terminates backoff sleep without leaked timers.
    */
-  async sleep(ms: number, maxMs = _DEFAULT.timeoutMs): Promise<void> {
-    const bounded = Math.min(ms, maxMs);
-    await new Promise<void>((resolve) => setTimeout(resolve, bounded));
+  async sleep(ms: number, maxMs = _DEFAULT.timeoutMs, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new Error("STEP_ABORTED: Sleep interrupted by cancellation.");
+    }
+    const bounded = Math.max(0, Math.min(ms, maxMs));
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error("STEP_ABORTED: Sleep interrupted by cancellation."));
+      };
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, bounded);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
   }
 
   /**

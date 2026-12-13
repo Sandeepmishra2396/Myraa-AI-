@@ -26,6 +26,7 @@ export interface SidebarPanelsProps {
   showProjectsDashboard: boolean;
   showResearchWorkspace: boolean;
   showAgentWorkspace: boolean;
+  showControlPlane?: boolean;
   showControlHub: boolean;
   showVisionModal: boolean;
   showSettings: boolean;
@@ -47,6 +48,7 @@ export interface SidebarPanelsProps {
   onOpenResearch: () => void;
   onOpenVision: () => void;
   onOpenAgents: () => void;
+  onOpenControlPlane?: () => void;
   onOpenControl: () => void;
   onOpenAllSettings: () => void;
   onOpenSettingsSection: (tab: SettingsTabId) => void;
@@ -72,6 +74,7 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
   showProjectsDashboard,
   showResearchWorkspace,
   showAgentWorkspace,
+  showControlPlane = false,
   showControlHub,
   showVisionModal,
   showSettings,
@@ -93,6 +96,7 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
   onOpenResearch,
   onOpenVision,
   onOpenAgents,
+  onOpenControlPlane,
   onOpenControl,
   onOpenAllSettings,
   onOpenSettingsSection,
@@ -111,6 +115,7 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
     !showProjectsDashboard &&
     !showResearchWorkspace &&
     !showAgentWorkspace &&
+    !showControlPlane &&
     !showControlHub &&
     !showVisionModal &&
     !showSettings;
@@ -211,6 +216,23 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
       testId: "nav-agents-btn",
       onClick: wrapMobileClose(onOpenAgents),
     },
+    ...(onOpenControlPlane
+      ? [
+          {
+            id: "plans",
+            label: "PLANS & DAG",
+            status: "LIVE",
+            statusClass: "text-sky-600 dark:text-[#00F0FF]",
+            active: showControlPlane,
+            activeBorderClass:
+              "bg-sky-50 dark:bg-[#111722] border-sky-500/40 dark:border-[#00F0FF]/40",
+            hoverLabelClass: "group-hover:text-sky-600 dark:group-hover:text-[#00F0FF]",
+            icon: <span className="text-xs leading-none text-sky-600 dark:text-[#00F0FF]">🧭</span>,
+            testId: "nav-control-plane-btn",
+            onClick: wrapMobileClose(onOpenControlPlane),
+          },
+        ]
+      : []),
     {
       id: "control",
       label: "CONTROL",

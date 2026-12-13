@@ -24,6 +24,8 @@ export type FailureErrorType =
 
 export type FailureSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
+import type { EngineeringRunResult, RollbackReport } from "../coding/CodingEngineerTypes.ts";
+
 export type RecoveryStatus =
   | "SUCCESS"
   | "PARTIAL_SUCCESS"
@@ -119,7 +121,14 @@ export interface RecoveryCandidate {
 }
 
 export interface VerificationRequirement {
-  type: "PROCESS_RUNNING" | "FILE_EXISTS" | "EXIT_CODE_ZERO" | "TEST_PASSED" | "CUSTOM_CHECK";
+  type:
+    | "PROCESS_RUNNING"
+    | "FILE_EXISTS"
+    | "EXIT_CODE_ZERO"
+    | "TEST_PASSED"
+    | "BUILD_PASSED"
+    | "ROLLBACK_VERIFIED"
+    | "CUSTOM_CHECK";
   target: string;
   expectedValue?: unknown;
   checkTimeoutMs?: number;
@@ -141,12 +150,20 @@ export interface RecoveryResult {
   strategyId: string;
   attemptNumber: number;
   status: RecoveryStatus;
+  executed?: boolean;
   exitCode?: number;
   stdout?: string;
   stderr?: string;
   evidence: VerificationEvidence[];
   verifiedOutcome?: string;
   learnedKnowledge?: CorrectionRecord;
+  runnerResults?: EngineeringRunResult[];
+  rollbackReport?: RollbackReport;
+  appliedChangeSetId?: string;
+  elapsedMs?: number;
+  tokenUsage?: number;
+  planId?: string;
+  stepId?: string;
   error?: string;
   timestamp: number;
 }

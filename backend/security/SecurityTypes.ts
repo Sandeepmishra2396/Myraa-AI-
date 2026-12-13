@@ -271,6 +271,14 @@ export interface ConfirmationTokenPayload {
   argsHash: string;
   targetPath?: string;
   sessionId: string;
+  /** Optional authoritative operator identity bound to this confirmation token. */
+  identityId?: string;
+  /** Optional Planner plan ID bound to this confirmation token. */
+  planId?: string;
+  /** Optional Planner step ID bound to this confirmation token. */
+  stepId?: string;
+  /** Optional Planner checkpoint ID bound to this confirmation token. */
+  checkpointId?: string;
   issuedAt: number;
   expiresAt: number;
 }

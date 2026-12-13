@@ -20,14 +20,24 @@ export interface SecurityGateCheckResult {
   reason: string;
 }
 
+export interface MultiAgentSecurityAuthOptions {
+  confirmationToken?: string;
+  sessionId?: string;
+  identityId?: string;
+  /** Ignored as authorization — retained only for type compatibility with legacy callers. */
+  userApprovalGranted?: boolean;
+}
+
 export class MultiAgentSecurityGate {
   /**
    * Evaluates security policy before executing an action or multi-agent plan.
+   * Never trusts boolean `userApprovalGranted: true`; requires a valid cryptographic
+   * `sora_conf_` confirmation token for state-changing actions.
    */
   public evaluateAuthorization(
     plan: MultiAgentExecutionPlan,
     action?: MultiAgentProposedAction,
-    userApprovalGranted = false
+    approvalOrOptions: boolean | MultiAgentSecurityAuthOptions = false
   ): SecurityGateCheckResult {
     // ── 1. Emergency Stop Check ─────────────────────────────────────────────
     if (emergencyStopCoordinator.isActive()) {
@@ -48,16 +58,7 @@ export class MultiAgentSecurityGate {
       };
     }
 
-    // ── 3. User Approval Requirement for State Changes ──────────────────────
-    if (isStateChanging && !userApprovalGranted) {
-      return {
-        authorized: false,
-        status: "AWAITING_USER_APPROVAL",
-        reason: "USER_APPROVAL_REQUIRED: State-changing operations require explicit user approval before execution.",
-      };
-    }
-
-    // ── 4. Protected Path Boundaries ────────────────────────────────────────
+    // ── 3. Protected Path Boundaries ────────────────────────────────────────
     if (action && action.args?.filePath) {
       const filePath = String(action.args.filePath).toLowerCase();
       if (
@@ -70,6 +71,50 @@ export class MultiAgentSecurityGate {
           authorized: false,
           status: "BLOCKED",
           reason: `PROTECTED_PATH_VIOLATION: Direct modification of '${action.args.filePath}' is forbidden.`,
+        };
+      }
+    }
+
+    // ── 4. Cryptographic Out-of-Band User Approval for State Changes ────────
+    if (isStateChanging) {
+      const opts: MultiAgentSecurityAuthOptions =
+        typeof approvalOrOptions === "object" && approvalOrOptions !== null
+          ? approvalOrOptions
+          : { userApprovalGranted: Boolean(approvalOrOptions) };
+      const token = typeof opts.confirmationToken === "string" ? opts.confirmationToken.trim() : "";
+
+      if (!token) {
+        return {
+          authorized: false,
+          status: "AWAITING_USER_APPROVAL",
+          reason:
+            "APPROVAL_TOKEN_REQUIRED: State-changing operations require a verified cryptographic sora_conf_ confirmation token (boolean userApprovalGranted is not trusted).",
+        };
+      }
+
+      if (!token.startsWith("sora_conf_")) {
+        return {
+          authorized: false,
+          status: "BLOCKED",
+          reason: "INVALID_CONFIRMATION_TOKEN: Multi-agent state-changing approval must be a cryptographic sora_conf_ token.",
+        };
+      }
+
+      const verifyRes = securityPolicyEngine.verifyAndConsumeConfirmation(
+        token,
+        "multiagent_execute",
+        { goal: plan.goal, toolName: action?.toolName || "multiagent_execute", filePath: action?.args?.filePath },
+        opts.sessionId,
+        {
+          requireSessionMatch: Boolean(opts.sessionId),
+          expectedIdentityId: opts.identityId,
+        },
+      );
+      if (!verifyRes.valid) {
+        return {
+          authorized: false,
+          status: "BLOCKED",
+          reason: verifyRes.reason || "CONFIRMATION_INVALID: Multi-agent confirmation token verification failed.",
         };
       }
     }

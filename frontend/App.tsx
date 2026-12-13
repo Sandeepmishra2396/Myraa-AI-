@@ -43,6 +43,7 @@ import { ChatInterface, ChatMessage, ChatAttachment } from "./components/ChatInt
 import { ProjectsDashboard } from "./components/ProjectsDashboard";
 import { ResearchWorkspace } from "./components/ResearchWorkspace";
 import { AgentWorkspace } from "./components/AgentWorkspace";
+import { AgenticControlPlane } from "./components/AgenticControlPlane";
 import { VisionModal } from "./components/VisionModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MyraaSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from "./lib/settingsStore";
@@ -662,6 +663,7 @@ export default function App() {
   const [showProjectsDashboard, setShowProjectsDashboard] = useState<boolean>(false);
   const [showResearchWorkspace, setShowResearchWorkspace] = useState<boolean>(false);
   const [showAgentWorkspace, setShowAgentWorkspace] = useState<boolean>(false);
+  const [showAgenticControlPlane, setShowAgenticControlPlane] = useState<boolean>(false);
   const [showVisionModal, setShowVisionModal] = useState<boolean>(false);
   const [pendingConfirmation, setPendingConfirmation] = useState<DecisionConfirmationData | null>(null);
   const [confirmationError, setConfirmationError] = useState<string | null>(null);
@@ -1850,6 +1852,8 @@ export default function App() {
     liveContext.task ||
     (state === "connected" || state === "speaking" || state === "listening"
       ? "Live voice session"
+      : showAgenticControlPlane
+      ? "Agentic control plane"
       : showAgentWorkspace
       ? "Agent workspace"
       : showResearchWorkspace
@@ -2436,6 +2440,7 @@ export default function App() {
             showProjectsDashboard={showProjectsDashboard}
             showResearchWorkspace={showResearchWorkspace}
             showAgentWorkspace={showAgentWorkspace}
+            showControlPlane={showAgenticControlPlane}
             showControlHub={showControlHub}
             showVisionModal={showVisionModal}
             showSettings={showSettings}
@@ -2454,6 +2459,7 @@ export default function App() {
               setShowChat(false);
               setShowResearchWorkspace(false);
               setShowAgentWorkspace(false);
+              setShowAgenticControlPlane(false);
               setShowMemoryDashboard(false);
               setShowProjectsDashboard(false);
               setShowSettings(false);
@@ -2467,6 +2473,7 @@ export default function App() {
             onOpenResearch={() => setShowResearchWorkspace(true)}
             onOpenVision={() => setShowVisionModal(true)}
             onOpenAgents={() => setShowAgentWorkspace(true)}
+            onOpenControlPlane={() => setShowAgenticControlPlane(true)}
             onOpenControl={() => setShowControlHub(true)}
             onOpenAllSettings={() => {
               setSettingsSingleSection(false);
@@ -3287,7 +3294,20 @@ export default function App() {
         <AgentWorkspace
           isOpen={showAgentWorkspace}
           onClose={() => setShowAgentWorkspace(false)}
+          onOpenControlPlane={() => {
+            setShowAgentWorkspace(false);
+            setShowAgenticControlPlane(true);
+          }}
           themeColor={themeColor}
+          getAuthHeaders={getAuthHeaders}
+        />
+      </ErrorBoundary>
+
+      {/* 12b. Agentic Control Plane Modal (Phase 17.10) */}
+      <ErrorBoundary fallbackTitle="Agentic Control Plane Recovered">
+        <AgenticControlPlane
+          isOpen={showAgenticControlPlane}
+          onClose={() => setShowAgenticControlPlane(false)}
           getAuthHeaders={getAuthHeaders}
         />
       </ErrorBoundary>

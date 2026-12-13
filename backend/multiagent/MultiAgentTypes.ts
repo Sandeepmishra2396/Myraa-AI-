@@ -130,7 +130,20 @@ export interface MultiAgentOrchestrationRequest {
   contextId?: string;
   project?: string | null;
   file?: string | null;
+  /** Deprecated untrusted flag — ignored for authorization (cryptographic confirmationToken required). */
   userApprovalGranted?: boolean;
+  /** Out-of-band cryptographic sora_conf_ approval token bound to operator/session/action. */
+  confirmationToken?: string;
+  ownerId?: string;
+  sessionId?: string;
+  /** Optional explicit orchestration identifier for scoped cancellation. */
+  orchestrationId?: string;
+  /** Optional external AbortSignal to abort in-flight orchestration. */
+  signal?: AbortSignal;
+  /** Optional caller-supplied or linked canonical TaskOrchestrator planId (Phase 17.7). */
+  planId?: string;
+  /** Optional canonical project ID for strict project isolation. */
+  projectId?: string;
   timeoutMs?: number;
   maxRevisionCycles?: number;
 }
@@ -157,6 +170,8 @@ export interface MultiAgentOrchestrationResult {
   criticVerdict: CriticVerdict;
   executionTimeMs: number;
   traces: SanitizedAgentTrace[];
+  /** Canonical TaskOrchestrator planId synchronized for this orchestration (Phase 17.7). */
+  canonicalPlanId?: string;
   requiresUserApproval: boolean;
   approvalPrompt?: string;
   blockReason?: string;

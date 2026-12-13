@@ -1646,9 +1646,23 @@ async function startServer() {
     companionCoordinator.start().catch((e) =>
       console.warn(`[Companion] Startup error: ${e?.message || e}`),
     );
-    emergencyStopCoordinator.init().catch((e) =>
-      console.warn(`[EmergencyStop] Init error: ${e?.message || e}`),
-    );
+    emergencyStopCoordinator
+      .init()
+      .catch((e) => console.warn(`[EmergencyStop] Init error: ${e?.message || e}`))
+      .finally(() => {
+        import("./planner/TaskOrchestrator.ts")
+          .then(({ taskOrchestrator }) => taskOrchestrator.reconcilePlansOnStartup())
+          .then((summary) => {
+            if (summary.recoveredPlans.length > 0 || summary.recoveryRequiredPlanIds.length > 0) {
+              logStartup(
+                `[PlannerStartup] Reconciled ${summary.scannedPlans} plans (restored ${summary.restoredCheckpoints} checkpoints, expired ${summary.expiredCheckpoints}, recoveryRequired=${summary.recoveryRequiredPlanIds.length}).`,
+              );
+            }
+          })
+          .catch((e) =>
+            console.warn(`[PlannerStartup] Plan startup reconciliation failed safely: ${e?.message || e}`),
+          );
+      });
     import("./knowledge/index.ts")
       .then(async ({ knowledgeGraphCoordinator }) => {
         const stats = await knowledgeGraphCoordinator.initialize();

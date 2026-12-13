@@ -3806,55 +3806,30 @@ export class GeminiSessionFactory {
                   }
                 : undefined;
 
-            // Prioritize confirmCheckpoint to the front so any pre-approvals take effect immediately
-            // for subsequent tool calls in the same multi-call response!
-            const calls = [...message.toolCall.functionCalls];
-            const sortedCalls = calls.sort((a, b) => {
-              if (a.name === "confirmCheckpoint" && b.name !== "confirmCheckpoint") return -1;
-              if (b.name === "confirmCheckpoint" && a.name !== "confirmCheckpoint") return 1;
-              return 0;
-            });
-
-            // If a confirmCheckpoint call has a confirmation token, also attach it to matching target tool calls in the batch
-            const confirmCall = calls.find((c) => c.name === "confirmCheckpoint");
-            const confToken = (confirmCall?.args?.checkpointId || confirmCall?.args?.confirmationToken) as string | undefined;
-            if (confToken && typeof confToken === "string" && confToken.startsWith("sora_conf_")) {
-              try {
-                const parts = confToken.slice("sora_conf_".length).split(".");
-                const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
-                if (payload?.toolName) {
-                  for (const fc of sortedCalls) {
-                    if (fc.name === payload.toolName && fc.args && !fc.args.confirmationToken) {
-                      fc.args.confirmationToken = confToken;
-                    }
-                  }
-                }
-              } catch {}
-            }
-
             const activeUserUtterance = actionContextManager.getLastUserUtterance("default");
-
-            for (const fc of sortedCalls) {
+            const batchCalls = message.toolCall.functionCalls.map((fc) => {
               const enrichedArgs = { ...((fc.args ?? {}) as Record<string, unknown>) };
               if (activeUserUtterance && !enrichedArgs._userUtterance) {
                 enrichedArgs._userUtterance = activeUserUtterance;
               }
-              this.orchestrator
-                .dispatch(
-                  {
-                    name: fc.name!,
-                    args: enrichedArgs,
-                    id: fc.id,
-                  },
-                  getSession(),
-                  sendToClient,
-                  apiKey,
-                  callerSecContext,
-                )
-                .catch((err) =>
-                  console.error(`[ToolOrchestrator] Unhandled error:`, err),
-                );
-            }
+              return {
+                name: fc.name!,
+                args: enrichedArgs,
+                id: fc.id,
+              };
+            });
+
+            this.orchestrator
+              .dispatchBatch(
+                batchCalls,
+                getSession(),
+                sendToClient,
+                apiKey,
+                callerSecContext,
+              )
+              .catch((err) =>
+                console.error(`[ToolOrchestrator] Unhandled batch dispatch error:`, err),
+              );
             actionContextManager.consumeLastUserUtterance("default");
           }
 

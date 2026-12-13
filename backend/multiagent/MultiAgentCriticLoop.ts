@@ -1,5 +1,5 @@
 /**
- * MYRAA — Phase 22: Multi-Agent Brain
+ * MYRAA — Phase 22 + Phase 17.5: Multi-Agent Brain
  * MultiAgentCriticLoop
  *
  * Manages the iterative refinement loop:
@@ -49,7 +49,7 @@ export class MultiAgentCriticLoop {
     planner = plannerAgent,
     critic = criticAgent,
     researcher = researcherAgent,
-    coder = coderAgent
+    coder = coderAgent,
   ) {
     this._planner = planner;
     this._critic = critic;
@@ -68,13 +68,16 @@ export class MultiAgentCriticLoop {
       maxAgentCalls?: number;
       timeoutMs?: number;
       isCancelled?: () => boolean;
-    }
+      signal?: AbortSignal;
+      rejectAfterRevisionLimit?: boolean;
+    },
   ): Promise<CriticLoopResult> {
     const startTime = Date.now();
     const maxRevisions = options?.maxRevisionCycles ?? DEFAULT_MAX_REVISION_CYCLES;
     const maxCalls = options?.maxAgentCalls ?? DEFAULT_MAX_AGENT_CALLS;
     const timeout = options?.timeoutMs ?? DEFAULT_MAX_EXECUTION_TIME_MS;
-    const isCancelled = options?.isCancelled ?? (() => false);
+    const isCancelled = () =>
+      Boolean(options?.signal?.aborted) || Boolean(options?.isCancelled?.());
 
     let revisionCount = 0;
     let totalAgentCalls = 0;
@@ -125,7 +128,7 @@ export class MultiAgentCriticLoop {
           revisionCount,
           totalAgentCalls,
           isApproved: false,
-          status: "NEEDS_REVISION",
+          status: options?.rejectAfterRevisionLimit ? "REJECTED" : "NEEDS_REVISION",
           rejectionReason: `Exceeded maximum agent call limit of ${maxCalls}.`,
           traces,
         };
@@ -133,7 +136,8 @@ export class MultiAgentCriticLoop {
 
       // ── Step 1: Planner ───────────────────────────────────────────────────
       totalAgentCalls++;
-      const planResult = await this._planner.plan(goal, context, feedback, now);
+      const plannerCtx = currentPlan ? { ...context, previousPlan: currentPlan } : context;
+      const planResult = await this._planner.plan(goal, plannerCtx, feedback, now);
       currentPlan = planResult.result;
       specialistResults.planner = planResult;
 
@@ -150,10 +154,10 @@ export class MultiAgentCriticLoop {
       // ── Step 2: Specialists (Parallel Read-Only Execution) ─────────────────
       const specialistPromises: Promise<void>[] = [];
 
-      if (currentPlan.requiredAgents.includes("researcher")) {
+      if (currentPlan.requiredAgents.includes("researcher") && totalAgentCalls < maxCalls) {
+        totalAgentCalls++;
         specialistPromises.push(
           (async () => {
-            totalAgentCalls++;
             const res = await this._researcher.research(goal, context);
             specialistResults.researcher = res;
             traces.push({
@@ -165,14 +169,14 @@ export class MultiAgentCriticLoop {
               sanitizedSummary: `Research completed for '${res.result.topic}'`,
               timestamp: Date.now(),
             });
-          })()
+          })(),
         );
       }
 
-      if (currentPlan.requiredAgents.includes("coder")) {
+      if (currentPlan.requiredAgents.includes("coder") && totalAgentCalls < maxCalls) {
+        totalAgentCalls++;
         specialistPromises.push(
           (async () => {
-            totalAgentCalls++;
             const res = await this._coder.analyzeAndProposeFix(goal, context);
             specialistResults.coder = res;
             traces.push({
@@ -184,19 +188,47 @@ export class MultiAgentCriticLoop {
               sanitizedSummary: `Coder proposed fix for '${res.result.targetFile}'`,
               timestamp: Date.now(),
             });
-          })()
+          })(),
         );
       }
 
       await Promise.all(specialistPromises);
 
+      if (isCancelled()) {
+        return {
+          plan: currentPlan!,
+          criticEvaluation: lastCriticEval!,
+          specialistResults,
+          revisionCount,
+          totalAgentCalls,
+          isApproved: false,
+          status: "CANCELLED",
+          rejectionReason: "Orchestration cancelled by user.",
+          traces,
+        };
+      }
+
       // ── Step 3: Critic Challenge ──────────────────────────────────────────
+      if (totalAgentCalls >= maxCalls) {
+        return {
+          plan: currentPlan,
+          criticEvaluation: lastCriticEval!,
+          specialistResults,
+          revisionCount,
+          totalAgentCalls,
+          isApproved: false,
+          status: options?.rejectAfterRevisionLimit ? "REJECTED" : "NEEDS_REVISION",
+          rejectionReason: `Exceeded maximum agent call limit of ${maxCalls}.`,
+          traces,
+        };
+      }
+
       totalAgentCalls++;
       const criticResult = await this._critic.evaluate(
         currentPlan,
         specialistResults,
         context,
-        Date.now()
+        Date.now(),
       );
       lastCriticEval = criticResult.result;
       specialistResults.critic = criticResult;
@@ -226,6 +258,7 @@ export class MultiAgentCriticLoop {
       }
 
       if (lastCriticEval.verdict === "REJECTED") {
+        currentPlan.isCriticApproved = false;
         return {
           plan: currentPlan,
           criticEvaluation: lastCriticEval,
@@ -239,16 +272,21 @@ export class MultiAgentCriticLoop {
         };
       }
 
-      // Verdict is NEEDS_REVISION -> Prepare feedback for next iteration
+      // Verdict is NEEDS_REVISION -> Prepare complete feedback (including reasons & unsupported claims)
       feedback = [
+        ...lastCriticEval.reasons,
         ...lastCriticEval.missingSteps,
         ...lastCriticEval.securityConcerns,
+        ...lastCriticEval.unsupportedConclusions,
         ...lastCriticEval.suggestedRevisions,
-      ];
+      ].filter((item, idx, arr) => Boolean(item) && arr.indexOf(item) === idx);
       revisionCount++;
     }
 
-    // Exceeded maximum revision iterations
+    // Exceeded maximum revision iterations — keep isApproved=false so unresolved plans never execute
+    if (currentPlan) {
+      currentPlan.isCriticApproved = false;
+    }
     return {
       plan: currentPlan!,
       criticEvaluation: lastCriticEval!,
@@ -256,7 +294,7 @@ export class MultiAgentCriticLoop {
       revisionCount,
       totalAgentCalls,
       isApproved: false,
-      status: "NEEDS_REVISION",
+      status: options?.rejectAfterRevisionLimit ? "REJECTED" : "NEEDS_REVISION",
       rejectionReason: `Exceeded maximum of ${maxRevisions} revision cycles without approval.`,
       traces,
     };

@@ -41,8 +41,14 @@ import type {
 } from "../multiagent/MultiAgentTypes.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
+import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
 import { confirmationContextManager } from "../conversation/ConfirmationContextManager.ts";
 import { conversationStateManager } from "../conversation/ConversationStateManager.ts";
+import { goalParser } from "../planner/GoalParser.ts";
+import { hashArgs } from "../planner/CheckpointManager.ts";
+import { planStore } from "../planner/PlanStore.ts";
+import { taskOrchestrator, type OrchestratedTaskPlan } from "../planner/TaskOrchestrator.ts";
+import type { PlanStep } from "../planner/PlannerTypes.ts";
 import type {
   BoundedRetryState,
   CodingEngineerRequest,
@@ -60,10 +66,107 @@ export const MAX_CODING_DIAGNOSIS_RETRIES = 2;
 
 export class AutonomousCodingEngineer {
   private _isCancelled = false;
+  private _cancelledTasks = new Map<string, string>();
   private _cancellationReason?: string;
   private _pendingPlan?: CodingExecutionPlan;
   private _lastIssueNodeId?: string;
   private _lastScope?: { ownerId: string; projectId: string };
+  private _activeCanonicalPlanIds = new Map<string, string>();
+
+  private async _ensureCanonicalCodingPlan(
+    request: CodingEngineerRequest,
+    taskId: string,
+  ): Promise<{ planId: string; diagStepId: string; applyStepId: string; verifyStepId: string }> {
+    const planId = request.planId || this._activeCanonicalPlanIds.get(taskId) || `coding_plan_${taskId}`;
+    this._activeCanonicalPlanIds.set(taskId, planId);
+    const existing = await planStore.getPlan(planId);
+    if (existing) {
+      if (existing.status === "created" || existing.status === "paused" || existing.status === "waiting_for_approval") {
+        taskOrchestrator.transitionPlan(existing as OrchestratedTaskPlan, "running", {
+          actor: "coordinator",
+          reason: `Coding engineer workflow '${taskId}' active.`,
+        });
+        await planStore.savePlanAtomic(existing, existing.version);
+      }
+      const firstId = existing.steps[0]?.id || "coding_step_diagnose";
+      const midId = existing.steps[1]?.id || firstId;
+      const lastId = existing.steps[existing.steps.length - 1]?.id || midId;
+      return { planId, diagStepId: firstId, applyStepId: midId, verifyStepId: lastId };
+    }
+
+    const parsedGoal = goalParser.parse(request.goal || "Autonomous coding task");
+    const steps: PlanStep[] = [
+      {
+        id: "coding_step_diagnose",
+        phase: "inspect",
+        description: `Diagnose and prepare scoped patch: ${parsedGoal.objective}`,
+        toolName: "analyzeProject",
+        toolArgs: {},
+        argsHash: hashArgs({}),
+        requiredCapabilities: [],
+        dependsOn: [],
+        status: "pending",
+        isDestructive: false,
+        checkpointRequired: false,
+        maxRetries: 0,
+        retryCount: 0,
+        assignedAgent: "coder",
+      },
+      {
+        id: "coding_step_apply",
+        phase: "verify",
+        description: "Apply approved ChangeSet atomically",
+        toolName: "verifyWorkflow",
+        toolArgs: {},
+        argsHash: hashArgs({}),
+        requiredCapabilities: [],
+        dependsOn: ["coding_step_diagnose"],
+        status: "pending",
+        isDestructive: false,
+        checkpointRequired: false,
+        maxRetries: 0,
+        retryCount: 0,
+        assignedAgent: "executor",
+      },
+      {
+        id: "coding_step_verify",
+        phase: "verify",
+        description: "Run engineering verification checks",
+        toolName: "verifyWorkflow",
+        toolArgs: {},
+        argsHash: hashArgs({}),
+        requiredCapabilities: [],
+        dependsOn: ["coding_step_apply"],
+        status: "pending",
+        isDestructive: false,
+        checkpointRequired: false,
+        maxRetries: 0,
+        retryCount: 0,
+        assignedAgent: "verifier",
+      },
+    ];
+
+    const created = await taskOrchestrator.createCanonicalTrackedPlan({
+      planId,
+      goal: parsedGoal,
+      steps,
+      sourceCoordinator: "coding",
+      externalCorrelationId: taskId,
+      ownerId: request.ownerId,
+      projectId: request.projectId || request.project,
+    });
+    taskOrchestrator.transitionPlan(created, "running", {
+      actor: "coordinator",
+      reason: `Coding workflow '${taskId}' started.`,
+    });
+    await planStore.savePlanAtomic(created, created.version);
+    return {
+      planId,
+      diagStepId: "coding_step_diagnose",
+      applyStepId: "coding_step_apply",
+      verifyStepId: "coding_step_verify",
+    };
+  }
 
   /**
    * Main entrypoint for autonomous coding workflows.
@@ -73,9 +176,10 @@ export class AutonomousCodingEngineer {
     const rawGoal = (request.goal || "").trim();
     const lower = rawGoal.toLowerCase();
 
-    // ── 0. Cancellation Check ───────────────────────────────────────────────
-    if (this._isCancelled || /\b(ruko|stop|cancel|halt|ruk jao)\b/i.test(lower)) {
+    // ── 0. Cancellation Check (consume pending cancel without trapping words like "stop" in technical goals)
+    if (this._isCancelled || this._cancelledTasks.has(taskId) || /\b(ruko|ruk jao)\b/i.test(lower)) {
       this._isCancelled = false;
+      this._cancelledTasks.delete(taskId);
       return {
         taskId,
         status: "CANCELLED",
@@ -95,7 +199,20 @@ export class AutonomousCodingEngineer {
       };
     }
 
-    // ── Handle Unsolicited "Haan" / Plain-Text Confirmations ────────────────
+    // ── Canonical TaskPlan Helper Binding (Phase 17.7) ──────────────────────
+    const canonicalPlanId = request.planId || `coding_plan_${taskId}`;
+    this._activeCanonicalPlanIds.set(taskId, canonicalPlanId);
+    if (request.planId) {
+      const existing = await planStore.getPlan(request.planId);
+      if (existing) {
+        if (existing.ownerId && request.ownerId && existing.ownerId !== request.ownerId) {
+          throw new Error(`PLAN_OWNERSHIP_DENIED: Plan '${request.planId}' belongs to another operator.`);
+        }
+        if (existing.projectId && request.projectId && existing.projectId !== request.projectId) {
+          throw new Error(`CROSS_PROJECT_ACCESS_DENIED: Plan belongs to '${existing.projectId}'.`);
+        }
+      }
+    }
     const isAffirmative =
       /\b(haan|ha|yes|kar do|chalo kar do|theek hai|proceed|confirm|go ahead|ok)\b/i.test(lower) &&
       !/\b(nahi|not|cancel|mat|dont|no)\b/i.test(lower);
@@ -115,6 +232,7 @@ export class AutonomousCodingEngineer {
       // Fail closed until an explicit cryptographic single-use approvalToken is presented.
       return {
         taskId,
+        canonicalPlanId,
         status: "BLOCKED",
         blockReason: "APPROVAL_TOKEN_REQUIRED: Plain-text confirmations cannot authorize code modifications; present a valid cryptographic approval token.",
         requiresUserApproval: true,
@@ -136,6 +254,7 @@ export class AutonomousCodingEngineer {
         // never retrieve approvalToken from in-memory _pendingPlan.
         return {
           taskId,
+          canonicalPlanId,
           status: "BLOCKED",
           blockReason: "APPROVAL_TOKEN_REQUIRED: State-changing code modifications require a valid cryptographic approval token.",
           requiresUserApproval: true,
@@ -528,8 +647,36 @@ export class AutonomousCodingEngineer {
       `Tests: ${executionPlan.tests.join(", ")}\n\n` +
       `${executionPlan.approvalPrompt}`;
 
+    const canonicalMeta = await this._ensureCanonicalCodingPlan(request, taskId).catch(() => ({
+      planId: canonicalPlanId,
+      diagStepId: "coding_step_diagnose",
+      applyStepId: "coding_step_apply",
+      verifyStepId: "coding_step_verify",
+    }));
+    const trackedPlanId = canonicalMeta.planId;
+    await taskOrchestrator.recordAgentHandoff(trackedPlanId, {
+      stepId: canonicalMeta.diagStepId,
+      fromAgent: "coder",
+      toAgent: "security_gate",
+      action: "await_human_approval",
+      status: "recorded",
+      notes: `changeSetId=${changeSet.changeSetId}`,
+    }, { ownerId: request.ownerId, projectId: request.projectId || request.project }).catch(() => {});
+    await taskOrchestrator.syncExternalExecutionOutcome(trackedPlanId, {
+      stepId: canonicalMeta.diagStepId,
+      actor: "coordinator",
+      targetStepStatus: "completed",
+      targetPlanStatus: "waiting_for_approval",
+      verificationStatus: "verified_success",
+      output: executionPlan,
+      ownerId: request.ownerId,
+      projectId: request.projectId || request.project,
+      reason: "Diagnosis & ChangeSet prepared; awaiting human approval.",
+    }).catch(() => {});
+
     return {
       taskId,
+      canonicalPlanId: trackedPlanId,
       status: "AWAITING_USER_APPROVAL",
       rootCauseAnalysis: rootCause,
       executionPlan,
@@ -570,12 +717,33 @@ export class AutonomousCodingEngineer {
     request: CodingEngineerRequest,
     taskId: string
   ): Promise<CodingEngineerResult> {
+    const canonicalMeta = await this._ensureCanonicalCodingPlan(request, taskId).catch(() => ({
+      planId: request.planId || `coding_plan_${taskId}`,
+      diagStepId: "coding_step_diagnose",
+      applyStepId: "coding_step_apply",
+      verifyStepId: "coding_step_verify",
+    }));
+    const canonicalPlanId = canonicalMeta.planId;
+    const ownershipOpts = {
+      ownerId: request.ownerId,
+      projectId: request.projectId || request.project,
+    };
     const latestChangeSet = changeSetManager.getLatestChangeSet();
     const changeSetId = request.changeSetId || latestChangeSet?.changeSetId;
 
     if (!changeSetId) {
+      await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+        stepId: canonicalMeta.applyStepId,
+        actor: "coordinator",
+        targetStepStatus: "failed",
+        targetPlanStatus: "failed",
+        verificationStatus: "verified_failure",
+        error: "No active change set found to execute.",
+        ...ownershipOpts,
+      }).catch(() => {});
       return {
         taskId,
+        canonicalPlanId,
         status: "FAILED",
         requiresUserApproval: false,
         finalAnswer: "No active change set found to execute.",
@@ -688,8 +856,18 @@ export class AutonomousCodingEngineer {
           changeSetId,
           execRes.result.error || "Execution failed with non-zero exit code",
         );
+        await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+          stepId: canonicalMeta.applyStepId,
+          actor: "executor",
+          targetStepStatus: "failed",
+          targetPlanStatus: "failed",
+          verificationStatus: "verified_failure",
+          error: execRes.result.error || "Execution failed with non-zero exit code",
+          ...ownershipOpts,
+        }).catch(() => {});
         return {
           taskId,
+          canonicalPlanId,
           status: "FAILED",
           changeSet,
           requiresUserApproval: false,
@@ -725,8 +903,18 @@ export class AutonomousCodingEngineer {
           changeSetId,
           execRes.result.error || "Atomic patch transaction failed",
         );
+        await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+          stepId: canonicalMeta.applyStepId,
+          actor: "executor",
+          targetStepStatus: "failed",
+          targetPlanStatus: "failed",
+          verificationStatus: "verified_failure",
+          error: execRes.result.error || "Atomic patch transaction failed",
+          ...ownershipOpts,
+        }).catch(() => {});
         return {
           taskId,
+          canonicalPlanId,
           status: "FAILED",
           changeSet,
           requiresUserApproval: false,
@@ -852,8 +1040,18 @@ export class AutonomousCodingEngineer {
       }
 
       const effectiveIssueId = request.issueNodeId || this._lastIssueNodeId;
+      await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+        stepId: canonicalMeta.verifyStepId,
+        actor: "verifier",
+        targetStepStatus: "failed",
+        targetPlanStatus: "failed",
+        verificationStatus: "verified_failure",
+        error: verifRes.result.actualOutcome || "Real verification checks failed.",
+        ...ownershipOpts,
+      }).catch(() => {});
       return {
         taskId,
+        canonicalPlanId,
         status: "FAILED",
         changeSet,
         verificationReport,
@@ -966,12 +1164,58 @@ export class AutonomousCodingEngineer {
         : ["Checks remain UNVERIFIED until real build/test runners execute and exit 0"],
     };
 
+    // Converge verified/unverified outcome onto canonical TaskPlan (never mark UNVERIFIED as completed)
+    await taskOrchestrator.recordAgentHandoff(canonicalPlanId, {
+      stepId: canonicalMeta.applyStepId,
+      fromAgent: "security_gate",
+      toAgent: "executor",
+      action: "apply_changeset",
+      status: "completed",
+      notes: `changeSetId=${changeSetId}`,
+    }, ownershipOpts).catch(() => {});
+    await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+      stepId: canonicalMeta.applyStepId,
+      actor: "executor",
+      targetStepStatus: "completed",
+      verificationStatus: "verified_success",
+      output: appliedTransaction || { changeSetId },
+      ...ownershipOpts,
+    }).catch(() => {});
+    await taskOrchestrator.recordAgentHandoff(canonicalPlanId, {
+      stepId: canonicalMeta.verifyStepId,
+      fromAgent: "executor",
+      toAgent: "verifier",
+      action: "verify_changeset",
+      status: isVerified ? "completed" : "recorded",
+    }, ownershipOpts).catch(() => {});
+    await taskOrchestrator.syncExternalExecutionOutcome(canonicalPlanId, {
+      stepId: canonicalMeta.verifyStepId,
+      actor: "verifier",
+      targetStepStatus: isVerified ? "completed" : "outcome_unknown",
+      targetPlanStatus: isVerified ? "completed" : "outcome_unknown",
+      verificationStatus: isVerified ? "verified_success" : "outcome_unknown",
+      output: verificationReport,
+      reason: isVerified
+        ? "Approved ChangeSet verified."
+        : "UNVERIFIED: Executed without real build/test runner verification.",
+      ...ownershipOpts,
+    }).catch(() => {});
+    securityAuditLogger.logEvent({
+      eventType: isVerified ? "TOOL_ALLOW" : "SUSPICIOUS_TOOL_CALL",
+      actor: { identityId: request.ownerId || "coding_engineer", role: "standard", ipAddress: "127.0.0.1" },
+      target: { toolName: "autonomousCodingEngineer", resource: `planner:plan:${canonicalPlanId}` },
+      decision: "AUDIT",
+      reason: `Coding ChangeSet '${changeSetId}' finished -> canonical status '${isVerified ? "completed" : "outcome_unknown"}'.`,
+      riskLevel: isVerified ? "LOW" : "MEDIUM",
+    });
+
     this._pendingPlan = undefined;
     this._lastIssueNodeId = undefined;
     this._lastScope = undefined;
 
     return {
       taskId,
+      canonicalPlanId,
       status: "COMPLETED",
       changeSet,
       verificationReport,
@@ -1048,7 +1292,14 @@ export class AutonomousCodingEngineer {
   /**
    * Cancels any active autonomous coding task.
    */
-  public cancel(reason = "User requested cancellation"): void {
+  public cancel(reason = "User requested cancellation", taskId?: string): void {
+    if (taskId) {
+      this._cancelledTasks.set(taskId, reason);
+      if (this._pendingPlan?.planId === taskId) {
+        this._pendingPlan = undefined;
+      }
+      return;
+    }
     this._isCancelled = true;
     this._cancellationReason = reason;
     this._pendingPlan = undefined;
@@ -1068,6 +1319,7 @@ export class AutonomousCodingEngineer {
    */
   public reset(): void {
     this._isCancelled = false;
+    this._cancelledTasks.clear();
     this._cancellationReason = undefined;
     this._pendingPlan = undefined;
     this._lastIssueNodeId = undefined;

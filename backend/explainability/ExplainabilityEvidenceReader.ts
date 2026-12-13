@@ -15,12 +15,14 @@ import path from "path";
 import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
 import { planStore } from "../planner/PlanStore.ts";
 import { reminderStore } from "../reminders/ReminderStore.ts";
+import { selfCorrectionCoordinator } from "../recovery/SelfCorrectionCoordinator.ts";
+import type { RecoveryResult } from "../recovery/SelfCorrectionTypes.ts";
 import type { SecurityAuditEvent, CanonicalAuditRecord } from "../security/SecurityTypes.ts";
 import type { TaskPlan } from "../planner/PlannerTypes.ts";
 import type { TaskCheckpoint, OrchestratedTaskPlan } from "../planner/TaskOrchestrator.ts";
 import type { Reminder, ReminderOccurrence } from "../reminders/ReminderTypes.ts";
-import type { EvidenceRecord } from "./ExplainabilityTypes.ts";
-import { MAX_EVIDENCE_PER_EXPLANATION } from "./ExplainabilityTypes.ts";
+import type { EvidenceRecord, PaginationMeta } from "./ExplainabilityTypes.ts";
+import { MAX_EVIDENCE_PER_EXPLANATION, MAX_EXPLANATIONS_RETURNED } from "./ExplainabilityTypes.ts";
 
 export class ExplainabilityEvidenceReader {
   private _logFilePath: string;
@@ -143,6 +145,128 @@ export class ExplainabilityEvidenceReader {
   async getTaskPlan(planId: string, projectId?: string): Promise<OrchestratedTaskPlan | undefined> {
     if (!planId || typeof planId !== "string") return undefined;
     return (await planStore.getPlanWithProjectIsolation(planId.trim(), projectId?.trim())) as OrchestratedTaskPlan;
+  }
+
+  /**
+   * Bounded read-only listing of TaskPlans enforced by owner & project isolation.
+   */
+  async listTaskPlansForCaller(params: {
+    identityId: string;
+    role: string;
+    projectId?: string;
+    status?: string;
+    consistencyStatus?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<{ plans: OrchestratedTaskPlan[]; pagination: PaginationMeta }> {
+    const allPlans = (await planStore.listPlans()) as OrchestratedTaskPlan[];
+    const roleLower = (params.role || "").toLowerCase();
+    let filtered = allPlans;
+    if (roleLower !== "admin") {
+      filtered = filtered.filter((p) => p.ownerId === params.identityId);
+    }
+    if (params.projectId) {
+      filtered = filtered.filter((p) => p.projectId === params.projectId);
+    }
+    if (params.status) {
+      filtered = filtered.filter((p) => p.status === params.status);
+    }
+    if (params.consistencyStatus) {
+      filtered = filtered.filter(
+        (p) => (p.consistencyStatus || "UNVERIFIED") === params.consistencyStatus,
+      );
+    }
+    if (params.search && params.search.trim()) {
+      const q = params.search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (p) =>
+          p.id.toLowerCase().includes(q) ||
+          (p.goal?.objective || "").toLowerCase().includes(q) ||
+          (p.goal?.category || "").toLowerCase().includes(q) ||
+          (p.projectId || "").toLowerCase().includes(q),
+      );
+    }
+
+    filtered.sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt));
+
+    const limit = Math.min(Math.max(1, Number(params.limit) || 20), MAX_EXPLANATIONS_RETURNED);
+    const totalCount = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const page = Math.min(Math.max(1, Number(params.page) || 1), totalPages);
+    const offset = (page - 1) * limit;
+
+    return {
+      plans: filtered.slice(offset, offset + limit),
+      pagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages,
+        hasMore: offset + limit < totalCount,
+      },
+    };
+  }
+
+  /**
+   * Gather all explicitly correlated security audit events for a TaskPlan (and its checkpoints/steps/recoveries).
+   */
+  async getPlanRelatedAuditEvents(plan: OrchestratedTaskPlan): Promise<SecurityAuditEvent[]> {
+    const keys = new Set<string>([plan.id]);
+    if (plan.externalCorrelationId) keys.add(plan.externalCorrelationId);
+    for (const s of plan.steps) {
+      if (s.checkpointId) keys.add(s.checkpointId);
+      for (const rrId of s.recoveryResultIds || []) keys.add(rrId);
+    }
+    for (const cp of plan.approvalCheckpoints || []) keys.add(cp.id);
+    for (const rr of plan.recoveryResults || []) {
+      keys.add(rr.recoveryId);
+      keys.add(rr.failureId);
+    }
+
+    const inMem = securityAuditLogger.getRecentEvents(5000);
+    const seen = new Set<string>();
+    const matches: SecurityAuditEvent[] = [];
+
+    for (const e of inMem) {
+      const resource = String(e.target?.resource || "");
+      const metaPlanId = typeof e.metadata?.planId === "string" ? e.metadata.planId : "";
+      const metaCorr = typeof e.metadata?.correlationId === "string" ? e.metadata.correlationId : "";
+      const metaAuditCorr = typeof e.metadata?.auditCorrelationId === "string" ? e.metadata.auditCorrelationId : "";
+
+      const hit =
+        keys.has(metaPlanId) ||
+        keys.has(metaCorr) ||
+        keys.has(metaAuditCorr) ||
+        resource.includes(`:${plan.id}`) ||
+        resource.endsWith(plan.id) ||
+        Array.from(keys).some((k) => k !== plan.id && (resource.includes(k) || (e.reason || "").includes(k)));
+
+      if (hit) {
+        const uid = e.id || e.eventId || `${e.timestamp}_${e.eventType}_${resource}`;
+        if (!seen.has(uid)) {
+          seen.add(uid);
+          matches.push(e);
+        }
+      }
+    }
+
+    return matches;
+  }
+
+  /**
+   * Read-only lookup of recovery results linked to a canonical planId.
+   */
+  getRecoveryRecordsForPlan(planId: string): RecoveryResult[] {
+    const history = selfCorrectionCoordinator.getHistory();
+    const matchingFailureIds = new Set(
+      history.failures
+        .filter((f) => f.taskId === planId || f.context?.planId === planId)
+        .map((f) => f.id),
+    );
+    return history.results.filter(
+      (r) => r.planId === planId || matchingFailureIds.has(r.failureId),
+    );
   }
 
   /**

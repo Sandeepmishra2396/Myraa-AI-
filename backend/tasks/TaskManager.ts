@@ -12,6 +12,7 @@
  * the original server.ts behaviour.
  */
 
+import crypto from "crypto";
 import path from "path";
 import { spawn, execSync } from "child_process";
 import * as fs from "fs";
@@ -51,7 +52,7 @@ export function initTaskManagerLoggers(
 // ---------------------------------------------------------------------------
 export const DESKTOP_AGENT_URL =
   process.env.DESKTOP_AGENT_URL || "http://127.0.0.1:8765";
-export const DESKTOP_AGENT_TIMEOUT = 25_000; // ms
+export const DESKTOP_AGENT_TIMEOUT = 30_000; // ms (aligned with Planner DEFAULT_RETRY_POLICY.timeoutMs)
 
 /**
  * Resolves the authentication bearer token for the desktop agent daemon.
@@ -307,6 +308,29 @@ export async function ensureDesktopAgent(): Promise<void> {
 }
 
 const activeControllers = new Set<AbortController>();
+const activeExecutionIds = new Set<string>();
+
+/**
+ * Best-effort authenticated cancellation RPC to the local Python desktop agent
+ * so aborted or timed-out subprocesses terminate cleanly without lingering orphans.
+ */
+function notifyDesktopAgentCancel(executionId?: string, cancelAll = false): void {
+  if (!desktopAgentVerified && activeExecutionIds.size === 0) return;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 1500);
+  if (typeof (t as any).unref === "function") (t as any).unref();
+  fetch(`${DESKTOP_AGENT_URL}/cancel`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+    },
+    body: JSON.stringify(cancelAll ? { all: true } : { execution_id: executionId }),
+    signal: ctrl.signal,
+  })
+    .catch(() => { /* best effort when agent offline or in unit tests */ })
+    .finally(() => clearTimeout(t));
+}
 
 /** Abort all currently executing desktop tool requests immediately. */
 export function abortAllDesktopExecutions(): void {
@@ -314,6 +338,10 @@ export function abortAllDesktopExecutions(): void {
     try { controller.abort(); } catch { /* ignore */ }
   }
   activeControllers.clear();
+  if (activeExecutionIds.size > 0 || desktopAgentVerified) {
+    notifyDesktopAgentCancel(undefined, true);
+  }
+  activeExecutionIds.clear();
   console.log("[TaskManager] Aborted all active desktop agent executions.");
 }
 
@@ -324,7 +352,11 @@ export function abortAllDesktopExecutions(): void {
 export async function callDesktopAgent(
   tool: string,
   args: Record<string, unknown>,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  if (options?.signal?.aborted) {
+    return { ok: false, error: "Desktop tool execution aborted by cancellation or Emergency Stop." };
+  }
   const isCloud =
     (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
     process.env.SORA_LAUNCHED_BY !== "electron" &&
@@ -424,36 +456,64 @@ export async function callDesktopAgent(
   if (!desktopAgentVerified) {
     await ensureDesktopAgent();
   }
+  if (options?.signal?.aborted) {
+    return { ok: false, error: "Desktop tool execution aborted by cancellation or Emergency Stop." };
+  }
+
+  const executionId = crypto.randomUUID();
   const controller = new AbortController();
   activeControllers.add(controller);
+  activeExecutionIds.add(executionId);
   const startRpcMs = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onExternalAbort = () => {
+    try {
+      controller.abort();
+    } catch { /* ignore */ }
+    notifyDesktopAgentCancel(executionId, false);
+  };
+  if (options?.signal) {
+    options.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
   try {
     _logCommand(`EXECUTE ${effectiveTool} ${JSON.stringify(effectiveArgs)}`);
-    _logJson("info", "tool_execute", { tool: effectiveTool, args: effectiveArgs });
+    _logJson("info", "tool_execute", { tool: effectiveTool, executionId, args: effectiveArgs });
     const rawTimeoutSec =
       typeof effectiveArgs?.timeout === "number" && Number.isFinite(effectiveArgs.timeout)
         ? Math.max(1, Math.min(120, Math.floor(effectiveArgs.timeout)))
         : undefined;
+    const baseTimeoutMs =
+      typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+        ? Math.max(500, options.timeoutMs)
+        : DESKTOP_AGENT_TIMEOUT;
     const rpcTimeoutMs =
       rawTimeoutSec !== undefined
-        ? Math.min(130_000, Math.max(DESKTOP_AGENT_TIMEOUT, (rawTimeoutSec + 5) * 1000))
-        : DESKTOP_AGENT_TIMEOUT;
-    const timer = setTimeout(
-      () => controller.abort(),
-      rpcTimeoutMs,
-    );
+        ? Math.min(130_000, Math.max(baseTimeoutMs, (rawTimeoutSec + 5) * 1000))
+        : baseTimeoutMs;
+    timer = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch { /* ignore */ }
+      notifyDesktopAgentCancel(executionId, false);
+    }, rpcTimeoutMs);
+    if (typeof (timer as any).unref === "function") (timer as any).unref();
 
     const res = await fetch(`${DESKTOP_AGENT_URL}/execute`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+        "X-Execution-Id": executionId,
       },
-      body: JSON.stringify({ tool: effectiveTool, args: effectiveArgs }),
+      body: JSON.stringify({ tool: effectiveTool, args: effectiveArgs, execution_id: executionId }),
       signal: controller.signal,
     });
-    clearTimeout(timer);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
 
     if (!res.ok) {
       runtimeMetrics.incrementCounter("desktop_agent_rpc_errors_total");
@@ -496,9 +556,10 @@ export async function callDesktopAgent(
       (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
       process.env.SORA_LAUNCHED_BY !== "electron" &&
       process.env.MYRAA_LOCAL_DESKTOP !== "true";
+    const isAbort = err?.name === "AbortError" || options?.signal?.aborted || controller.signal.aborted;
     const msg =
-      err?.name === "AbortError"
-        ? "Desktop agent timed out or aborted by emergency stop."
+      isAbort
+        ? "Desktop agent timed out or aborted by cancellation/emergency stop."
         : isCloudFallback
         ? "Windows desktop companion is not currently connected. Please ensure MYRAA is running on your PC."
         : "Desktop agent is not running. Start it with: uvicorn desktop_agent.main:app --port 8765";
@@ -506,7 +567,12 @@ export async function callDesktopAgent(
     _logJson("error", "tool_unreachable", { tool, error: msg });
     return { ok: false, error: msg };
   } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (options?.signal) {
+      options.signal.removeEventListener("abort", onExternalAbort);
+    }
     activeControllers.delete(controller);
+    activeExecutionIds.delete(executionId);
   }
 }
 

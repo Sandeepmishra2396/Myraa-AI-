@@ -290,6 +290,8 @@ export interface CodingEngineerRequest {
   issueNodeId?: string;
   conversationalConfirmation?: string;
   contextId?: string;
+  /** Optional linked canonical TaskOrchestrator planId (Phase 17.7). */
+  planId?: string;
 }
 
 export interface CodingEngineerResult {
@@ -327,6 +329,8 @@ export interface CodingEngineerResult {
   };
   approvalPrompt?: string;
   blockReason?: string;
+  /** Canonical TaskOrchestrator planId synchronized for this coding workflow (Phase 17.7). */
+  canonicalPlanId?: string;
   requiresUserApproval: boolean;
   finalAnswer: string;
 }

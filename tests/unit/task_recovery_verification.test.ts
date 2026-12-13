@@ -156,7 +156,7 @@ describe("Phase 11.3: Task Recovery, Execution Evidence & Verified Completion", 
     s2.status = "in_progress";
     s2.startedAt = new Date().toISOString();
 
-    const s3 = makeStep("step-3", "reportOutcome", ["step-2"]);
+    const s3 = makeStep("step-3", "_report", ["step-2"]);
 
     const plan = makePlan("plan-crash-during", [s1, s2, s3]);
     plan.status = "running";
@@ -188,7 +188,7 @@ describe("Phase 11.3: Task Recovery, Execution Evidence & Verified Completion", 
     const s2 = makeStep("step-2", "write_file", ["step-1"], true, { path: testFilePath });
     s2.status = "in_progress";
 
-    const s3 = makeStep("step-3", "reportOutcome", ["step-2"]);
+    const s3 = makeStep("step-3", "_report", ["step-2"]);
 
     const plan = makePlan("plan-env-verified", [s1, s2, s3]);
     plan.status = "running";
@@ -228,7 +228,7 @@ describe("Phase 11.3: Task Recovery, Execution Evidence & Verified Completion", 
     const s2 = makeStep("step-2", "write_file", ["step-1"], true, { path: nonExistentPath });
     s2.status = "in_progress";
 
-    const s3 = makeStep("step-3", "reportOutcome", ["step-2"]);
+    const s3 = makeStep("step-3", "_report", ["step-2"]);
 
     const plan = makePlan("plan-env-unverified", [s1, s2, s3]);
     plan.status = "running";
@@ -273,7 +273,7 @@ describe("Phase 11.3: Task Recovery, Execution Evidence & Verified Completion", 
       observedState: "File not found",
     };
 
-    const s3 = makeStep("step-3", "reportOutcome", ["step-2"]);
+    const s3 = makeStep("step-3", "_report", ["step-2"]);
     s3.status = "completed";
 
     const plan = makePlan("plan-eval-integrity", [s1, s2, s3]);
@@ -297,14 +297,14 @@ describe("Phase 11.3: Task Recovery, Execution Evidence & Verified Completion", 
     s1.status = "completed";
     s1.completedAt = new Date().toISOString();
 
-    const s2 = makeStep("step-2", "fetchExternalContext", ["step-1"]);
+    const s2 = makeStep("step-2", "researchWeb", ["step-1"]);
     s2.status = "completed";
     s2.completedAt = new Date().toISOString();
 
-    const s3 = makeStep("step-3", "inspectCode", ["step-2"]);
+    const s3 = makeStep("step-3", "searchProjectCode", ["step-2"]);
     s3.status = "in_progress"; // Non-destructive step interrupted
 
-    const s4 = makeStep("step-4", "reportSummary", ["step-3"]);
+    const s4 = makeStep("step-4", "_report", ["step-3"]);
 
     const plan = makePlan("plan-checkpoint-recovery", [s1, s2, s3, s4]);
     orchestrator.createCheckpoint(plan, { stepId: "step-2", boundaryType: "post_verification" });
@@ -678,7 +678,7 @@ describe("Phase 11.3.1: Postcondition Verification, Dependency Safety & Completi
     });
 
     it("2.5 Step depending on multiple predecessors (one completed, one unverified) blocks destructive downstream", () => {
-      const s1 = makeStep("step-1", "inspectCode", [], false);
+      const s1 = makeStep("step-1", "searchProjectCode", [], false);
       s1.status = "completed";
 
       const s2 = makeStep("step-2", "write_file", [], true, { path: "intermediate.txt" });

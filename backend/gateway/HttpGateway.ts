@@ -40,6 +40,8 @@ import {
 import { GoogleGenAI } from "@google/genai";
 import {
   assertWithinWorkspace,
+  isPathWithinWorkspace,
+  isPathWithinSafeRoots,
   requireLocalhost,
   sanitizeError,
   safeSsrfFetch,
@@ -1194,6 +1196,189 @@ export function createHttpApp(): express.Application {
       res.status(200).json({ ok: true, explanation: sanitized });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  // Helper for Phase 17.9 Plan & Step Explainability routes
+  const toExplainSecurityContext = (req: any, requestedProjectId?: string) => {
+    const authCtx: AuthenticatedHttpContext = req.authContext;
+    return {
+      identityId: authCtx.identityId,
+      role: (authCtx.role || "user") as any,
+      sessionId: authCtx.sessionId,
+      deviceId: authCtx.deviceId,
+      ipAddress: authCtx.ipAddress,
+      isLocal: authCtx.isLocal,
+      isStepUpAuthenticated: authCtx.isStepUpAuthenticated,
+      projectId:
+        typeof req.headers?.["x-project-id"] === "string" && req.headers["x-project-id"].trim()
+          ? req.headers["x-project-id"].trim()
+          : requestedProjectId,
+    };
+  };
+
+  const sendExplainRouteError = (res: any, err: any) => {
+    const msg = String(err?.message || err || "");
+    if (msg.startsWith("UNAUTHORIZED")) {
+      return res.status(401).json({ error: sanitizeError(msg) });
+    }
+    if (
+      msg.startsWith("PERMISSION_DENIED") ||
+      msg.startsWith("PLAN_OWNERSHIP_DENIED") ||
+      msg.startsWith("CROSS_PROJECT_ACCESS_DENIED")
+    ) {
+      return res.status(403).json({ error: sanitizeError(msg) });
+    }
+    if (msg.startsWith("PLAN_NOT_FOUND") || msg.startsWith("STEP_NOT_FOUND")) {
+      return res.status(404).json({ error: sanitizeError(msg) });
+    }
+    return res.status(500).json({ error: sanitizeError(msg) });
+  };
+
+  app.get("/api/explain/plans", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+      const statusFilter =
+        typeof req.query?.status === "string" && req.query.status.trim()
+          ? req.query.status.trim()
+          : undefined;
+      const consistencyStatus =
+        typeof req.query?.consistencyStatus === "string" && req.query.consistencyStatus.trim()
+          ? req.query.consistencyStatus.trim()
+          : undefined;
+      const search =
+        typeof req.query?.q === "string" && req.query.q.trim()
+          ? req.query.q.trim()
+          : typeof req.query?.search === "string" && req.query.search.trim()
+            ? req.query.search.trim()
+            : undefined;
+      const page = req.query?.page !== undefined ? Number(req.query.page) : undefined;
+      const limit = req.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+
+      const { explainabilityService } = await import("../explainability/ExplainabilityService.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const result = await explainabilityService.listExplainablePlans(
+        toExplainSecurityContext(req),
+        {
+          projectId: requestedProjectId,
+          status: statusFilter,
+          consistencyStatus,
+          search,
+          page,
+          limit,
+        },
+      );
+      const { sanitized } = outputDataFirewall.sanitizeResult(result, {
+        toolName: "GET /api/explain/plans",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+      res.status(200).json({ ok: true, ...sanitized });
+    } catch (e: any) {
+      sendExplainRouteError(res, e);
+    }
+  });
+
+  app.get("/api/explain/plans/:id", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+      const page = req.query?.page !== undefined ? Number(req.query.page) : undefined;
+      const limit = req.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+
+      const { explainabilityService } = await import("../explainability/ExplainabilityService.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const explanation = await explainabilityService.explainPlanExecution(
+        toExplainSecurityContext(req),
+        {
+          planId: String(req.params.id || ""),
+          projectId: requestedProjectId,
+          page,
+          limit,
+        },
+      );
+      const { sanitized } = outputDataFirewall.sanitizeResult(explanation, {
+        toolName: "GET /api/explain/plans/:id",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+      res.status(200).json({ ok: true, explanation: sanitized });
+    } catch (e: any) {
+      sendExplainRouteError(res, e);
+    }
+  });
+
+  app.get("/api/explain/plans/:id/steps/:stepId", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+      const page = req.query?.page !== undefined ? Number(req.query.page) : undefined;
+      const limit = req.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+
+      const { explainabilityService } = await import("../explainability/ExplainabilityService.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const explanation = await explainabilityService.explainStepExecution(
+        toExplainSecurityContext(req),
+        {
+          planId: String(req.params.id || ""),
+          stepId: String(req.params.stepId || ""),
+          projectId: requestedProjectId,
+          page,
+          limit,
+        },
+      );
+      const { sanitized } = outputDataFirewall.sanitizeResult(explanation, {
+        toolName: "GET /api/explain/plans/:id/steps/:stepId",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+      res.status(200).json({ ok: true, explanation: sanitized });
+    } catch (e: any) {
+      sendExplainRouteError(res, e);
+    }
+  });
+
+  app.post("/api/explain/plans/:id/verify", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const requestedProjectId =
+        typeof req.body?.projectId === "string" && req.body.projectId.trim()
+          ? req.body.projectId.trim()
+          : typeof req.query?.projectId === "string" && req.query.projectId.trim()
+            ? req.query.projectId.trim()
+            : undefined;
+
+      const { explainabilityService } = await import("../explainability/ExplainabilityService.ts");
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const verification = await explainabilityService.verifyPlanReadOnly(
+        toExplainSecurityContext(req),
+        {
+          planId: String(req.params.id || ""),
+          projectId: requestedProjectId,
+        },
+      );
+      const { sanitized } = outputDataFirewall.sanitizeResult(verification, {
+        toolName: "POST /api/explain/plans/:id/verify",
+        sessionId: authCtx.sessionId,
+        ipAddress: authCtx.ipAddress,
+      });
+      res.status(200).json({ ok: true, ...sanitized });
+    } catch (e: any) {
+      sendExplainRouteError(res, e);
     }
   });
 
@@ -2392,7 +2577,57 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Agent Planner REST API (Phase 5 + Stage 10.3 P2) ────────────────────
+  // ── Agent Planner REST API (Phase 5 + Stage 10.3 P2 + Phase 17.2) ───────
+  const validatePlanRouteAccess = async (
+    req: any,
+    res: any,
+    planId: string,
+    requireWrite: boolean,
+  ): Promise<{ plan: any; resolvedProjectId?: string } | null> => {
+    const authCtx: AuthenticatedHttpContext = req.authContext;
+    const role = String(authCtx?.role || "").toLowerCase();
+    const actorId = authCtx?.identityId || "unknown";
+
+    const { plannerCoordinator, resolveCanonicalProjectId } = await import("../planner/PlannerCoordinator.ts");
+    const requestedProjectId = req.body?.projectId ?? req.query?.projectId;
+    let resolvedProjectId: string | undefined;
+    if (requestedProjectId !== undefined && requestedProjectId !== null && String(requestedProjectId).trim() !== "") {
+      const resolution = await resolveCanonicalProjectId(requestedProjectId, {
+        secContext: authCtx,
+        requireAuthorizedContext: requireWrite,
+      });
+      if (resolution.status === "unauthorized") {
+        res.status(403).json({ error: `FORBIDDEN_PROJECT_ACCESS: ${resolution.reason}` });
+        return null;
+      }
+      if (resolution.status === "invalid") {
+        res.status(404).json({ error: `INVALID_PROJECT_ID: ${resolution.reason}` });
+        return null;
+      }
+      if (resolution.status === "resolved") {
+        resolvedProjectId = resolution.projectId;
+      }
+    }
+
+    const plan = await plannerCoordinator.getPlan(planId);
+    if (!plan) {
+      res.status(404).json({ error: "Plan not found." });
+      return null;
+    }
+
+    if (plan.ownerId && role !== "admin" && plan.ownerId !== actorId) {
+      res.status(403).json({ error: "FORBIDDEN_PLAN_OWNER: You do not own this task plan." });
+      return null;
+    }
+
+    if (resolvedProjectId && plan.projectId !== resolvedProjectId) {
+      res.status(403).json({ error: "CROSS_PROJECT_ACCESS_DENIED: Plan does not belong to the specified project." });
+      return null;
+    }
+
+    return { plan, resolvedProjectId };
+  };
+
   app.post("/api/planner/plan", requireAuthenticatedClient, requireLlmRateLimit("planner:plan", "expensive"), async (req: any, res) => {
     try {
       if (!assertWriteRoleAllowed(req, res)) return;
@@ -2404,10 +2639,6 @@ export function createHttpApp(): express.Application {
       if (!goal.trim()) return res.status(400).json({ error: "Goal text is required." });
 
       // Stage 10.3 P2: Explicit canonical project resolution with authenticated caller check.
-      // A client-supplied projectId is only a requested identifier — validate existence &
-      // caller write authorization before stamping. Reject invalid/unknown/unauthorized
-      // project selection rather than falling back to an unrelated or globally active project.
-      // When omitted, the plan remains unscoped (never infers global active project).
       let resolvedProjectId: string | undefined;
       if (req.body?.projectId !== undefined && req.body?.projectId !== null) {
         const resolution = await resolveCanonicalProjectId(req.body.projectId, {
@@ -2425,10 +2656,17 @@ export function createHttpApp(): express.Application {
         }
       }
 
-      const plan = await plannerCoordinator.createPlan(
-        goal,
-        resolvedProjectId ? { projectId: resolvedProjectId } : undefined,
-      );
+      const rawBudget =
+        req.body?.budget && typeof req.body.budget === "object" && !Array.isArray(req.body.budget)
+          ? req.body.budget
+          : undefined;
+
+      const plan = await plannerCoordinator.createPlan(goal, {
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+        ownerId: actorId,
+        ownerRole: req.authContext?.role,
+        ...(rawBudget ? { budget: rawBudget } : {}),
+      });
       res.status(201).json({
         planId: plan.id,
         status: plan.status,
@@ -2437,16 +2675,33 @@ export function createHttpApp(): express.Application {
         category: plan.goal.category,
         requiresModification: plan.goal.requiresModification,
         projectId: plan.projectId,
+        ownerId: plan.ownerId,
+        budget: plan.budget,
+        budgetUsage: plan.budgetUsage,
       });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
 
-  app.get("/api/planner/plans", requireAuthenticatedClient, async (_req, res) => {
+  app.get("/api/planner/plans", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      const role = String(authCtx?.role || "").toLowerCase();
+      const requestedProjectId =
+        typeof req.query?.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const plans = await plannerCoordinator.listPlans();
+      let plans = await plannerCoordinator.listPlans();
+      if (role !== "admin") {
+        plans = plans.filter((p) => p.ownerId === authCtx.identityId);
+      }
+      if (requestedProjectId) {
+        plans = plans.filter((p) => p.projectId === requestedProjectId);
+      }
       res.json({
         plans: plans.map((p) => ({
           id: p.id,
@@ -2455,6 +2710,8 @@ export function createHttpApp(): express.Application {
           category: p.goal.category,
           stepCount: p.steps.length,
           completedSteps: p.steps.filter((s) => s.status === "completed").length,
+          projectId: p.projectId,
+          ownerId: p.ownerId,
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,
         })),
@@ -2465,12 +2722,18 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  app.get("/api/planner/plans/:id", requireAuthenticatedClient, async (req, res) => {
+  app.get("/api/planner/plans/:id", requireAuthenticatedClient, async (req: any, res) => {
     try {
-      const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const plan = await plannerCoordinator.getPlan(req.params.id);
-      if (!plan) return res.status(404).json({ error: "Plan not found." });
-      res.json(plan);
+      if (!assertNonGuestRoleAllowed(req, res)) return;
+      const access = await validatePlanRouteAccess(req, res, req.params.id, false);
+      if (!access) return;
+      const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
+      const safePlan = sanitizeStructuredPayload(access.plan, outputDataFirewall, {
+        toolName: "GET /api/planner/plans/:id",
+        sessionId: req.authContext?.sessionId,
+        ipAddress: req.authContext?.ipAddress,
+      });
+      res.json(safePlan);
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
@@ -2482,14 +2745,23 @@ export function createHttpApp(): express.Application {
       const actorId = req.authContext?.identityId || "unknown";
       if (!(await assertSystemNotHalted(res, actorId, `planner:execute:${req.params.id}`))) return;
 
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const plan = await plannerCoordinator.executePlan(req.params.id);
+      const plan = await plannerCoordinator.executePlan(req.params.id, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+        ownerId: actorId,
+        callerRole: req.authContext?.role,
+      });
       res.json({
         planId: plan.id,
         status: plan.status,
         pendingCheckpointId: plan.pendingCheckpointId,
         completedSteps: plan.steps.filter((s) => s.status === "completed").length,
         totalSteps: plan.steps.length,
+        budget: plan.budget,
+        budgetUsage: plan.budgetUsage,
         verificationReport: plan.verificationReport || null,
       });
     } catch (e: any) {
@@ -2503,8 +2775,15 @@ export function createHttpApp(): express.Application {
       const actorId = req.authContext?.identityId || "unknown";
       if (!(await assertSystemNotHalted(res, actorId, `planner:pause:${req.params.id}`))) return;
 
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const plan = await plannerCoordinator.pausePlan(req.params.id);
+      const plan = await plannerCoordinator.pausePlan(req.params.id, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+        ownerId: actorId,
+        callerRole: req.authContext?.role,
+      });
       res.json({ planId: plan.id, status: plan.status });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -2517,9 +2796,140 @@ export function createHttpApp(): express.Application {
       const actorId = req.authContext?.identityId || "unknown";
       if (!(await assertSystemNotHalted(res, actorId, `planner:resume:${req.params.id}`))) return;
 
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const plan = await plannerCoordinator.resumePlan(req.params.id);
+      const plan = await plannerCoordinator.resumePlan(req.params.id, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+        ownerId: actorId,
+        callerRole: req.authContext?.role,
+      });
       res.json({ planId: plan.id, status: plan.status });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  app.post("/api/planner/plans/:id/cancel", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
+      const reason =
+        typeof req.body?.reason === "string" && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : "Plan cancelled by operator";
+      const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
+      const plan = await plannerCoordinator.cancelPlan(req.params.id, reason, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+      });
+      if (!plan) {
+        return res.status(404).json({ error: `Plan '${req.params.id}' not found.` });
+      }
+      res.json({
+        planId: plan.id,
+        status: plan.status,
+        cancelledAt: plan.cancelledAt,
+        cancellationReason: plan.cancellationReason,
+      });
+    } catch (e: any) {
+      const msg = sanitizeError(e?.message || e);
+      if (/Cannot cancel plan/i.test(msg)) {
+        return res.status(409).json({ error: msg });
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post("/api/planner/plans/:id/recover", requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      const actorId = req.authContext?.identityId || "unknown";
+      if (!(await assertSystemNotHalted(res, actorId, `planner:recover:${req.params.id}`))) return;
+
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
+      const forceReconciliation =
+        req.body?.forceReconciliation === true || req.body?.forceReconciliation === "true";
+      const authorizeContinuationSteps = Array.isArray(req.body?.authorizeContinuationSteps)
+        ? req.body.authorizeContinuationSteps.filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+        : undefined;
+
+      const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      const result = await plannerCoordinator.recoverPlan(req.params.id, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+        callerIdentity: actorId,
+        callerRole: req.authContext?.role,
+        forceReconciliation,
+        authorizeContinuationSteps,
+        securityContext: req.authContext,
+      });
+
+      securityAuditLogger.logEvent({
+        eventType: result.recovered ? "TOOL_ALLOW" : "TOOL_BLOCKED",
+        actor: {
+          identityId: actorId,
+          role: req.authContext?.role,
+          ipAddress: req.authContext?.ipAddress || "127.0.0.1",
+          sessionId: req.authContext?.sessionId,
+          isLocal: req.authContext?.isLocal,
+        },
+        target: { toolName: "POST /api/planner/plans/:id/recover", resource: `planner:plan:${req.params.id}` },
+        decision: result.recovered ? "ALLOW" : "BLOCK",
+        reason: result.reason || `Recovery finished with status '${result.plan?.status || "unknown"}'.`,
+        riskLevel: result.recovered ? "MEDIUM" : "HIGH",
+      });
+
+      if (!result.recovered) {
+        const reasonText = result.reason || "Recovery failed.";
+        if (/CROSS_PROJECT|CROSS_ROLE/i.test(reasonText)) {
+          return res.status(403).json({ ...result, error: reasonText });
+        }
+        if (/PLAN_NOT_FOUND/i.test(reasonText)) {
+          return res.status(404).json({ ...result, error: reasonText });
+        }
+        if (/EMERGENCY_STOP/i.test(reasonText)) {
+          return res.status(503).json({ ...result, error: reasonText });
+        }
+        if (/SECURITY_LOCKDOWN/i.test(reasonText)) {
+          return res.status(423).json({ ...result, error: reasonText });
+        }
+        return res.status(409).json({ ...result, error: reasonText });
+      }
+
+      const requiresHumanIntervention =
+        result.unresolvedSteps.length > 0 ||
+        result.plan?.status === "recovery_required" ||
+        result.plan?.status === "waiting_for_approval" ||
+        result.plan?.status === "outcome_unknown";
+
+      res.status(200).json({
+        recovered: true,
+        planId: result.planId,
+        status: result.plan?.status,
+        version: result.plan?.version,
+        lastSafeBoundary: result.lastSafeBoundary,
+        unresolvedSteps: result.unresolvedSteps,
+        requiresHumanIntervention,
+        reason: result.reason,
+        plan: result.plan
+          ? {
+              id: result.plan.id,
+              status: result.plan.status,
+              version: result.plan.version,
+              projectId: result.plan.projectId,
+              ownerId: result.plan.ownerId,
+              pendingCheckpointId: result.plan.pendingCheckpointId,
+              uncertainStepIds: result.plan.uncertainStepIds || [],
+              stepCount: result.plan.steps.length,
+              completedSteps: result.plan.steps.filter((s) => s.status === "completed").length,
+            }
+          : undefined,
+      });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
@@ -2531,20 +2941,33 @@ export function createHttpApp(): express.Application {
       const actorId = req.authContext?.identityId || "unknown";
       if (!(await assertSystemNotHalted(res, actorId, `planner:checkpoint:${req.params.id}`))) return;
 
-      const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const { checkpointId, approved, userFeedback } = req.body;
+      const { checkpointId, approved, userFeedback } = req.body || {};
       if (!checkpointId || approved === undefined) {
         return res.status(400).json({ error: "checkpointId and approved are required." });
       }
+
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
+      const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
       const plan = await plannerCoordinator.confirmCheckpoint(
         req.params.id,
         checkpointId,
         approved === true || approved === "true",
         userFeedback,
+        {
+          ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+          ownerId: actorId,
+          callerRole: req.authContext?.role,
+        },
       );
       res.json({ planId: plan.id, status: plan.status, checkpointId, approved });
     } catch (e: any) {
-      res.status(500).json({ error: sanitizeError(e?.message || e) });
+      const msg = sanitizeError(e?.message || e);
+      if (/not found|belongs to another|CROSS_PROJECT|PERMISSION_DENIED/i.test(msg)) {
+        return res.status(403).json({ error: msg });
+      }
+      res.status(500).json({ error: msg });
     }
   });
 
@@ -2554,8 +2977,15 @@ export function createHttpApp(): express.Application {
       const actorId = req.authContext?.identityId || "unknown";
       if (!(await assertSystemNotHalted(res, actorId, `planner:delete:${req.params.id}`))) return;
 
+      const access = await validatePlanRouteAccess(req, res, req.params.id, true);
+      if (!access) return;
+
       const { plannerCoordinator } = await import("../planner/PlannerCoordinator.ts");
-      const deleted = await plannerCoordinator.deletePlan(req.params.id);
+      const deleted = await plannerCoordinator.deletePlan(req.params.id, {
+        ...(access.resolvedProjectId ? { projectId: access.resolvedProjectId } : {}),
+        ownerId: actorId,
+        callerRole: req.authContext?.role,
+      });
       res.json({ success: deleted });
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -4317,18 +4747,43 @@ export function createHttpApp(): express.Application {
   // ── Phase 27 — Mobile Autonomous Workflow Endpoints ──────────────────────
 
   // POST /api/remote/workflow/execute — Execute or preview autonomous voice workflow
+  const buildWorkflowSecContext = (req: any) => {
+    const deviceId =
+      req.remoteDevice?.id ||
+      req.authContext?.deviceId ||
+      req.operatorSession?.deviceId ||
+      req.body?.deviceId ||
+      "local_operator";
+    const identityId =
+      req.remoteDevice?.id ||
+      req.authContext?.identityId ||
+      req.operatorSession?.identityId ||
+      deviceId;
+    const role = String(
+      req.remoteDevice?.role ||
+      req.authContext?.role ||
+      req.operatorSession?.role ||
+      "guest",
+    ).toLowerCase();
+    const isLocal = Boolean(req.authContext?.isLocal ?? req.operatorSession?.isLocal ?? !req.remoteDevice);
+    return {
+      identityId,
+      role: role as any,
+      ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
+      deviceId,
+      isLocal,
+    };
+  };
+
   app.post("/api/remote/workflow/execute", requireLocalhostOrPairedDevice, requireLlmRateLimit("remote:workflow", "expensive"), async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.body?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || "admin";
-      const isLocal = !req.remoteDevice;
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest" || secContext.role === "read_only") {
+        return res.status(403).json({
+          error: `FORBIDDEN_ROLE: Role '${secContext.role}' is not permitted to execute workflows.`,
+        });
+      }
+      if (!(await assertSystemNotHalted(res, secContext.identityId, "/api/remote/workflow/execute"))) return;
 
       const { mobileWorkflowManager } = await import("../workflow/MobileWorkflowManager.ts");
       const workflowProjectOptions =
@@ -4338,7 +4793,7 @@ export function createHttpApp(): express.Application {
       const result = await mobileWorkflowManager.executeVoiceWorkflow(
         {
           query: req.body?.query || req.body?.prompt || "",
-          deviceId,
+          deviceId: secContext.deviceId,
           autoExecute: req.body?.autoExecute !== false,
           preferredLanguage: req.body?.preferredLanguage,
           clientContext: req.body?.clientContext,
@@ -4385,22 +4840,19 @@ export function createHttpApp(): express.Application {
   // GET /api/remote/workflow/:id — Retrieve workflow status and progress
   app.get("/api/remote/workflow/:id", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
-      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest") {
+        return res.status(403).json({ error: "FORBIDDEN_ROLE: Guest role cannot inspect workflows." });
+      }
 
       const { mobileWorkflowManager } = await import("../workflow/MobileWorkflowManager.ts");
       const result = await mobileWorkflowManager.getWorkflowStatus(req.params.id, secContext);
 
       if (!result.success && result.errorCode === "PLAN_NOT_FOUND") {
         return res.status(404).json(result);
+      }
+      if (!result.success && result.errorCode === "SECURITY_VIOLATION") {
+        return res.status(403).json(result);
       }
       res.json(result);
     } catch (e: any) {
@@ -4411,16 +4863,11 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/confirm — Confirm or reject a pending checkpoint
   app.post("/api/remote/workflow/:id/confirm", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
-      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest" || secContext.role === "read_only") {
+        return res.status(403).json({ error: `FORBIDDEN_ROLE: Role '${secContext.role}' cannot confirm workflow checkpoints.` });
+      }
+      if (!(await assertSystemNotHalted(res, secContext.identityId, `/api/remote/workflow/${req.params.id}/confirm`))) return;
 
       const { checkpointId, approved, userFeedback } = req.body || {};
       if (!checkpointId || approved === undefined) {
@@ -4439,6 +4886,9 @@ export function createHttpApp(): express.Application {
       if (!result.success && result.errorCode === "PLAN_NOT_FOUND") {
         return res.status(404).json(result);
       }
+      if (!result.success && result.errorCode === "SECURITY_VIOLATION") {
+        return res.status(403).json(result);
+      }
       res.json(result);
     } catch (e: any) {
       const msg = e.message || String(e);
@@ -4455,19 +4905,17 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/pause — Pause an active workflow
   app.post("/api/remote/workflow/:id/pause", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
-      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest" || secContext.role === "read_only") {
+        return res.status(403).json({ error: `FORBIDDEN_ROLE: Role '${secContext.role}' cannot pause workflows.` });
+      }
+      if (!(await assertSystemNotHalted(res, secContext.identityId, `/api/remote/workflow/${req.params.id}/pause`))) return;
 
       const { mobileWorkflowManager } = await import("../workflow/MobileWorkflowManager.ts");
       const result = await mobileWorkflowManager.pauseWorkflow(req.params.id, secContext);
+      if (!result.success && result.errorCode === "SECURITY_VIOLATION") {
+        return res.status(403).json(result);
+      }
       res.json(result);
     } catch (e: any) {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
@@ -4477,19 +4925,17 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/resume — Resume a paused workflow
   app.post("/api/remote/workflow/:id/resume", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
-      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest" || secContext.role === "read_only") {
+        return res.status(403).json({ error: `FORBIDDEN_ROLE: Role '${secContext.role}' cannot resume workflows.` });
+      }
+      if (!(await assertSystemNotHalted(res, secContext.identityId, `/api/remote/workflow/${req.params.id}/resume`))) return;
 
       const { mobileWorkflowManager } = await import("../workflow/MobileWorkflowManager.ts");
       const result = await mobileWorkflowManager.resumeWorkflow(req.params.id, secContext);
+      if (!result.success && result.errorCode === "SECURITY_VIOLATION") {
+        return res.status(403).json(result);
+      }
       res.json(result);
     } catch (e: any) {
       const msg = e.message || String(e);
@@ -4503,21 +4949,18 @@ export function createHttpApp(): express.Application {
   // POST /api/remote/workflow/:id/cancel — Cancel a workflow
   app.post("/api/remote/workflow/:id/cancel", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
-      const deviceId = req.remoteDevice?.id || req.operatorSession?.deviceId || "local_operator";
-      const role = req.remoteDevice?.role || req.operatorSession?.role || "guest";
-      const isLocal = Boolean(req.operatorSession?.isLocal ?? !req.remoteDevice);
-      const secContext = {
-        identityId: deviceId,
-        role,
-        ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
-        deviceId,
-        isLocal,
-      };
+      const secContext = buildWorkflowSecContext(req);
+      if (secContext.role === "guest" || secContext.role === "read_only") {
+        return res.status(403).json({ error: `FORBIDDEN_ROLE: Role '${secContext.role}' cannot cancel workflows.` });
+      }
 
       const { mobileWorkflowManager } = await import("../workflow/MobileWorkflowManager.ts");
       const result = await mobileWorkflowManager.cancelWorkflow(req.params.id, secContext);
       if (!result.success && result.errorCode === "PLAN_NOT_FOUND") {
         return res.status(404).json(result);
+      }
+      if (!result.success && result.errorCode === "SECURITY_VIOLATION") {
+        return res.status(403).json(result);
       }
       res.json(result);
     } catch (e: any) {
@@ -10001,13 +10444,24 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Phase 22: Multi-Agent Brain Endpoints ─────────────────────────────────
-  app.post("/api/multiagent/orchestrate", requireAuthenticatedClient, async (req: any, res) => {
+  // ── Phase 22 + Phase 17.2: Multi-Agent Brain Endpoints ──────────────────────
+  app.post("/api/multiagent/orchestrate", requireAuthenticatedClient, requireLlmRateLimit("multiagent:orchestrate", "expensive"), async (req: any, res) => {
     try {
       if (!assertWriteRoleAllowed(req, res)) return;
-      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/multiagent/orchestrate"))) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/multiagent/orchestrate"))) return;
 
-      const request = req.body || {};
+      const rawBody = req.body || {};
+      // Phase 17.2: Strip untrusted client-supplied userApprovalGranted boolean;
+      // require cryptographic confirmationToken for state-changing actions.
+      const { userApprovalGranted: _strippedApproval, ...safeBody } = rawBody;
+      const request = {
+        ...safeBody,
+        userApprovalGranted: false,
+        confirmationToken: typeof rawBody.confirmationToken === "string" ? rawBody.confirmationToken : undefined,
+        ownerId: authCtx.identityId,
+        sessionId: authCtx.sessionId,
+      };
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       const result = await multiAgentBrainCoordinator.orchestrate(request);
       res.status(200).json({ ok: true, result });
@@ -10031,6 +10485,7 @@ export function createHttpApp(): express.Application {
 
   app.get("/api/multiagent/traces", requireAuthenticatedClient, async (req: any, res) => {
     try {
+      if (!assertNonGuestRoleAllowed(req, res)) return;
       const limit = parseInt(req.query.limit as string, 10) || 20;
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       const traces = multiAgentBrainCoordinator.getRecentTraces(limit);
@@ -10043,7 +10498,13 @@ export function createHttpApp(): express.Application {
   app.post("/api/multiagent/reset", requireAuthenticatedClient, async (req: any, res) => {
     try {
       if (!assertWriteRoleAllowed(req, res)) return;
-      if (!(await assertSystemNotHalted(res, req.authContext.identityId, "/api/multiagent/reset"))) return;
+      const authCtx: AuthenticatedHttpContext = req.authContext;
+      if (String(authCtx?.role || "").toLowerCase() !== "admin") {
+        return res.status(403).json({
+          error: "PERMISSION_DENIED: Only administrators can reset multi-agent coordinator state.",
+        });
+      }
+      if (!(await assertSystemNotHalted(res, authCtx.identityId, "/api/multiagent/reset"))) return;
 
       const { multiAgentBrainCoordinator } = await import("../multiagent/index.ts");
       multiAgentBrainCoordinator.reset();
@@ -12694,12 +13155,37 @@ export function createHttpApp(): express.Application {
       const { selfCorrectionCoordinator } = await import("../recovery/index.ts");
       const { outputDataFirewall } = await import("../security/OutputDataFirewall.ts");
       const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
-      const { failureId, strategyId, verifiedValue, scope } = req.body || {};
+      const {
+        failureId,
+        strategyId,
+        verifiedValue,
+        scope,
+        confirmationToken,
+        planId,
+        stepId,
+        projectId,
+        workspaceRoot,
+        checks,
+        targetFiles,
+        changeSetId,
+        rollbackToken,
+        patch,
+        changeSetFiles,
+        changeSetApprovalToken,
+        timeoutMs,
+        requirements,
+        userApprovalGranted,
+      } = req.body || {};
       if (!failureId || !strategyId) {
         return res.status(400).json({ error: "Missing required fields: failureId, strategyId" });
       }
       if (!selfCorrectionCoordinator.getFailure(String(failureId))) {
         return res.status(404).json({ error: `Failure event '${failureId}' not found.` });
+      }
+      if (userApprovalGranted === true && !confirmationToken) {
+        return res.status(403).json({
+          error: "CONFIRMATION_REQUIRED: Unverified userApprovalGranted boolean cannot authorize recovery; provide cryptographic confirmationToken.",
+        });
       }
       const strategyText = String(strategyId).toLowerCase();
       if (
@@ -12731,13 +13217,55 @@ export function createHttpApp(): express.Application {
         }
       }
 
+      if (typeof workspaceRoot === "string" && workspaceRoot.trim()) {
+        const activeWs = path.resolve(process.env.SORA_WORKSPACE_DIR || process.cwd());
+        const resolvedWs = path.resolve(workspaceRoot.trim());
+        if (!isPathWithinWorkspace(resolvedWs, activeWs) && !isPathWithinSafeRoots(resolvedWs, activeWs)) {
+          return res.status(403).json({
+            error: `WORKSPACE_BOUNDARY_DENIED: Workspace '${sanitizeError(resolvedWs)}' is outside allowed roots.`,
+          });
+        }
+      }
+
+      const reqAbort = new AbortController();
+      req.on("close", () => {
+        if (!res.writableEnded) {
+          try { reqAbort.abort(new Error("Client disconnected")); } catch { /* ignore */ }
+        }
+      });
+
+      // Phase 17.8: Execute via governed RealRecoveryExecutor (never hardcoded exitCode 0)
       const rawResult = await selfCorrectionCoordinator.executeRecovery({
         failureId: String(failureId),
         strategyId: String(strategyId),
-        executor: async () => ({ exitCode: 0, stdout: "Recovery executed successfully" }),
+        ...(typeof planId === "string" && planId ? { planId } : {}),
+        ...(typeof stepId === "string" && stepId ? { stepId } : {}),
+        ...(typeof projectId === "string" && projectId ? { projectId } : {}),
+        ...(typeof workspaceRoot === "string" && workspaceRoot ? { workspaceRoot } : {}),
+        ...(Array.isArray(checks) ? { checks } : {}),
+        ...(Array.isArray(targetFiles) ? { targetFiles } : {}),
+        ...(typeof changeSetId === "string" && changeSetId ? { changeSetId } : {}),
+        ...(typeof rollbackToken === "string" && rollbackToken ? { rollbackToken } : {}),
+        ...(typeof patch === "string" && patch ? { patch } : {}),
+        ...(Array.isArray(changeSetFiles) ? { changeSetFiles } : {}),
+        ...(typeof changeSetApprovalToken === "string" && changeSetApprovalToken ? { changeSetApprovalToken } : {}),
+        ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+        ...(Array.isArray(requirements) ? { requirements } : {}),
+        confirmationToken: typeof confirmationToken === "string" ? confirmationToken : undefined,
+        operatorId: authCtx.identityId,
+        callerRole: authCtx.role,
+        sessionId: authCtx.sessionId,
+        secContext: {
+          identityId: authCtx.identityId,
+          role: authCtx.role as IdentityRole,
+          ipAddress: authCtx.ipAddress,
+          sessionId: authCtx.sessionId,
+          deviceId: authCtx.deviceId,
+          isLocal: authCtx.isLocal,
+        },
+        signal: reqAbort.signal,
         scope,
-        verifiedValue: verifiedValue || "VERIFIED_OK",
-        requirements: [{ type: "EXIT_CODE_ZERO", target: "default" }],
+        verifiedValue: verifiedValue || undefined,
       });
       const result = sanitizeStructuredPayload(rawResult, outputDataFirewall, {
         toolName: "POST /api/recovery/execute",
@@ -12760,6 +13288,10 @@ export function createHttpApp(): express.Application {
         reason: `Recovery execution '${strategyId}' finished with status '${result.status}'.`,
         riskLevel: result.status === "BLOCKED" ? "HIGH" : "MEDIUM",
       });
+
+      if (result.status === "BLOCKED") {
+        return res.status(403).json({ ok: false, error: result.error, result });
+      }
 
       res.status(200).json({ ok: true, result });
     } catch (err: any) {

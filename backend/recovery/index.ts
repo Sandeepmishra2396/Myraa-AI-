@@ -44,3 +44,7 @@ export {
   SelfCorrectionCoordinator,
   selfCorrectionCoordinator,
 } from "./SelfCorrectionCoordinator.ts";
+export {
+  RealRecoveryExecutor,
+  realRecoveryExecutor,
+} from "./RealRecoveryExecutor.ts";

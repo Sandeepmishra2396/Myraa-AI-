@@ -45,6 +45,32 @@ export interface GoalExpectedOutcome {
   verificationHint: string;
 }
 
+export type GoalPriority = "low" | "normal" | "high" | "critical";
+export type GoalComplexity = "simple" | "moderate" | "complex";
+
+export interface GoalSubtaskSpec {
+  id: string;
+  title: string;
+  intent:
+    | "understand"
+    | "inspect"
+    | "research"
+    | "modify"
+    | "test"
+    | "build"
+    | "verify"
+    | "report"
+    | "workflow";
+  inputs: string[];
+  outputs: string[];
+  requiredCapabilities: string[];
+  suggestedTools: string[];
+  targetFiles: string[];
+  dependencies: string[];
+  acceptanceCriteria: string[];
+  isDestructive: boolean;
+}
+
 export interface Goal {
   id: string;
   /** Raw user utterance. */
@@ -56,7 +82,47 @@ export interface Goal {
   expectedOutcomes: GoalExpectedOutcome[];
   /** True if the goal inherently involves modifying files or running scripts. */
   requiresModification: boolean;
+  /** Phase 17.6 per-plan ExecutionBudget & accumulated usage counters. */
+  budget?: ExecutionBudget;
+  budgetUsage?: ExecutionBudgetUsage;
+
+  /** Phase 17.7 canonical cross-coordinator convergence & consistency state. */
+  sourceCoordinator?: "planner" | "multiagent" | "coding" | "recovery" | "workflow";
+  externalCorrelationId?: string;
+  agentHandoffs?: AgentHandoffRecord[];
+  consistencyStatus?: PlanConsistencyStatus;
+  consistencyIssues?: string[];
+
+  /** Phase 17.9 execution wave scheduling decisions & linked recovery results. */
+  schedulingDecisions?: Array<{
+    timestamp: string;
+    waveMode: "parallel_readonly" | "serialized";
+    stepIds: string[];
+    reason: string;
+  }>;
+  recoveryResults?: Array<{
+    recoveryId: string;
+    failureId: string;
+    strategyId: string;
+    status: string;
+    stepId?: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
+
   createdAt: string;
+
+  /** Phase 17.5 semantic goal-understanding fields (optional for backwards compatibility). */
+  objectives?: string[];
+  constraints?: string[];
+  priority?: GoalPriority;
+  expectedOutputs?: string[];
+  successCriteria?: string[];
+  complexity?: GoalComplexity;
+  subtasks?: GoalSubtaskSpec[];
+  requestedRunners?: Array<"tsc" | "vitest" | "jest" | "pytest" | "eslint" | "ruff" | "build">;
+  explicitPythonScriptPath?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +237,14 @@ export interface PlanStep {
   /** Execution result, populated after completion or failure. */
   result?: StepExecutionResult;
 
+  /** Phase 17.5 structured task contract metadata. */
+  inputs?: string[];
+  outputs?: string[];
+  requiredCapabilities?: string[];
+  acceptanceCriteria?: string[];
+  /** Optional Phase 17.6 scheduling priority within ready DAG waves. */
+  priority?: GoalPriority;
+
   /** Observed real-world state (e.g. file existence on disk, stat bytes, process exit code). */
   observedState?: string;
 
@@ -184,6 +258,17 @@ export interface PlanStep {
 
   /** Durable reconciliation record if this step was recovered from an uncertain boundary. */
   reconciliation?: StepReconciliationRecord;
+
+  /** Phase 17.7 canonical cross-agent execution ownership & attempt fencing. */
+  assignedAgent?: string;
+  lastUpdatedBy?: string;
+  executionAttemptId?: string;
+
+  /** Phase 17.9 grounded provenance & scheduling decision metadata. */
+  selectionReason?: string;
+  waveScheduledMode?: "parallel_readonly" | "serialized";
+  verificationEvidenceRefs?: string[];
+  recoveryResultIds?: string[];
 
   startedAt?: string;
   completedAt?: string;
@@ -238,6 +323,91 @@ export interface Checkpoint {
   /** Optional feedback/instruction from user when approving or rejecting. */
   userFeedback?: string;
 
+  /** Authenticated operator identity that approved or rejected this checkpoint. */
+  approvedBy?: string;
+  rejectedBy?: string;
+
+  /** Phase 17.6 per-plan ExecutionBudget & accumulated usage counters. */
+  budget?: ExecutionBudget;
+  budgetUsage?: ExecutionBudgetUsage;
+
+  /** Phase 17.7 canonical cross-coordinator convergence & consistency state. */
+  sourceCoordinator?: "planner" | "multiagent" | "coding" | "recovery" | "workflow";
+  externalCorrelationId?: string;
+  agentHandoffs?: AgentHandoffRecord[];
+  consistencyStatus?: PlanConsistencyStatus;
+  consistencyIssues?: string[];
+
+  /** Phase 17.9 execution wave scheduling decisions & linked recovery results. */
+  schedulingDecisions?: Array<{
+    timestamp: string;
+    waveMode: "parallel_readonly" | "serialized";
+    stepIds: string[];
+    reason: string;
+  }>;
+  recoveryResults?: Array<{
+    recoveryId: string;
+    failureId: string;
+    strategyId: string;
+    status: string;
+    stepId?: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
+
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+/**
+ * Sanitized durable projection of a Checkpoint persisted inside TaskPlan.
+ * Deliberately omits raw `argsSnapshot` / secrets / confirmation tokens,
+ * storing only canonical `argsHash`, binding metadata, expiry, status,
+ * and operator provenance.
+ */
+export interface PersistedApprovalCheckpoint {
+  id: string;
+  planId: string;
+  stepId: string;
+  toolName: string;
+  argsHash: string;
+  proposedAction: string;
+  impactLevel: ImpactLevel;
+  status: "pending" | "approved" | "rejected" | "consumed" | "expired";
+  expiresAt: string;
+  userFeedback?: string;
+  approvedBy?: string;
+  rejectedBy?: string;
+  /** Phase 17.6 per-plan ExecutionBudget & accumulated usage counters. */
+  budget?: ExecutionBudget;
+  budgetUsage?: ExecutionBudgetUsage;
+
+  /** Phase 17.7 canonical cross-coordinator convergence & consistency state. */
+  sourceCoordinator?: "planner" | "multiagent" | "coding" | "recovery" | "workflow";
+  externalCorrelationId?: string;
+  agentHandoffs?: AgentHandoffRecord[];
+  consistencyStatus?: PlanConsistencyStatus;
+  consistencyIssues?: string[];
+
+  /** Phase 17.9 execution wave scheduling decisions & linked recovery results. */
+  schedulingDecisions?: Array<{
+    timestamp: string;
+    waveMode: "parallel_readonly" | "serialized";
+    stepIds: string[];
+    reason: string;
+  }>;
+  recoveryResults?: Array<{
+    recoveryId: string;
+    failureId: string;
+    strategyId: string;
+    status: string;
+    stepId?: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
+
   createdAt: string;
   resolvedAt?: string;
 }
@@ -270,7 +440,65 @@ export interface StepExecutionResult {
   elapsedMs: number;
   error?: string;
   evaluation: ResultEvaluation;
+  /** Phase 17.6 per-step attempt & retry accounting for ExecutionBudget enforcement. */
+  attemptsMade?: number;
+  retriesMade?: number;
+  /** Reliable verified LLM token usage ONLY when explicitly emitted by execution telemetry. */
+  tokenUsage?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Per-plan Execution Budget & Usage Telemetry (Phase 17.6)
+// ---------------------------------------------------------------------------
+
+export const MAX_PARALLEL_STEPS_LIMIT = 5;
+
+export interface ExecutionBudget {
+  maxSteps: number;
+  maxToolCalls: number;
+  maxWallClockMs: number;
+  maxRetriesPerPlan: number;
+  maxParallelSteps: number;
+  /** Optional token ceiling enforced strictly against verified telemetry (never assumed 0 when missing). */
+  maxCostTokens?: number;
+}
+
+export interface AgentHandoffRecord {
+  id: string;
+  planId: string;
+  stepId?: string;
+  fromAgent: string;
+  toAgent: string;
+  action: string;
+  status: "recorded" | "completed" | "failed" | "rejected";
+  timestamp: string;
+  notes?: string;
+}
+
+export type PlanConsistencyStatus = "CONSISTENT" | "UNVERIFIED" | "INCONSISTENT";
+
+export interface ExecutionBudgetUsage {
+  stepsStarted: number;
+  stepsCompleted: number;
+  stepsFailed: number;
+  toolCalls: number;
+  retriesUsed: number;
+  elapsedWallClockMs: number;
+  maxObservedConcurrency: number;
+  /** Verified consumed token count; undefined whenever reliable telemetry is unavailable. */
+  costTokens?: number;
+  costTelemetryStatus: "VERIFIED" | "UNVERIFIED";
+  exhausted: boolean;
+  exhaustedReason?: string;
+}
+
+export const DEFAULT_EXECUTION_BUDGET: ExecutionBudget = {
+  maxSteps: 50,
+  maxToolCalls: 120,
+  maxWallClockMs: 180_000,
+  maxRetriesPerPlan: 12,
+  maxParallelSteps: 3,
+};
 
 // ---------------------------------------------------------------------------
 // Retry policy
@@ -320,6 +548,9 @@ export interface VerificationReport {
     artifactsChecked: number;
     testsVerified?: boolean;
     buildVerified?: boolean;
+    dependencyIntegrityVerified?: boolean;
+    recoveryVerified?: boolean;
+    consistencyVerified?: boolean;
   };
 }
 
@@ -349,14 +580,21 @@ export interface ExecutionLogEntry {
 
 export interface TaskPlan {
   id: string;
+  /** Authoritative creator/owner identity ID for strict per-user plan isolation (Phase 17.2). */
+  ownerId?: string;
+  /** Role of the creator at plan creation time. */
+  ownerRole?: string;
   /** Optional owning project ID for strict cross-project plan isolation (Stage 10.3 GAP-10.3-01). */
   projectId?: string;
   goal: Goal;
   status: PlanStatus;
   steps: PlanStep[];
 
-  /** Currently executing or last-executed step ID. */
+  /** Currently executing or last-executed step ID (primary). */
   activeStepId?: string;
+
+  /** Concurrent in-flight step IDs in the active bounded DAG wave (Phase 17.6). */
+  activeStepIds?: string[];
 
   /** Pending checkpoint ID (if status is waiting_for_approval). */
   pendingCheckpointId?: string;
@@ -380,6 +618,57 @@ export interface TaskPlan {
 
   /** Synthesized natural language text response for display. */
   textResponse?: string;
+
+  /** Optimistic concurrency version incremented on atomic state updates (Phase 17.3). */
+  version?: number;
+
+  /** Durable cancellation metadata written by TaskOrchestrator.cancelTask. */
+  cancelledAt?: string;
+  cancellationReason?: string;
+  uncertainStepIds?: string[];
+
+  /** Sanitized approval checkpoint metadata persisted across restarts (Phase 17.4). */
+  approvalCheckpoints?: PersistedApprovalCheckpoint[];
+
+  /** Phase 17.5 semantic/grounded planning provenance metadata. */
+  planningMetadata?: {
+    mode: "deterministic" | "llm_assisted" | "deterministic_fallback";
+    groundedInWorkspace: boolean;
+    availableRunners?: string[];
+    targetFilesVerified?: string[];
+    criticRevisions?: number;
+    criticApproved?: boolean;
+    warnings?: string[];
+  };
+
+  /** Phase 17.6 per-plan ExecutionBudget & accumulated usage counters. */
+  budget?: ExecutionBudget;
+  budgetUsage?: ExecutionBudgetUsage;
+
+  /** Phase 17.7 canonical cross-coordinator convergence & consistency state. */
+  sourceCoordinator?: "planner" | "multiagent" | "coding" | "recovery" | "workflow";
+  externalCorrelationId?: string;
+  agentHandoffs?: AgentHandoffRecord[];
+  consistencyStatus?: PlanConsistencyStatus;
+  consistencyIssues?: string[];
+
+  /** Phase 17.9 execution wave scheduling decisions & linked recovery results. */
+  schedulingDecisions?: Array<{
+    timestamp: string;
+    waveMode: "parallel_readonly" | "serialized";
+    stepIds: string[];
+    reason: string;
+  }>;
+  recoveryResults?: Array<{
+    recoveryId: string;
+    failureId: string;
+    strategyId: string;
+    status: string;
+    stepId?: string;
+    executed?: boolean;
+    rollbackVerified?: boolean;
+    timestamp: number;
+  }>;
 
   createdAt: string;
   startedAt?: string;

@@ -12,6 +12,7 @@ or:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -22,12 +23,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from . import __version__
 from .registry import DESKTOP_TOOL_NAMES, TOOLS, ToolError, load_all
+from .tools_coding import (
+    bind_execution_context,
+    cancel_execution,
+    register_execution,
+    unregister_execution,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -117,6 +124,12 @@ async def add_private_network_access_header(request, call_next):
 class ExecuteRequest(BaseModel):
     tool: str
     args: Dict[str, Any] = {}
+    execution_id: Optional[str] = None
+
+
+class CancelRequest(BaseModel):
+    execution_id: Optional[str] = None
+    all: bool = False
 
 
 class ExecuteResponse(BaseModel):
@@ -212,10 +225,11 @@ def list_tools() -> Dict[str, Any]:
 
 
 @app.post("/execute", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
-def execute(req: ExecuteRequest) -> ExecuteResponse:
+async def execute(req: ExecuteRequest, request: Request) -> ExecuteResponse:
     tool = req.tool
     args = req.args or {}
-    log.info("EXEC tool=%s args=%s", tool, _short_args(args))
+    execution_id = req.execution_id or request.headers.get("x-execution-id")
+    log.info("EXEC tool=%s execId=%s args=%s", tool, execution_id or "-", _short_args(args))
 
     if tool not in TOOLS:
         known = ", ".join(sorted(TOOLS.keys()))
@@ -226,8 +240,25 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
         )
 
     handler = TOOLS[tool]
+    cancel_event = register_execution(execution_id)
+
+    def _run_handler() -> Any:
+        with bind_execution_context(execution_id, cancel_event):
+            return handler(args)
+
+    loop = asyncio.get_running_loop()
+    task = loop.run_in_executor(None, _run_handler)
+
     try:
-        out = handler(args)
+        while not task.done():
+            try:
+                out = await asyncio.wait_for(asyncio.shield(task), timeout=0.1)
+                break
+            except asyncio.TimeoutError:
+                if execution_id and await request.is_disconnected():
+                    cancel_execution(execution_id)
+        else:
+            out = await task
     except ToolError as e:
         log.warning("ToolError in %s: %s", tool, e.message)
         return ExecuteResponse(ok=False, error=e.message, tool=tool)
@@ -239,6 +270,8 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
             error=f"Internal error in {tool}: {sanitized_err}",
             tool=tool,
         )
+    finally:
+        unregister_execution(execution_id)
 
     # Handlers return dicts like {"result": "..."}; pass the whole payload.
     result_text = ""
@@ -250,6 +283,15 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
     log.info("DONE tool=%s -> %s", tool, sanitized_log)
 
     return ExecuteResponse(ok=True, result=out, tool=tool)
+
+
+@app.post("/cancel", dependencies=[Depends(verify_agent_token)])
+def cancel_active_execution(req: Optional[CancelRequest] = None) -> Dict[str, Any]:
+    """Internal process-tree cancellation endpoint (does not change /tools count)."""
+    exec_id = req.execution_id if req else None
+    cancel_all = bool(req.all) if req else False
+    killed = cancel_execution(execution_id=exec_id, cancel_all=cancel_all)
+    return {"ok": True, "cancelled_processes": killed, "execution_id": exec_id, "all": cancel_all}
 
 
 @app.post("/browser/extract", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])

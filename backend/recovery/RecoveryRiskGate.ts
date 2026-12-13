@@ -13,10 +13,44 @@
 
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
+import { MODIFYING_TOOLS } from "../planner/PlannerTypes.ts";
 import type {
   RecoveryCandidate,
   FailureSeverity,
 } from "./SelfCorrectionTypes.ts";
+
+export const MODIFYING_RECOVERY_STRATEGIES: ReadonlySet<string> = new Set([
+  "ROLLBACK_CHANGESET",
+  "APPLY_RECOVERY_PATCH",
+  "DIAGNOSE_AND_PATCH_SYNTAX",
+  "PROPOSE_PACKAGE_INSTALL",
+  "MODIFY_FILE_RECOVERY",
+  "REQUEST_USER_ELEVATION",
+]);
+
+export function isModifyingOrHighRiskCandidate(
+  candidate: RecoveryCandidate,
+  context?: { hasPatch?: boolean; hasChangeSet?: boolean; hasRollbackToken?: boolean },
+): boolean {
+  if (candidate.requiresApproval || candidate.risk === "HIGH" || candidate.risk === "CRITICAL") {
+    return true;
+  }
+  if (MODIFYING_RECOVERY_STRATEGIES.has(candidate.strategyId.toUpperCase())) {
+    return true;
+  }
+  if (context?.hasPatch || context?.hasChangeSet || context?.hasRollbackToken) {
+    return true;
+  }
+  return candidate.requiredActions.some(
+    (a) =>
+      MODIFYING_TOOLS.has(a.toolName) ||
+      a.toolName === "rollbackChangeSet" ||
+      (a.toolName === "runShellCommand" &&
+        /\b(npm\s+install|pip\s+install|rm\b|del\b|mv\b|cp\b|patch\b|git\s+reset|git\s+checkout)\b/i.test(
+          String(a.parameters?.command || ""),
+        )),
+  );
+}
 
 export interface RiskGateEvaluation {
   allowed: boolean;
@@ -34,7 +68,8 @@ export class RecoveryRiskGate {
    */
   public evaluate(
     candidate: RecoveryCandidate,
-    currentAutonomy = this._defaultAutonomyLevel
+    currentAutonomy = this._defaultAutonomyLevel,
+    context?: { hasPatch?: boolean; hasChangeSet?: boolean; hasRollbackToken?: boolean },
   ): RiskGateEvaluation {
     // ── 1. Emergency Stop Check (Absolute Highest Priority) ─────────────────
     if (emergencyStopCoordinator.isActive()) {
@@ -47,10 +82,12 @@ export class RecoveryRiskGate {
       };
     }
 
+    const isStateChanging = isModifyingOrHighRiskCandidate(candidate, context);
+
     // ── 2. Security Policy Lockdown Check ────────────────────────────────────
     if (securityPolicyEngine.getMode() === "LOCKDOWN") {
-      // During lockdown, state-changing actions are strictly prohibited
-      const hasMutations = candidate.requiredActions.length > 0;
+      // During lockdown, ANY state-changing / modifying / rollback actions are strictly prohibited
+      const hasMutations = candidate.requiredActions.length > 0 || isStateChanging;
       if (hasMutations) {
         return {
           allowed: false,
@@ -110,12 +147,15 @@ export class RecoveryRiskGate {
       };
     }
 
-    // Level 2 & 3: Require explicit user confirmation
-    if (currentAutonomy <= 3 || candidate.requiresApproval || candidate.risk === "HIGH" || candidate.risk === "CRITICAL") {
+    // Level 2 & 3 OR ANY modifying/destructive/rollback/high-risk recovery strategy:
+    // Require explicit out-of-band cryptographic human confirmation
+    if (currentAutonomy <= 3 || isStateChanging) {
       return {
         allowed: true,
         status: "REQUIRES_CONFIRMATION",
-        reason: candidate.approvalPrompt || "Recovery action requires user confirmation.",
+        reason:
+          candidate.approvalPrompt ||
+          `Recovery strategy '${candidate.strategyId}' requires out-of-band human confirmation.`,
         autonomyLevel: currentAutonomy,
         requiresUserToken: true,
       };

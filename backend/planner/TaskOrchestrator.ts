@@ -25,16 +25,28 @@ import type {
   PlanStep,
   PlanStatus,
   StepPhase,
+  StepStatus,
   ExecutionLogEntry,
+  Goal,
+  AgentHandoffRecord,
+  PlanConsistencyStatus,
 } from "./PlannerTypes.ts";
-import { MODIFYING_TOOLS } from "./PlannerTypes.ts";
+import {
+  MODIFYING_TOOLS,
+  DEFAULT_EXECUTION_BUDGET,
+  MAX_PARALLEL_STEPS_LIMIT,
+  type ExecutionBudget,
+  type ExecutionBudgetUsage,
+} from "./PlannerTypes.ts";
 import { planStore, PlanStore } from "./PlanStore.ts";
 import { checkpointManager } from "./CheckpointManager.ts";
 import { stepExecutor } from "./StepExecutor.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
+import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
 import { runtimeMetrics } from "../diagnostics/RuntimeObservability.ts";
 import { sanitizeError, isPathWithinWorkspace } from "../security/PermissionManager.ts";
+import { capabilityRegistry } from "../orchestrator/CapabilityRegistry.ts";
 import type { SecurityContext } from "../security/SecurityTypes.ts";
 
 // ---------------------------------------------------------------------------
@@ -57,6 +69,191 @@ export const VALID_STEP_PHASES: ReadonlySet<StepPhase> = new Set([
   "verify",
   "report",
 ]);
+
+export const READ_ONLY_PARALLELIZABLE_TOOLS: ReadonlySet<string> = new Set([
+  "analyzeProject",
+  "getProjectArchitecture",
+  "searchProjectCode",
+  "getProjectGitStatus",
+  "trackProjectTask",
+  "readFile",
+  "listFiles",
+  "searchFiles",
+  "researchWeb",
+  "fetchOfficialDocs",
+  "readUrl",
+  "queryKnowledgeBase",
+  "calendar",
+  "deviceStatus",
+  "mobileContext",
+  "mobileScreen",
+  "systemInfo",
+  "gpuInfo",
+  "temperatureInfo",
+  "getAutoStartStatus",
+  "getClipboard",
+  "verifyWorkflow",
+]);
+
+export function isStepParallelSafe(step: PlanStep): boolean {
+  if (!step || typeof step !== "object") return false;
+  if (step.toolName === "_checkpoint" || step.toolName === "_report") return false;
+  if (step.phase === "checkpoint" || step.phase === "modify" || step.phase === "report") {
+    return false;
+  }
+  if (step.isDestructive || step.checkpointRequired) return false;
+  if (MODIFYING_TOOLS.has(step.toolName)) return false;
+  return READ_ONLY_PARALLELIZABLE_TOOLS.has(step.toolName);
+}
+
+export function normalizeExecutionBudget(
+  input?: Partial<ExecutionBudget>,
+): ExecutionBudget {
+  const clampInt = (val: unknown, fallback: number, min: number, max: number): number => {
+    if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(val)));
+  };
+
+  const normalized: ExecutionBudget = {
+    maxSteps: clampInt(input?.maxSteps, DEFAULT_EXECUTION_BUDGET.maxSteps, 0, MAX_PLAN_STEPS),
+    maxToolCalls: clampInt(input?.maxToolCalls, DEFAULT_EXECUTION_BUDGET.maxToolCalls, 0, 1000),
+    maxWallClockMs: clampInt(input?.maxWallClockMs, DEFAULT_EXECUTION_BUDGET.maxWallClockMs, 0, 600_000),
+    maxRetriesPerPlan: clampInt(input?.maxRetriesPerPlan, DEFAULT_EXECUTION_BUDGET.maxRetriesPerPlan, 0, 100),
+    maxParallelSteps: clampInt(input?.maxParallelSteps, DEFAULT_EXECUTION_BUDGET.maxParallelSteps, 1, MAX_PARALLEL_STEPS_LIMIT),
+  };
+
+  if (typeof input?.maxCostTokens === "number" && Number.isFinite(input.maxCostTokens) && input.maxCostTokens >= 0) {
+    normalized.maxCostTokens = Math.floor(input.maxCostTokens);
+  }
+  return normalized;
+}
+
+export function initExecutionBudgetUsage(plan?: TaskPlan): ExecutionBudgetUsage {
+  const existing = plan?.budgetUsage;
+  if (existing && typeof existing === "object") {
+    return {
+      stepsStarted: Number.isFinite(existing.stepsStarted) ? existing.stepsStarted : 0,
+      stepsCompleted: Number.isFinite(existing.stepsCompleted) ? existing.stepsCompleted : 0,
+      stepsFailed: Number.isFinite(existing.stepsFailed) ? existing.stepsFailed : 0,
+      toolCalls: Number.isFinite(existing.toolCalls) ? existing.toolCalls : 0,
+      retriesUsed: Number.isFinite(existing.retriesUsed) ? existing.retriesUsed : 0,
+      elapsedWallClockMs: Number.isFinite(existing.elapsedWallClockMs) ? existing.elapsedWallClockMs : 0,
+      maxObservedConcurrency: Number.isFinite(existing.maxObservedConcurrency) ? existing.maxObservedConcurrency : 0,
+      ...(typeof existing.costTokens === "number" && Number.isFinite(existing.costTokens)
+        ? { costTokens: existing.costTokens }
+        : {}),
+      costTelemetryStatus: existing.costTelemetryStatus === "VERIFIED" ? "VERIFIED" : "UNVERIFIED",
+      exhausted: Boolean(existing.exhausted),
+      ...(existing.exhaustedReason ? { exhaustedReason: existing.exhaustedReason } : {}),
+    };
+  }
+  return {
+    stepsStarted: 0,
+    stepsCompleted: 0,
+    stepsFailed: 0,
+    toolCalls: 0,
+    retriesUsed: 0,
+    elapsedWallClockMs: 0,
+    maxObservedConcurrency: 0,
+    costTelemetryStatus: "UNVERIFIED",
+    exhausted: false,
+  };
+}
+
+export function evaluateBudgetState(
+  budget: ExecutionBudget,
+  usage: ExecutionBudgetUsage,
+  additionalElapsedMs = 0,
+): { allowed: boolean; reason?: string } {
+  if (usage.exhausted) {
+    return {
+      allowed: false,
+      reason: usage.exhaustedReason || "BUDGET_EXHAUSTED: Plan budget already exhausted.",
+    };
+  }
+  if (usage.stepsStarted >= budget.maxSteps) {
+    return {
+      allowed: false,
+      reason: `BUDGET_EXHAUSTED: maxSteps limit reached (${usage.stepsStarted}/${budget.maxSteps}).`,
+    };
+  }
+  if (usage.toolCalls >= budget.maxToolCalls) {
+    return {
+      allowed: false,
+      reason: `BUDGET_EXHAUSTED: maxToolCalls limit reached (${usage.toolCalls}/${budget.maxToolCalls}).`,
+    };
+  }
+  const totalElapsed = usage.elapsedWallClockMs + Math.max(0, additionalElapsedMs);
+  if (totalElapsed >= budget.maxWallClockMs) {
+    return {
+      allowed: false,
+      reason: `BUDGET_EXHAUSTED: maxWallClockMs limit reached (${totalElapsed}ms/${budget.maxWallClockMs}ms).`,
+    };
+  }
+  if (usage.retriesUsed > budget.maxRetriesPerPlan) {
+    return {
+      allowed: false,
+      reason: `BUDGET_EXHAUSTED: maxRetriesPerPlan exceeded (${usage.retriesUsed}/${budget.maxRetriesPerPlan}).`,
+    };
+  }
+  if (
+    budget.maxCostTokens !== undefined &&
+    usage.costTelemetryStatus === "VERIFIED" &&
+    typeof usage.costTokens === "number" &&
+    usage.costTokens >= budget.maxCostTokens
+  ) {
+    return {
+      allowed: false,
+      reason: `BUDGET_EXHAUSTED: maxCostTokens limit reached (${usage.costTokens}/${budget.maxCostTokens}).`,
+    };
+  }
+  return { allowed: true };
+}
+
+export interface ReadyStepWave {
+  wave: PlanStep[];
+  mode: "parallel_readonly" | "serialized" | "empty";
+  blockedReason?: string;
+}
+
+const ALLOWED_ENGINEERING_RUNNERS: ReadonlySet<string> = new Set([
+  "tsc",
+  "vitest",
+  "jest",
+  "pytest",
+  "eslint",
+  "ruff",
+  "build",
+]);
+
+const UNSAFE_PLAN_PATH_PATTERN = /(^|[\\/])\.\.([\\/]|$)|^\\\\|^\/\/|[;&|`$><\r\n\0]/;
+
+function extractValidateStepPaths(args: unknown): string[] {
+  if (!args || typeof args !== "object") return [];
+  const obj = args as Record<string, unknown>;
+  const keys = ["path", "filePath", "targetFile", "file", "outputFile", "cwd", "workingDirectory", "workspaceRoot"];
+  const collected: string[] = [];
+  for (const k of keys) {
+    if (typeof obj[k] === "string" && obj[k].trim().length > 0) {
+      collected.push(obj[k].trim());
+    }
+  }
+  if (Array.isArray(obj.files)) {
+    for (const f of obj.files) {
+      if (typeof f === "string" && f.trim().length > 0) {
+        collected.push(f.trim());
+      }
+    }
+  }
+  if (Array.isArray(obj.targetFiles)) {
+    for (const f of obj.targetFiles) {
+      if (typeof f === "string" && f.trim().length > 0) {
+        collected.push(f.trim());
+      }
+    }
+  }
+  return collected;
+}
 
 export const SENSITIVE_KEY_PATTERN =
   /(token|password|secret|auth|bearer|apikey|api_key|credential|private_key|privatekey|confirmationtoken|checkpointtoken)/i;
@@ -142,6 +339,7 @@ export interface RecoveryOptions {
   forceReconciliation?: boolean;
   authorizeContinuationSteps?: string[];
   securityContext?: SecurityContext;
+  startupReconciliation?: boolean;
 }
 
 export interface RecoveryResult {
@@ -152,6 +350,31 @@ export interface RecoveryResult {
   unresolvedSteps: string[];
   reason?: string;
 }
+
+export interface StartupReconciliationSummary {
+  scannedPlans: number;
+  restoredCheckpoints: number;
+  expiredCheckpoints: number;
+  recoveredPlans: string[];
+  recoveryRequiredPlanIds: string[];
+  failedPlanIds: string[];
+}
+
+export interface PlanConsistencyReport {
+  consistent: boolean;
+  status: PlanConsistencyStatus;
+  issues: string[];
+  uncertainStepIds: string[];
+}
+
+const NON_PRIVILEGED_AGENT_ROLES: ReadonlySet<string> = new Set([
+  "planner",
+  "researcher",
+  "coder",
+  "critic",
+  "ai",
+  "llm",
+]);
 
 // ---------------------------------------------------------------------------
 // Secret Scrubbing Helper
@@ -303,10 +526,99 @@ export class TaskOrchestrator {
   private _store: PlanStore;
   private _activeAbortControllers = new Map<string, AbortController>();
   private _executionLocks = new Set<string>();
+  private _recoveryLocks = new Set<string>();
+  private _startupReconcilePromise: Promise<StartupReconciliationSummary> | null = null;
+  private _pendingTransitions = new Map<string, Promise<void>>();
   private static _continuationGrants = new Map<string, ContinuationAuthorization>();
 
   constructor(store: PlanStore = planStore) {
     this._store = store;
+  }
+
+  // -------------------------------------------------------------------------
+  // 0. Canonical Execution Lock & Abort Supervision (Phase 17.3)
+  // -------------------------------------------------------------------------
+
+  /** Check whether a plan currently holds the canonical execution lock. */
+  isPlanLocked(planId: string): boolean {
+    return this._executionLocks.has(planId);
+  }
+
+  /** Return the active AbortSignal for an executing plan, if any. */
+  getExecutionAbortSignal(planId: string): AbortSignal | undefined {
+    return this._activeAbortControllers.get(planId)?.signal;
+  }
+
+  /**
+   * Acquire the single canonical execution lock and register a per-plan
+   * AbortController before driving the plan execution loop.
+   */
+  acquireExecutionLock(planId: string): AbortController {
+    if (this._executionLocks.has(planId)) {
+      throw new Error(
+        `Plan '${planId}' is already executing (concurrency lock active). Concurrent execution is prohibited.`,
+      );
+    }
+    this._executionLocks.add(planId);
+    const controller = new AbortController();
+    this._activeAbortControllers.set(planId, controller);
+    return controller;
+  }
+
+  /**
+   * Release the canonical execution lock and unregister the AbortController
+   * ONLY if the caller still owns the current active controller (prevents a
+   * slow cancelled worker from clearing a newer execution's lock).
+   */
+  releaseExecutionLock(planId: string, controller?: AbortController): void {
+    const active = this._activeAbortControllers.get(planId);
+    if (controller && active && active !== controller) {
+      return;
+    }
+    this._executionLocks.delete(planId);
+    if (active) {
+      this._activeAbortControllers.delete(planId);
+    }
+  }
+
+  /**
+   * Immediately abort any in-flight step execution for the specified plan.
+   */
+  abortExecution(planId: string, reason = "Execution aborted"): boolean {
+    const controller = this._activeAbortControllers.get(planId);
+    if (!controller) return false;
+    try {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error(reason));
+      }
+    } catch {
+      /* ignore abort listener errors */
+    }
+    this._activeAbortControllers.delete(planId);
+    return true;
+  }
+
+  /**
+   * Track an in-flight external state transition (cancel / pause) so the
+   * execution loop waits for disk persistence before inspecting final state
+   * after an AbortSignal fires.
+   */
+  registerPendingTransition(planId: string, promise: Promise<void>): void {
+    const prev = this._pendingTransitions.get(planId);
+    const chained = prev ? prev.then(() => promise, () => promise) : promise;
+    this._pendingTransitions.set(planId, chained);
+    chained.finally(() => {
+      if (this._pendingTransitions.get(planId) === chained) {
+        this._pendingTransitions.delete(planId);
+      }
+    });
+  }
+
+  async waitForPendingTransition(planId: string): Promise<void> {
+    const pending = this._pendingTransitions.get(planId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -373,6 +685,71 @@ export class TaskOrchestrator {
 
       if (!step.toolName || typeof step.toolName !== "string" || !step.toolName.trim()) {
         errors.push(`Step '${step.id}' is missing a valid toolName.`);
+      } else if (!capabilityRegistry.isPlannerToolSupported(step.toolName)) {
+        errors.push(
+          `Step '${step.id}' uses unknown or unsupported tool '${step.toolName}'.`,
+        );
+      }
+
+      if (Array.isArray(step.requiredCapabilities)) {
+        for (const cap of step.requiredCapabilities) {
+          if (!capabilityRegistry.isKnownCapability(cap)) {
+            errors.push(
+              `Step '${step.id}' requires unsupported capability '${cap}'.`,
+            );
+          }
+        }
+      }
+
+      if (step.toolName === "runEngineeringChecks") {
+        const args = (step.toolArgs || {}) as Record<string, unknown>;
+        const checks = Array.isArray(args.checks) ? args.checks : [];
+        if (checks.length === 0) {
+          errors.push(
+            `Step '${step.id}' (runEngineeringChecks) requires a non-empty 'checks' array.`,
+          );
+        } else {
+          for (const c of checks) {
+            if (!ALLOWED_ENGINEERING_RUNNERS.has(String(c))) {
+              errors.push(
+                `Step '${step.id}' (runEngineeringChecks) references invalid runner '${String(c)}'.`,
+              );
+            }
+          }
+        }
+      }
+
+      if (step.toolName === "runPythonScript") {
+        const args = (step.toolArgs || {}) as Record<string, unknown>;
+        const scriptPathArg = typeof args.path === "string" ? args.path.trim() : "";
+        if (!scriptPathArg || args.script !== undefined || args.scriptPath !== undefined) {
+          errors.push(
+            `Step '${step.id}' (runPythonScript) has invalid arguments: requires valid 'path' (.py) without legacy 'script'/'scriptPath' fields.`,
+          );
+        }
+      }
+
+      const candidatePaths = extractValidateStepPaths(step.toolArgs);
+      const goalTargetFiles = new Set(
+        Array.isArray(plan.goal?.scope?.targetFiles) ? plan.goal.scope.targetFiles : [],
+      );
+      const rawGoalLower = String(plan.goal?.rawInput || "").toLowerCase();
+      for (const p of candidatePaths) {
+        if (UNSAFE_PLAN_PATH_PATTERN.test(p)) {
+          errors.push(
+            `Step '${step.id}' references unsafe or traversal file path '${sanitizeError(p)}'.`,
+          );
+        }
+        const normalizedBase = p.replace(/\\/g, "/").toLowerCase();
+        if (
+          (normalizedBase === "output.md" || normalizedBase === "build.py") &&
+          !goalTargetFiles.has(p) &&
+          !rawGoalLower.includes(normalizedBase)
+        ) {
+          errors.push(
+            `Step '${step.id}' references fabricated default file path '${p}'.`,
+          );
+        }
       }
 
       if (step.description && step.description.length > MAX_DESCRIPTION_LENGTH) {
@@ -531,7 +908,7 @@ export class TaskOrchestrator {
     }
 
     const transitions: Record<PlanStatus, ReadonlySet<PlanStatus>> = {
-      created: new Set(["running", "cancelled"]),
+      created: new Set(["running", "paused", "recovery_required", "failed", "cancelled"]),
       running: new Set([
         "waiting_for_approval",
         "paused",
@@ -542,8 +919,8 @@ export class TaskOrchestrator {
         "outcome_unknown",
         "recovery_required",
       ]),
-      waiting_for_approval: new Set(["running", "paused", "cancelled"]),
-      paused: new Set(["running", "cancelled", "recovery_required"]),
+      waiting_for_approval: new Set(["running", "paused", "cancelled", "recovery_required"]),
+      paused: new Set(["running", "failed", "cancelled", "recovery_required"]),
       verifying: new Set([
         "completed",
         "failed",
@@ -575,15 +952,615 @@ export class TaskOrchestrator {
   }
 
   /**
-   * Transitions a plan to a target status with strict validation and log record.
+   * Transitions a plan to a target status with strict validation, agent privilege
+   * guards, and durable execution + security audit trail logging.
    */
-  transitionPlan(plan: OrchestratedTaskPlan, targetStatus: PlanStatus): void {
-    const check = this.validateTransition(plan.status, targetStatus);
+  transitionPlan(
+    plan: OrchestratedTaskPlan,
+    targetStatus: PlanStatus,
+    opts?: { actor?: string; reason?: string },
+  ): void {
+    const actor = (opts?.actor || "orchestrator").trim().toLowerCase();
+    if (NON_PRIVILEGED_AGENT_ROLES.has(actor) && targetStatus === "completed") {
+      securityAuditLogger.logEvent({
+        eventType: "SUSPICIOUS_TOOL_CALL",
+        actor: { identityId: actor, role: "standard", ipAddress: "127.0.0.1" },
+        target: { toolName: "transitionPlan", resource: `planner:plan:${plan.id}` },
+        decision: "BLOCK",
+        reason: `AGENT_PRIVILEGE_VIOLATION: Agent '${actor}' cannot declare canonical plan completion.`,
+        riskLevel: "HIGH",
+      });
+      throw new Error(
+        `AGENT_PRIVILEGE_VIOLATION: Agent '${actor}' is prohibited from declaring plan '${plan.id}' completed.`,
+      );
+    }
+
+    const fromStatus = plan.status;
+    const check = this.validateTransition(fromStatus, targetStatus);
     if (!check.allowed) {
+      securityAuditLogger.logEvent({
+        eventType: "SUSPICIOUS_TOOL_CALL",
+        actor: { identityId: actor, role: "admin", ipAddress: "127.0.0.1" },
+        target: { toolName: "transitionPlan", resource: `planner:plan:${plan.id}` },
+        decision: "BLOCK",
+        reason: check.reason || `INVALID_LIFECYCLE_TRANSITION: ${fromStatus} -> ${targetStatus}`,
+        riskLevel: "MEDIUM",
+      });
       throw new Error(check.reason);
     }
-    plan.status = targetStatus;
+
+    if (fromStatus !== targetStatus) {
+      plan.status = targetStatus;
+      plan.updatedAt = new Date().toISOString();
+      if (
+        targetStatus === "completed" ||
+        targetStatus === "failed" ||
+        targetStatus === "cancelled" ||
+        targetStatus === "paused" ||
+        targetStatus === "recovery_required" ||
+        targetStatus === "outcome_unknown"
+      ) {
+        delete plan.activeStepId;
+        delete plan.activeStepIds;
+      }
+      if (Array.isArray(plan.executionLog)) {
+        plan.executionLog.push({
+          timestamp: plan.updatedAt,
+          stepId: "plan",
+          phase: "report",
+          level: targetStatus === "failed" || targetStatus === "outcome_unknown" ? "warn" : "info",
+          message: `state_transition: ${fromStatus} -> ${targetStatus} (actor=${actor}${opts?.reason ? `, reason=${opts.reason}` : ""})`,
+        });
+      }
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: { identityId: actor, role: "admin", ipAddress: "127.0.0.1" },
+        target: { toolName: "transitionPlan", resource: `planner:plan:${plan.id}` },
+        decision: "AUDIT",
+        reason: `Plan transition ${fromStatus} -> ${targetStatus}${opts?.reason ? `: ${opts.reason}` : ""}`,
+        riskLevel: targetStatus === "outcome_unknown" ? "MEDIUM" : "LOW",
+      });
+    } else {
+      plan.updatedAt = new Date().toISOString();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2.1 Centralized Step State Machine, Consistency & Convergence (Phase 17.7)
+  // -------------------------------------------------------------------------
+
+  validateStepTransition(
+    currentStatus: StepStatus,
+    targetStatus: StepStatus,
+  ): { allowed: boolean; reason?: string } {
+    if (currentStatus === targetStatus) {
+      return { allowed: true };
+    }
+    const transitions: Record<StepStatus, ReadonlySet<StepStatus>> = {
+      pending: new Set(["in_progress", "waiting_for_approval", "skipped", "failed", "outcome_unknown"]),
+      in_progress: new Set(["completed", "failed", "pending", "skipped", "outcome_unknown", "waiting_for_approval"]),
+      waiting_for_approval: new Set(["pending", "in_progress", "completed", "failed", "skipped", "outcome_unknown"]),
+      failed: new Set(["pending", "completed", "outcome_unknown", "acknowledged_unverified"]),
+      outcome_unknown: new Set(["completed", "acknowledged_unverified", "pending", "failed"]),
+      acknowledged_unverified: new Set(["completed", "outcome_unknown", "failed"]),
+      completed: new Set([]), // Terminal — prevents duplicate execution or state rollback
+      skipped: new Set([]),   // Terminal
+    };
+
+    const allowed = transitions[currentStatus]?.has(targetStatus) ?? false;
+    if (!allowed) {
+      return {
+        allowed: false,
+        reason: `INVALID_STEP_TRANSITION: Step cannot transition from '${currentStatus}' to '${targetStatus}'.`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  transitionStep(
+    plan: OrchestratedTaskPlan,
+    stepId: string,
+    targetStatus: StepStatus,
+    opts?: {
+      actor?: string;
+      executionAttemptId?: string;
+      reason?: string;
+    },
+  ): PlanStep {
+    const step = plan.steps.find((s) => s.id === stepId);
+    if (!step) {
+      throw new Error(`STEP_NOT_FOUND: Step '${stepId}' does not exist in plan '${plan.id}'.`);
+    }
+
+    const actor = (opts?.actor || "orchestrator").trim().toLowerCase();
+    const isModifying = step.isDestructive || MODIFYING_TOOLS.has(step.toolName);
+    if (
+      NON_PRIVILEGED_AGENT_ROLES.has(actor) &&
+      (targetStatus === "completed" || targetStatus === "in_progress") &&
+      (isModifying || step.toolName === "_checkpoint")
+    ) {
+      securityAuditLogger.logEvent({
+        eventType: "SUSPICIOUS_TOOL_CALL",
+        actor: { identityId: actor, role: "standard", ipAddress: "127.0.0.1" },
+        target: { toolName: step.toolName, resource: `planner:plan:${plan.id}:step:${stepId}` },
+        decision: "BLOCK",
+        reason: `AGENT_PRIVILEGE_VIOLATION: Agent '${actor}' cannot execute or complete privileged step '${stepId}'.`,
+        riskLevel: "HIGH",
+      });
+      throw new Error(
+        `AGENT_PRIVILEGE_VIOLATION: Agent '${actor}' is not authorized to transition modifying/checkpoint step '${stepId}' to '${targetStatus}'.`,
+      );
+    }
+
+    // Prevent terminal completed/skipped steps from being reopened or silently rewritten
+    if (step.status === "completed" && targetStatus === "completed") {
+      if (
+        opts?.executionAttemptId &&
+        step.executionAttemptId &&
+        opts.executionAttemptId !== step.executionAttemptId
+      ) {
+        throw new Error(
+          `DUPLICATE_EXECUTION_REJECTED: Step '${stepId}' already completed under attempt '${step.executionAttemptId}'.`,
+        );
+      }
+      return step;
+    }
+
+    // Ownership conflict check when a step is already in_progress under another active owner/attempt
+    if (
+      step.status === "in_progress" &&
+      opts?.executionAttemptId &&
+      step.executionAttemptId &&
+      opts.executionAttemptId !== step.executionAttemptId &&
+      actor !== "recovery" &&
+      actor !== "cancel" &&
+      actor !== "emergency_stop"
+    ) {
+      securityAuditLogger.logEvent({
+        eventType: "SUSPICIOUS_TOOL_CALL",
+        actor: { identityId: actor, role: "standard", ipAddress: "127.0.0.1" },
+        target: { toolName: step.toolName, resource: `planner:plan:${plan.id}:step:${stepId}` },
+        decision: "BLOCK",
+        reason: `CONFLICTING_STEP_OWNERSHIP: Step '${stepId}' locked by attempt '${step.executionAttemptId}'.`,
+        riskLevel: "MEDIUM",
+      });
+      throw new Error(
+        `CONFLICTING_STEP_OWNERSHIP: Step '${stepId}' is actively owned by attempt '${step.executionAttemptId}'.`,
+      );
+    }
+
+    if (
+      step.status === "in_progress" &&
+      step.assignedAgent &&
+      opts?.actor &&
+      actor !== step.assignedAgent.toLowerCase() &&
+      !["orchestrator", "coordinator", "step_executor", "recovery", "cancel", "emergency_stop"].includes(actor)
+    ) {
+      throw new Error(
+        `CONFLICTING_AGENT_OWNERSHIP: Step '${stepId}' is assigned to '${step.assignedAgent}', rejected update from '${actor}'.`,
+      );
+    }
+
+    const check = this.validateStepTransition(step.status, targetStatus);
+    if (!check.allowed) {
+      securityAuditLogger.logEvent({
+        eventType: "SUSPICIOUS_TOOL_CALL",
+        actor: { identityId: actor, role: "standard", ipAddress: "127.0.0.1" },
+        target: { toolName: step.toolName, resource: `planner:plan:${plan.id}:step:${stepId}` },
+        decision: "BLOCK",
+        reason: check.reason || `INVALID_STEP_TRANSITION: ${step.status} -> ${targetStatus}`,
+        riskLevel: "MEDIUM",
+      });
+      throw new Error(check.reason);
+    }
+
+    step.status = targetStatus;
+    step.lastUpdatedBy = actor;
+    if (targetStatus === "in_progress" && opts?.executionAttemptId) {
+      step.executionAttemptId = opts.executionAttemptId;
+    } else if (
+      targetStatus === "pending" ||
+      targetStatus === "failed" ||
+      targetStatus === "skipped" ||
+      targetStatus === "outcome_unknown"
+    ) {
+      delete step.executionAttemptId;
+    }
     plan.updatedAt = new Date().toISOString();
+    return step;
+  }
+
+  /**
+   * Validates holistic consistency between plan.status, step statuses, verification
+   * status, agent handoffs, and execution history. Flags uncertain/unverified state
+   * cleanly as UNVERIFIED or INCONSISTENT instead of claiming false completion.
+   */
+  validatePlanStateConsistency(plan: TaskPlan): PlanConsistencyReport {
+    const issues: string[] = [];
+    const uncertainSet = new Set<string>(Array.isArray(plan.uncertainStepIds) ? plan.uncertainStepIds : []);
+    let hasUnverifiedOnly = false;
+
+    const isTerminal =
+      plan.status === "completed" ||
+      plan.status === "failed" ||
+      plan.status === "cancelled" ||
+      plan.status === "outcome_unknown";
+
+    if (isTerminal && (plan.activeStepId || (Array.isArray(plan.activeStepIds) && plan.activeStepIds.length > 0))) {
+      issues.push(
+        `Plan in terminal status '${plan.status}' still references active in-flight steps.`,
+      );
+    }
+
+    const stepIds = new Set(plan.steps.map((s) => s.id));
+    if (Array.isArray(plan.activeStepIds)) {
+      for (const activeId of plan.activeStepIds) {
+        if (!stepIds.has(activeId)) {
+          issues.push(`activeStepIds references unknown step '${activeId}'.`);
+        }
+      }
+    }
+
+    for (const step of plan.steps) {
+      if (
+        step.status === "outcome_unknown" ||
+        step.status === "acknowledged_unverified" ||
+        step.verificationStatus === "outcome_unknown" ||
+        step.verificationStatus === "acknowledged_unverified"
+      ) {
+        uncertainSet.add(step.id);
+        hasUnverifiedOnly = true;
+      }
+
+      if (plan.status === "completed") {
+        if (step.status !== "completed" && step.status !== "skipped") {
+          issues.push(`Completed plan contains step '${step.id}' in non-terminal status '${step.status}'.`);
+        }
+        if (
+          step.verificationStatus === "outcome_unknown" ||
+          step.verificationStatus === "acknowledged_unverified" ||
+          step.verificationStatus === "verified_failure"
+        ) {
+          hasUnverifiedOnly = true;
+          issues.push(`Completed plan contains unverified/failed step '${step.id}' (${step.verificationStatus}).`);
+        }
+        const isModifying = step.isDestructive || MODIFYING_TOOLS.has(step.toolName);
+        if (isModifying) {
+          const hasEvidence =
+            Boolean(step.completedAt) ||
+            Boolean(step.result) ||
+            Boolean(step.observedState) ||
+            Boolean(step.reconciliation);
+          if (!hasEvidence) {
+            issues.push(`Modifying step '${step.id}' is marked completed with no execution or reconciliation evidence.`);
+          }
+        }
+      }
+    }
+
+    if (plan.status === "completed") {
+      if (uncertainSet.size > 0) {
+        hasUnverifiedOnly = true;
+        issues.push(`Completed plan has unresolved uncertain steps: [${[...uncertainSet].join(", ")}].`);
+      }
+      if (plan.verificationReport && plan.verificationReport.verified === false) {
+        hasUnverifiedOnly = true;
+        issues.push(`VerificationReport indicates verified=false (${plan.verificationReport.summary}).`);
+      }
+    }
+
+    let status: PlanConsistencyStatus = "CONSISTENT";
+    if (issues.length > 0) {
+      status = hasUnverifiedOnly ? "UNVERIFIED" : "INCONSISTENT";
+    } else if (hasUnverifiedOnly || plan.status === "outcome_unknown" || plan.status === "recovery_required") {
+      status = "UNVERIFIED";
+    }
+
+    plan.consistencyStatus = status;
+    plan.consistencyIssues = issues;
+
+    return {
+      consistent: status === "CONSISTENT",
+      status,
+      issues,
+      uncertainStepIds: [...uncertainSet],
+    };
+  }
+
+  /**
+   * Atomically persists a cross-agent handoff on the canonical TaskPlan.
+   * Enforces owner/project isolation and rejects mutations on terminal cancelled/completed plans.
+   */
+  async recordAgentHandoff(
+    planId: string,
+    handoff: Omit<AgentHandoffRecord, "id" | "planId" | "timestamp">,
+    options?: { ownerId?: string; callerRole?: string; projectId?: string },
+  ): Promise<OrchestratedTaskPlan> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const plan = (await this._store.getPlan(planId)) as OrchestratedTaskPlan | undefined;
+      if (!plan) {
+        throw new Error(`Plan '${planId}' not found.`);
+      }
+      this._assertCanonicalMutationAccess(plan, options);
+      if (plan.status === "cancelled" || plan.status === "completed") {
+        throw new Error(
+          `CONFLICTING_PLAN_STATE: Cannot record agent handoff on terminal plan '${planId}' (status='${plan.status}').`,
+        );
+      }
+
+      const expectedVer = plan.version;
+      const nowIso = new Date().toISOString();
+      const record: AgentHandoffRecord = {
+        id: `ho_${crypto.randomUUID().slice(0, 8)}`,
+        planId,
+        timestamp: nowIso,
+        ...handoff,
+      };
+      if (!Array.isArray(plan.agentHandoffs)) {
+        plan.agentHandoffs = [];
+      }
+      plan.agentHandoffs.push(record);
+      if (record.stepId && record.toAgent) {
+        const targetStep = plan.steps.find((s) => s.id === record.stepId);
+        if (targetStep && targetStep.status === "pending") {
+          targetStep.assignedAgent = record.toAgent;
+        }
+      }
+      plan.executionLog.push({
+        timestamp: nowIso,
+        stepId: record.stepId || "plan",
+        phase: "plan",
+        level: record.status === "rejected" || record.status === "failed" ? "warn" : "info",
+        message: `agent_handoff: ${record.fromAgent} -> ${record.toAgent} (${record.action}, status=${record.status})`,
+      });
+      securityAuditLogger.logEvent({
+        eventType: record.status === "rejected" ? "TOOL_BLOCKED" : "TOOL_ALLOW",
+        actor: {
+          identityId: options?.ownerId || record.fromAgent,
+          role: (options?.callerRole as any) || "standard",
+          ipAddress: "127.0.0.1",
+        },
+        target: { toolName: "agentHandoff", resource: `planner:plan:${planId}` },
+        decision: record.status === "rejected" ? "BLOCK" : "AUDIT",
+        reason: `Handoff ${record.fromAgent} -> ${record.toAgent}: ${record.action} (${record.status})`,
+        riskLevel: "LOW",
+      });
+
+      try {
+        return (await this._store.savePlanAtomic(plan, expectedVer)) as OrchestratedTaskPlan;
+      } catch (err: any) {
+        if (!String(err?.message || "").includes("STALE_UPDATE_DETECTED")) throw err;
+      }
+    }
+    throw new Error(`STALE_UPDATE_DETECTED: Concurrent contention recording handoff on plan '${planId}'.`);
+  }
+
+  /**
+   * Creates or attaches a canonical persisted TaskPlan for multi-agent, coding,
+   * or recovery coordinators so all subsystems converge on PlanStore + TaskOrchestrator.
+   */
+  async createCanonicalTrackedPlan(params: {
+    planId?: string;
+    goal: Goal;
+    steps: PlanStep[];
+    sourceCoordinator: "planner" | "multiagent" | "coding" | "recovery" | "workflow";
+    externalCorrelationId: string;
+    ownerId?: string;
+    ownerRole?: string;
+    projectId?: string;
+    budget?: Partial<ExecutionBudget>;
+  }): Promise<OrchestratedTaskPlan> {
+    const id = params.planId || crypto.randomUUID();
+    const existing = (await this._store.getPlan(id)) as OrchestratedTaskPlan | undefined;
+    if (existing) {
+      this._assertCanonicalMutationAccess(existing, {
+        ownerId: params.ownerId,
+        callerRole: params.ownerRole,
+        projectId: params.projectId,
+      });
+      return existing;
+    }
+
+    const now = new Date().toISOString();
+    const plan: OrchestratedTaskPlan = {
+      id,
+      ...(params.ownerId ? { ownerId: params.ownerId } : {}),
+      ...(params.ownerRole ? { ownerRole: params.ownerRole } : {}),
+      ...(params.projectId ? { projectId: params.projectId } : {}),
+      goal: params.goal,
+      status: "created",
+      steps: params.steps,
+      executionLog: [
+        {
+          timestamp: now,
+          stepId: "plan",
+          phase: "understand",
+          level: "info",
+          message: `Canonical tracked plan created by ${params.sourceCoordinator} (correlation=${params.externalCorrelationId}).`,
+        },
+      ],
+      artifacts: [],
+      checkpoints: [],
+      uncertainStepIds: [],
+      agentHandoffs: [],
+      sourceCoordinator: params.sourceCoordinator,
+      externalCorrelationId: params.externalCorrelationId,
+      budget: normalizeExecutionBudget(params.budget),
+      budgetUsage: initExecutionBudgetUsage(),
+      consistencyStatus: "CONSISTENT",
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+    };
+
+    const validation = this.validatePlanGraph(plan);
+    if (!validation.valid) {
+      throw new Error(`PLAN_VALIDATION_FAILED: ${validation.errors.join("; ")}`);
+    }
+
+    this.createCheckpoint(plan, { boundaryType: "initial" });
+    return (await this._store.savePlanAtomic(plan, 0)) as OrchestratedTaskPlan;
+  }
+
+  /**
+   * Atomically converges an external step/plan execution or self-correction recovery
+   * outcome onto the canonical TaskPlan without allowing stale overwrites or fake success.
+   */
+  async syncExternalExecutionOutcome(
+    planId: string,
+    params: {
+      stepId?: string;
+      actor: string;
+      targetStepStatus?: StepStatus;
+      targetPlanStatus?: PlanStatus;
+      verificationStatus?: PlanStep["verificationStatus"];
+      output?: unknown;
+      error?: string;
+      expectedVersion?: number;
+      ownerId?: string;
+      callerRole?: string;
+      projectId?: string;
+      reason?: string;
+    },
+  ): Promise<OrchestratedTaskPlan> {
+    const plan = (await this._store.getPlan(planId)) as OrchestratedTaskPlan | undefined;
+    if (!plan) {
+      throw new Error(`Plan '${planId}' not found.`);
+    }
+    this._assertCanonicalMutationAccess(plan, params);
+
+    if (
+      params.expectedVersion !== undefined &&
+      plan.version !== params.expectedVersion
+    ) {
+      throw new Error(
+        `STALE_UPDATE_DETECTED: Expected plan version ${params.expectedVersion} but found ${plan.version} on plan '${planId}'.`,
+      );
+    }
+
+    if (plan.status === "cancelled" || plan.status === "completed") {
+      throw new Error(
+        `CONFLICTING_PLAN_STATE: Cannot mutate terminal plan '${planId}' in status '${plan.status}'.`,
+      );
+    }
+
+    const saveVer = plan.version;
+    if (params.stepId && params.targetStepStatus) {
+      const targetStep = plan.steps.find((s) => s.id === params.stepId);
+      if (
+        targetStep &&
+        targetStep.status === "pending" &&
+        (params.targetStepStatus === "completed" ||
+          params.targetStepStatus === "failed" ||
+          params.targetStepStatus === "outcome_unknown")
+      ) {
+        this.transitionStep(plan, params.stepId, "in_progress", {
+          actor: params.actor,
+          reason: params.reason,
+        });
+      }
+      const updated = this.transitionStep(plan, params.stepId, params.targetStepStatus, {
+        actor: params.actor,
+        reason: params.reason,
+      });
+      if (params.verificationStatus) {
+        updated.verificationStatus = params.verificationStatus;
+      }
+      if (params.output !== undefined || params.error !== undefined) {
+        updated.result = {
+          output: params.output ?? null,
+          elapsedMs: 0,
+          ...(params.error ? { error: params.error } : {}),
+          evaluation: {
+            status: params.error || updated.status === "failed" || updated.status === "outcome_unknown"
+              ? "critical_failure"
+              : "success",
+            score: params.error || updated.status === "failed" || updated.status === "outcome_unknown" ? 0 : 1,
+            reason: params.reason || params.error || "Converged external execution outcome",
+            suggestedAction: params.error ? "abort" : "proceed",
+          },
+        };
+      }
+      if (updated.status === "completed") {
+        updated.completedAt = updated.completedAt || new Date().toISOString();
+      }
+      if (updated.status === "outcome_unknown" || updated.verificationStatus === "outcome_unknown") {
+        plan.uncertainStepIds = Array.isArray(plan.uncertainStepIds) ? plan.uncertainStepIds : [];
+        if (!plan.uncertainStepIds.includes(updated.id)) {
+          plan.uncertainStepIds.push(updated.id);
+        }
+      } else if (
+        updated.status === "completed" &&
+        updated.verificationStatus === "verified_success" &&
+        Array.isArray(plan.uncertainStepIds)
+      ) {
+        plan.uncertainStepIds = plan.uncertainStepIds.filter((id) => id !== updated.id);
+      }
+    }
+
+    if (params.targetPlanStatus) {
+      if (params.targetPlanStatus === "completed") {
+        // Strict verification gate: disallow completing when any step/report is unverified
+        const preCheck = this.validatePlanStateConsistency({
+          ...plan,
+          status: "completed",
+        });
+        if (!preCheck.consistent) {
+          this.transitionPlan(plan, "outcome_unknown", {
+            actor: params.actor,
+            reason: `Blocked false completion: ${preCheck.issues.join("; ")}`,
+          });
+        } else {
+          this.transitionPlan(plan, "completed", {
+            actor: params.actor,
+            reason: params.reason,
+          });
+          plan.completedAt = plan.completedAt || new Date().toISOString();
+        }
+      } else {
+        this.transitionPlan(plan, params.targetPlanStatus, {
+          actor: params.actor,
+          reason: params.reason,
+        });
+      }
+    }
+
+    this.validatePlanStateConsistency(plan);
+    const convergedStatus = plan.status as PlanStatus;
+    this.createCheckpoint(plan, {
+      stepId: params.stepId,
+      boundaryType:
+        convergedStatus === "completed"
+          ? "completed"
+          : convergedStatus === "cancelled"
+            ? "cancelled"
+            : "post_verification",
+    });
+
+    return (await this._store.savePlanAtomic(plan, saveVer)) as OrchestratedTaskPlan;
+  }
+
+  private _assertCanonicalMutationAccess(
+    plan: TaskPlan,
+    options?: { ownerId?: string; callerRole?: string; projectId?: string },
+  ): void {
+    const role = (options?.callerRole || "").toLowerCase();
+    if (role === "guest" || role === "read_only") {
+      throw new Error(`PERMISSION_DENIED: Role '${role}' cannot mutate canonical task plan '${plan.id}'.`);
+    }
+    if (options?.projectId && plan.projectId && plan.projectId !== options.projectId) {
+      throw new Error(
+        `CROSS_PROJECT_ACCESS_DENIED: Plan belongs to '${plan.projectId}', caller specified '${options.projectId}'.`,
+      );
+    }
+    if (
+      plan.ownerId &&
+      options?.ownerId &&
+      role !== "admin" &&
+      plan.ownerId !== options.ownerId
+    ) {
+      throw new Error(`PLAN_OWNERSHIP_DENIED: Plan '${plan.id}' belongs to another operator.`);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -764,64 +1741,65 @@ export class TaskOrchestrator {
       throw new Error(`Cannot cancel plan '${planId}' because it has already completed.`);
     }
 
-    // Propagate abort signal to in-flight executions
-    const controller = this._activeAbortControllers.get(planId);
-    if (controller) {
-      controller.abort();
-      this._activeAbortControllers.delete(planId);
-    }
-
-    // Interrupted in-flight steps must be evaluated safely
-    if (plan.activeStepId) {
-      const activeStep = plan.steps.find((s) => s.id === plan.activeStepId);
-      if (activeStep && activeStep.status === "in_progress") {
-        const isModifying =
-          activeStep.isDestructive || MODIFYING_TOOLS.has(activeStep.toolName);
-        if (isModifying) {
-          // Destructive step was interrupted: outcome is uncertain!
-          if (!Array.isArray(plan.uncertainStepIds)) {
-            plan.uncertainStepIds = [];
-          }
-          if (!plan.uncertainStepIds.includes(activeStep.id)) {
-            plan.uncertainStepIds.push(activeStep.id);
-          }
-          activeStep.status = "failed";
-          activeStep.verificationStatus = "outcome_unknown";
-          activeStep.result = {
-            output: null,
-            elapsedMs: 0,
-            error: "INTERRUPTED_BY_CANCELLATION: Modifying step interrupted in-flight; outcome is uncertain.",
-            evaluation: {
-              status: "critical_failure",
-              score: 0,
-              reason: "Cancelled while modifying step in-flight",
-              suggestedAction: "abort",
-            },
-          };
-        } else {
-          // Safe step: mark skipped
-          activeStep.status = "skipped";
-        }
-      }
-    }
-
-    // Expire all pending confirmation tokens and continuation grants immediately
-    checkpointManager.expireAll(planId);
-    this.revokeContinuationGrants(planId);
-    delete plan.pendingCheckpointId;
-
-    // Transition to terminal cancelled status
-    this.transitionPlan(plan, "cancelled");
-    plan.cancelledAt = new Date().toISOString();
-    plan.cancellationReason = reason;
-
-    // Capture final cancellation checkpoint
-    this.createCheckpoint(plan, {
-      boundaryType: "cancelled",
+    // Propagate abort signal to in-flight executions BEFORE mutating state, and
+    // register transition barrier so executePlan sees durable 'cancelled' state.
+    let releaseTransition!: () => void;
+    const transitionBarrier = new Promise<void>((r) => {
+      releaseTransition = r;
     });
+    this.registerPendingTransition(planId, transitionBarrier);
+    try {
+      const expectedVersion = plan.version;
+      this.abortExecution(planId, reason);
 
-    await this._store.savePlan(plan);
-    return plan;
+      // Interrupted in-flight steps (single or parallel wave) must be evaluated safely
+      this._markInterruptedStepsOnCancel(plan);
+
+      // Expire all pending confirmation tokens and continuation grants immediately
+      checkpointManager.expireAll(planId);
+      checkpointManager.syncPlanPersistence(plan);
+      this.revokeContinuationGrants(planId);
+      delete plan.pendingCheckpointId;
+
+      // Transition to terminal cancelled status
+      this.transitionPlan(plan, "cancelled");
+      plan.cancelledAt = new Date().toISOString();
+      plan.cancellationReason = reason;
+
+      // Capture final cancellation checkpoint
+      this.createCheckpoint(plan, {
+        boundaryType: "cancelled",
+      });
+
+      try {
+        await this._store.savePlanAtomic(plan, expectedVersion);
+      } catch (err: any) {
+        if (String(err?.message || "").includes("STALE_UPDATE_DETECTED")) {
+          const latest = (await this._store.getPlan(planId)) as OrchestratedTaskPlan | undefined;
+          if (!latest) throw new Error(`Plan '${planId}' not found.`);
+          if (latest.status === "cancelled") return latest;
+          if (latest.status === "completed") {
+            throw new Error(`Cannot cancel plan '${planId}' because it has already completed.`);
+          }
+          const latestVer = latest.version;
+          this._markInterruptedStepsOnCancel(latest);
+          checkpointManager.expireAll(planId);
+          checkpointManager.syncPlanPersistence(latest);
+          this.revokeContinuationGrants(planId);
+          delete latest.pendingCheckpointId;
+          this.transitionPlan(latest, "cancelled");
+          latest.cancelledAt = new Date().toISOString();
+          latest.cancellationReason = reason;
+          this.createCheckpoint(latest, { boundaryType: "cancelled" });
+          await this._store.savePlanAtomic(latest, latestVer);
+          return latest;
+        }
+        throw err;
+      }
+      return plan;
+    } finally {
+      releaseTransition();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -843,150 +1821,296 @@ export class TaskOrchestrator {
     options?: RecoveryOptions,
   ): Promise<RecoveryResult> {
     runtimeMetrics.incrementCounter("task_recovery_attempted_total");
-    if (emergencyStopCoordinator.isActive()) {
+    const actorIdentity = options?.callerIdentity || "system";
+
+    if (this._recoveryLocks.has(planId)) {
       return {
         recovered: false,
         planId,
         unresolvedSteps: [],
-        reason:
-          "EMERGENCY_STOP_ACTIVE: Cannot recover task plans while Emergency Stop is active.",
+        reason: `RECOVERY_IN_PROGRESS: Recovery for plan '${planId}' is already in progress.`,
       };
     }
 
-    if (securityPolicyEngine.getMode() === "LOCKDOWN") {
+    if (this.isPlanLocked(planId)) {
       return {
         recovered: false,
         planId,
         unresolvedSteps: [],
-        reason:
-          "SECURITY_LOCKDOWN_ACTIVE: Cannot recover task plans during Security Lockdown.",
+        reason: `RECOVERY_BLOCKED_PLAN_EXECUTING: Cannot recover plan '${planId}' while an execution lock is active.`,
       };
     }
 
-    const plan = (await this._store.getPlan(planId)) as OrchestratedTaskPlan | undefined;
-    if (!plan) {
-      return {
-        recovered: false,
-        planId,
-        unresolvedSteps: [],
-        reason: `PLAN_NOT_FOUND: Plan '${planId}' does not exist.`,
-      };
-    }
-
-    // Strict project isolation check
-    if (options?.projectId !== undefined && options?.projectId !== null) {
-      if (plan.projectId !== options.projectId) {
+    this._recoveryLocks.add(planId);
+    try {
+      if (emergencyStopCoordinator.isActive()) {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+          target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+          decision: "BLOCK",
+          reason: "EMERGENCY_STOP_ACTIVE: Plan recovery blocked.",
+          riskLevel: "HIGH",
+        });
         return {
           recovered: false,
           planId,
           unresolvedSteps: [],
-          reason: `CROSS_PROJECT_RECOVERY_DENIED: Plan belongs to project '${plan.projectId}', caller requested '${options.projectId}'.`,
+          reason:
+            "EMERGENCY_STOP_ACTIVE: Cannot recover task plans while Emergency Stop is active.",
         };
       }
-    }
 
-    // Terminal states cannot be recovered
-    if (plan.status === "cancelled") {
-      return {
-        recovered: false,
-        planId,
-        unresolvedSteps: [],
-        reason:
-          "CANNOT_RECOVER_CANCELLED_PLAN: Plan was cancelled and cannot be resumed or recovered.",
-      };
-    }
-
-    if (plan.status === "completed") {
-      return {
-        recovered: false,
-        planId,
-        unresolvedSteps: [],
-        reason:
-          "PLAN_ALREADY_COMPLETED: Plan has already successfully completed all steps.",
-      };
-    }
-
-    // Locate latest checkpoint
-    const checkpoints = plan.checkpoints || [];
-    let latestCheckpoint: TaskCheckpoint | undefined =
-      checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : undefined;
-
-    if (latestCheckpoint) {
-      const integrity = this.validateCheckpointIntegrity(plan, latestCheckpoint);
-      if (!integrity.valid) {
+      if (securityPolicyEngine.getMode() === "LOCKDOWN") {
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_BLOCKED",
+          actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+          target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+          decision: "BLOCK",
+          reason: "SECURITY_LOCKDOWN_ACTIVE: Plan recovery blocked.",
+          riskLevel: "HIGH",
+        });
         return {
           recovered: false,
           planId,
           unresolvedSteps: [],
-          reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${integrity.reason}`,
+          reason:
+            "SECURITY_LOCKDOWN_ACTIVE: Cannot recover task plans during Security Lockdown.",
         };
       }
-    }
 
-    // Reconcile step states
-    if (!Array.isArray(plan.uncertainStepIds)) {
-      plan.uncertainStepIds = [];
-    }
+      const plan = (await this._store.getPlan(planId)) as OrchestratedTaskPlan | undefined;
+      if (!plan) {
+        return {
+          recovered: false,
+          planId,
+          unresolvedSteps: [],
+          reason: `PLAN_NOT_FOUND: Plan '${planId}' does not exist.`,
+        };
+      }
 
-    for (const step of plan.steps) {
-      if (step.status === "in_progress") {
-        const isModifying =
-          step.isDestructive || MODIFYING_TOOLS.has(step.toolName);
-        if (isModifying) {
-          // Destructive step was interrupted: side-effect outcome is UNCERTAIN!
+      // Strict project isolation check
+      if (options?.projectId !== undefined && options?.projectId !== null) {
+        if (plan.projectId !== options.projectId) {
+          securityAuditLogger.logEvent({
+            eventType: "TOOL_BLOCKED",
+            actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+            target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+            decision: "BLOCK",
+            reason: "CROSS_PROJECT_RECOVERY_DENIED",
+            riskLevel: "HIGH",
+          });
+          return {
+            recovered: false,
+            planId,
+            unresolvedSteps: [],
+            reason: `CROSS_PROJECT_RECOVERY_DENIED: Plan belongs to project '${plan.projectId}', caller requested '${options.projectId}'.`,
+          };
+        }
+      }
+
+      // Terminal states cannot be recovered
+      if (plan.status === "cancelled") {
+        return {
+          recovered: false,
+          planId,
+          unresolvedSteps: [],
+          reason:
+            "CANNOT_RECOVER_CANCELLED_PLAN: Plan was cancelled and cannot be resumed or recovered.",
+        };
+      }
+
+      if (plan.status === "completed") {
+        return {
+          recovered: false,
+          planId,
+          unresolvedSteps: [],
+          reason:
+            "PLAN_ALREADY_COMPLETED: Plan has already successfully completed all steps.",
+        };
+      }
+
+      const initialVersion = plan.version;
+      const originalStatus = plan.status;
+
+      // Validate ALL durable checkpoints & version monotonicity
+      const checkpoints = plan.checkpoints || [];
+      let latestCheckpoint: TaskCheckpoint | undefined =
+        checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : undefined;
+
+      for (const ckpt of checkpoints) {
+        const integrity = this.validateCheckpointIntegrity(plan, ckpt);
+        if (!integrity.valid) {
+          securityAuditLogger.logEvent({
+            eventType: "SUSPICIOUS_TOOL_CALL",
+            actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+            target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+            decision: "BLOCK",
+            reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${integrity.reason}`,
+            riskLevel: "HIGH",
+          });
+          return {
+            recovered: false,
+            planId,
+            unresolvedSteps: [],
+            reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${integrity.reason}`,
+          };
+        }
+      }
+
+      if (
+        latestCheckpoint &&
+        typeof plan.version === "number" &&
+        latestCheckpoint.version > plan.version
+      ) {
+        const msg = `Plan version (${plan.version}) is older than latest durable checkpoint version (${latestCheckpoint.version}).`;
+        securityAuditLogger.logEvent({
+          eventType: "SUSPICIOUS_TOOL_CALL",
+          actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+          target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+          decision: "BLOCK",
+          reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${msg}`,
+          riskLevel: "HIGH",
+        });
+        return {
+          recovered: false,
+          planId,
+          unresolvedSteps: [],
+          reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${msg}`,
+        };
+      }
+
+      // Restore & validate persisted approval checkpoints (never reviving approved tokens)
+      const approvalRestore = checkpointManager.restoreFromPersisted(
+        plan.approvalCheckpoints,
+        plan,
+      );
+      if (approvalRestore.tamperedIds.length > 0) {
+        const msg = `Tampered or mismatched approval checkpoint(s) detected: [${approvalRestore.tamperedIds.join(", ")}].`;
+        securityAuditLogger.logEvent({
+          eventType: "SUSPICIOUS_TOOL_CALL",
+          actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "standard", ipAddress: "127.0.0.1" },
+          target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+          decision: "BLOCK",
+          reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${msg}`,
+          riskLevel: "HIGH",
+        });
+        return {
+          recovered: false,
+          planId,
+          unresolvedSteps: [],
+          reason: `CHECKPOINT_INTEGRITY_COMPROMISED: ${msg}`,
+        };
+      }
+
+      // Reconcile step states
+      if (!Array.isArray(plan.uncertainStepIds)) {
+        plan.uncertainStepIds = [];
+      }
+
+      for (const step of plan.steps) {
+        if (step.status === "in_progress") {
+          const isModifying =
+            step.isDestructive || MODIFYING_TOOLS.has(step.toolName);
+          if (isModifying) {
+            if (!plan.uncertainStepIds.includes(step.id)) {
+              plan.uncertainStepIds.push(step.id);
+            }
+            step.status = "failed";
+            step.verificationStatus = "outcome_unknown";
+            step.result = {
+              output: null,
+              elapsedMs: 0,
+              error:
+                "INTERRUPTED_UNCERTAIN_OUTCOME: Modifying step was interrupted in-flight; side-effect outcome is uncertain.",
+              evaluation: {
+                status: "critical_failure",
+                score: 0,
+                reason: "Interrupted in-flight destructive step",
+                suggestedAction: "abort",
+              },
+            };
+          } else {
+            // Non-destructive step: safe to reset to pending
+            step.status = "pending";
+            step.verificationStatus = undefined;
+            delete step.startedAt;
+          }
+        } else if (
+          step.status === "completed" &&
+          (step.isDestructive || MODIFYING_TOOLS.has(step.toolName)) &&
+          !step.completedAt &&
+          !step.result &&
+          !step.observedState &&
+          !latestCheckpoint?.verifiedStepOutcomes?.[step.id]
+        ) {
+          // A destructive step claiming `completed` without any completion evidence
+          // is flagged for reconciliation instead of blindly trusted.
           if (!plan.uncertainStepIds.includes(step.id)) {
             plan.uncertainStepIds.push(step.id);
           }
           step.status = "failed";
           step.verificationStatus = "outcome_unknown";
-          step.result = {
-            output: null,
-            elapsedMs: 0,
-            error:
-              "INTERRUPTED_UNCERTAIN_OUTCOME: Modifying step was interrupted in-flight; side-effect outcome is uncertain.",
-            evaluation: {
-              status: "critical_failure",
-              score: 0,
-              reason: "Interrupted in-flight destructive step",
-              suggestedAction: "abort",
-            },
-          };
-        } else {
-          // Non-destructive step: safe to reset to pending
-          step.status = "pending";
-          step.verificationStatus = undefined;
-          delete step.startedAt;
         }
       }
-    }
 
-    // Invalidate stale or expired confirmation tokens
-    if (plan.pendingCheckpointId) {
-      const cp = checkpointManager.get(plan.pendingCheckpointId);
-      if (!cp || cp.status !== "pending") {
-        delete plan.pendingCheckpointId;
+      // Handle interrupted verification phase without a verification report
+      if (originalStatus === "verifying" && !plan.verificationReport) {
+        for (const step of plan.steps) {
+          if (
+            (step.isDestructive || MODIFYING_TOOLS.has(step.toolName)) &&
+            step.status === "completed" &&
+            step.verificationStatus !== "verified_success"
+          ) {
+            if (!plan.uncertainStepIds.includes(step.id)) {
+              plan.uncertainStepIds.push(step.id);
+            }
+          }
+        }
       }
-    }
 
-    // If uncertain steps exist and forceReconciliation is not explicitly requested:
-    // Safe recovery establishes the boundary but halts before dispatching uncertain work
-    if (plan.uncertainStepIds.length > 0 && !options?.forceReconciliation) {
-      plan.status = "paused";
-      const recoveryCheckpoint = this.createCheckpoint(plan, {
-        boundaryType: "recovery",
-      });
-      await this._store.savePlan(plan);
-      return {
-        recovered: true,
-        planId,
-        plan,
-        lastSafeBoundary: latestCheckpoint?.lastSafeBoundaryStepId,
-        unresolvedSteps: [...plan.uncertainStepIds],
-        reason: `UNCERTAIN_STEPS_REQUIRE_RECONCILIATION: Step(s) [${plan.uncertainStepIds.join(
-          ", ",
-        )}] were interrupted and require user reconciliation before proceeding.`,
-      };
-    }
+      // Invalidate stale or expired confirmation tokens (including unconsumed approved tokens)
+      if (plan.pendingCheckpointId) {
+        const cp = checkpointManager.get(plan.pendingCheckpointId);
+        if (!cp || cp.status !== "pending") {
+          delete plan.pendingCheckpointId;
+        }
+      }
+      checkpointManager.syncPlanPersistence(plan);
+
+      // If uncertain steps exist and forceReconciliation is not explicitly requested:
+      // Safe recovery establishes the boundary but halts before dispatching uncertain work
+      if (plan.uncertainStepIds.length > 0 && !options?.forceReconciliation) {
+        const targetUncertainStatus: PlanStatus =
+          options?.startupReconciliation
+            ? originalStatus === "verifying"
+              ? "outcome_unknown"
+              : "recovery_required"
+            : "paused";
+        this.transitionPlan(plan, targetUncertainStatus);
+        this.createCheckpoint(plan, {
+          boundaryType: "recovery",
+        });
+        await this._store.savePlanAtomic(plan, initialVersion);
+        securityAuditLogger.logEvent({
+          eventType: "TOOL_ALLOW",
+          actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "admin", ipAddress: "127.0.0.1" },
+          target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+          decision: "AUDIT",
+          reason: `Recovery paused plan in '${plan.status}' with ${plan.uncertainStepIds.length} uncertain step(s).`,
+          riskLevel: "MEDIUM",
+        });
+        return {
+          recovered: true,
+          planId,
+          plan,
+          lastSafeBoundary: latestCheckpoint?.lastSafeBoundaryStepId,
+          unresolvedSteps: [...plan.uncertainStepIds],
+          reason: `UNCERTAIN_STEPS_REQUIRE_RECONCILIATION: Step(s) [${plan.uncertainStepIds.join(
+            ", ",
+          )}] were interrupted and require user reconciliation before proceeding.`,
+        };
+      }
 
     // If caller provided explicit reconciliation: inspect real-world postconditions
     if (options?.forceReconciliation && plan.uncertainStepIds.length > 0) {
@@ -1115,7 +2239,18 @@ export class TaskOrchestrator {
         if (verifiedByEnv) {
           step.status = "completed";
           step.verificationStatus = "verified_success";
+          step.completedAt = step.completedAt || nowIso;
           step.observedState = envEvidence;
+          step.result = {
+            output: { verifiedByEnv: true, evidence: envEvidence },
+            elapsedMs: step.result?.elapsedMs ?? 0,
+            evaluation: {
+              status: "success",
+              score: 1,
+              reason: envEvidence,
+              suggestedAction: "proceed",
+            },
+          };
           step.reconciliation = {
             reconciledAt: nowIso,
             reconciledBy,
@@ -1185,26 +2320,338 @@ export class TaskOrchestrator {
       }
     }
 
-    // Plan safely transitioned to paused at clean recovery boundary
-    plan.status = "paused";
-    this.createCheckpoint(plan, {
-      boundaryType: "recovery",
-    });
-    await this._store.savePlan(plan);
+      // Plan safely transitioned to recovery_required (startup) or paused (explicit operator recovery),
+      // UNLESS persisted ExecutionBudget is already exhausted -> enforce fail-closed "failed".
+      let finalTargetStatus: PlanStatus = options?.startupReconciliation
+        ? "recovery_required"
+        : "paused";
 
-    runtimeMetrics.incrementCounter("task_recovery_success_total");
-    return {
-      recovered: true,
-      planId,
-      plan,
-      lastSafeBoundary: latestCheckpoint?.lastSafeBoundaryStepId,
-      unresolvedSteps: [],
-    };
+      if (plan.budget) {
+        const normalizedBudget = normalizeExecutionBudget(plan.budget);
+        plan.budget = normalizedBudget;
+        plan.budgetUsage = initExecutionBudgetUsage(plan);
+        const budgetCheck = evaluateBudgetState(normalizedBudget, plan.budgetUsage);
+        if (!budgetCheck.allowed) {
+          plan.budgetUsage.exhausted = true;
+          plan.budgetUsage.exhaustedReason = budgetCheck.reason;
+          finalTargetStatus = "failed";
+          plan.executionLog.push({
+            timestamp: new Date().toISOString(),
+            stepId: "plan",
+            phase: "report",
+            level: "warn",
+            message: `Post-recovery budget enforcement halted plan: ${budgetCheck.reason}`,
+          });
+        }
+      }
+
+      this.transitionPlan(plan, finalTargetStatus);
+      this.createCheckpoint(plan, {
+        boundaryType: "recovery",
+      });
+      await this._store.savePlanAtomic(plan, initialVersion);
+
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_ALLOW",
+        actor: { identityId: actorIdentity, role: (options?.callerRole as any) || "admin", ipAddress: "127.0.0.1" },
+        target: { toolName: "recoverPlan", resource: `planner:plan:${planId}` },
+        decision: "ALLOW",
+        reason: `Plan '${planId}' reconciled safely to status '${finalTargetStatus}'.`,
+        riskLevel: "LOW",
+      });
+
+      runtimeMetrics.incrementCounter("task_recovery_success_total");
+      return {
+        recovered: true,
+        planId,
+        plan,
+        lastSafeBoundary: latestCheckpoint?.lastSafeBoundaryStepId,
+        unresolvedSteps: [],
+      };
+    } finally {
+      this._recoveryLocks.delete(planId);
+    }
+  }
+
+  /**
+   * Startup reconciliation run during server boot:
+   *   1. Restores persisted approval checkpoints from PlanStore into CheckpointManager
+   *      (fail-closed: expires any pre-restart `approved` or TTL-elapsed checkpoints).
+   *   2. Reconciles orphaned `running` / `verifying` plans via recoverPlan() into
+   *      `recovery_required` / `outcome_unknown` without auto-resuming destructive work.
+   *   3. Deduplicates concurrent startup calls cleanly.
+   */
+  async reconcilePlansOnStartup(): Promise<StartupReconciliationSummary> {
+    if (this._startupReconcilePromise) {
+      return this._startupReconcilePromise;
+    }
+
+    const work = (async (): Promise<StartupReconciliationSummary> => {
+      const summary: StartupReconciliationSummary = {
+        scannedPlans: 0,
+        restoredCheckpoints: 0,
+        expiredCheckpoints: 0,
+        recoveredPlans: [],
+        recoveryRequiredPlanIds: [],
+        failedPlanIds: [],
+      };
+
+      const plans = (await this._store.listPlans()) as OrchestratedTaskPlan[];
+      summary.scannedPlans = plans.length;
+      const isHalted =
+        emergencyStopCoordinator.isActive() ||
+        securityPolicyEngine.getMode() === "LOCKDOWN";
+
+      for (const plan of plans) {
+        if (plan.status === "completed" || plan.status === "cancelled") {
+          continue;
+        }
+
+        // Restore persisted approval checkpoints for non-terminal plans
+        const restoreRes = checkpointManager.restoreFromPersisted(
+          plan.approvalCheckpoints,
+          plan,
+        );
+        summary.restoredCheckpoints += restoreRes.restoredCount;
+        summary.expiredCheckpoints += restoreRes.expiredCount;
+
+        // If plan is waiting_for_approval and its pending checkpoint is expired,
+        // approved-before-crash (now expired), or tampered: clear & quarantine.
+        if (plan.status === "waiting_for_approval") {
+          const livePending = plan.pendingCheckpointId
+            ? checkpointManager.get(plan.pendingCheckpointId)
+            : undefined;
+          const checkpointInvalidated =
+            restoreRes.tamperedIds.length > 0 ||
+            (Boolean(plan.pendingCheckpointId) && (!livePending || livePending.status !== "pending"));
+
+          if (checkpointInvalidated || restoreRes.expiredCount > 0) {
+            const ver = plan.version;
+            checkpointManager.expireAll(plan.id);
+            delete plan.pendingCheckpointId;
+            checkpointManager.syncPlanPersistence(plan);
+            this.transitionPlan(plan, "recovery_required");
+            this.createCheckpoint(plan, { boundaryType: "recovery" });
+            await this._store.savePlanAtomic(plan, ver).catch(() => {});
+            summary.recoveryRequiredPlanIds.push(plan.id);
+            securityAuditLogger.logEvent({
+              eventType: "TOOL_BLOCKED",
+              actor: { identityId: "startup_reconciler", role: "admin", ipAddress: "127.0.0.1" },
+              target: { toolName: "reconcilePlansOnStartup", resource: `planner:plan:${plan.id}` },
+              decision: "AUDIT",
+              reason: "Expired/invalidated pre-restart approval checkpoint; transitioned waiting plan to recovery_required.",
+              riskLevel: "MEDIUM",
+            });
+          } else if (restoreRes.restoredCount > 0) {
+            checkpointManager.syncPlanPersistence(plan);
+          }
+        }
+
+        // Orphaned active plans left in `running` or `verifying`
+        if (plan.status === "running" || plan.status === "verifying") {
+          if (isHalted) {
+            // Emergency Stop or Lockdown active at boot: freeze orphan into recovery_required without executing
+            const ver = plan.version;
+            checkpointManager.expireAll(plan.id);
+            delete plan.pendingCheckpointId;
+            checkpointManager.syncPlanPersistence(plan);
+            this.transitionPlan(plan, "recovery_required");
+            this.createCheckpoint(plan, { boundaryType: "recovery" });
+            await this._store.savePlanAtomic(plan, ver).catch(() => {});
+            summary.recoveryRequiredPlanIds.push(plan.id);
+            continue;
+          }
+
+          const rec = await this.recoverPlan(plan.id, {
+            startupReconciliation: true,
+            callerIdentity: "startup_reconciler",
+            callerRole: "admin",
+          });
+          if (rec.recovered) {
+            summary.recoveredPlans.push(plan.id);
+            if (
+              rec.plan?.status === "recovery_required" ||
+              rec.plan?.status === "outcome_unknown" ||
+              rec.unresolvedSteps.length > 0
+            ) {
+              summary.recoveryRequiredPlanIds.push(plan.id);
+            }
+          } else {
+            summary.failedPlanIds.push(plan.id);
+          }
+        }
+      }
+
+      return summary;
+    })();
+
+    this._startupReconcilePromise = work;
+    try {
+      return await work;
+    } finally {
+      if (this._startupReconcilePromise === work) {
+        this._startupReconcilePromise = null;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
-  // 6. Step Selection & Execution Helper
+  // 6. Step Selection, Wave Scheduling & Execution Helper (Phase 17.6)
   // -------------------------------------------------------------------------
+
+  private _markInterruptedStepsOnCancel(plan: OrchestratedTaskPlan): void {
+    const activeSet = new Set<string>();
+    if (plan.activeStepId) activeSet.add(plan.activeStepId);
+    if (Array.isArray(plan.activeStepIds)) {
+      for (const id of plan.activeStepIds) activeSet.add(id);
+    }
+
+    for (const step of plan.steps) {
+      if (step.status !== "in_progress" && !activeSet.has(step.id)) continue;
+      if (step.status !== "in_progress") continue;
+
+      const isModifying = step.isDestructive || MODIFYING_TOOLS.has(step.toolName);
+      if (isModifying) {
+        if (!Array.isArray(plan.uncertainStepIds)) {
+          plan.uncertainStepIds = [];
+        }
+        if (!plan.uncertainStepIds.includes(step.id)) {
+          plan.uncertainStepIds.push(step.id);
+        }
+        step.status = "failed";
+        step.verificationStatus = "outcome_unknown";
+        step.result = {
+          output: null,
+          elapsedMs: 0,
+          error: "INTERRUPTED_BY_CANCELLATION: Modifying step interrupted in-flight; outcome is uncertain.",
+          evaluation: {
+            status: "critical_failure",
+            score: 0,
+            reason: "Cancelled while modifying step in-flight",
+            suggestedAction: "abort",
+          },
+        };
+      } else {
+        step.status = "skipped";
+      }
+    }
+
+    delete plan.activeStepId;
+    delete plan.activeStepIds;
+  }
+
+  /**
+   * Selects the next execution wave from the validated DAG:
+   *   - Returns up to `maxParallelSteps` ready, independent, safe read-only steps
+   *     ordered by priority, downstream fan-out impact, and deterministic topo index.
+   *   - Enforces a strict single-step serialization barrier for any modifying,
+   *     destructive, approval-dependent (`_checkpoint`), stateful, or `_report` step.
+   *   - Never schedules steps whose dependencies are failed, cancelled, uncertain,
+   *     or waiting on unapproved checkpoints.
+   */
+  getReadyStepWave(
+    plan: OrchestratedTaskPlan,
+    options?: {
+      maxParallelSteps?: number;
+      remainingSteps?: number;
+      remainingToolCalls?: number;
+    },
+  ): ReadyStepWave {
+    const validation = this.validatePlanGraph(plan);
+    if (!validation.valid || !validation.orderedStepIds) {
+      return {
+        wave: [],
+        mode: "empty",
+        blockedReason: validation.errors.join("; "),
+      };
+    }
+
+    const workspaceDir = process.env.SORA_WORKSPACE_DIR || process.cwd();
+    const topoIndex = new Map<string, number>();
+    validation.orderedStepIds.forEach((id, idx) => topoIndex.set(id, idx));
+
+    // Compute how many pending downstream steps each step unblocks
+    const downstreamCount = new Map<string, number>();
+    for (const s of plan.steps) {
+      if (s.status !== "pending") continue;
+      for (const depId of s.dependsOn || []) {
+        downstreamCount.set(depId, (downstreamCount.get(depId) || 0) + 1);
+      }
+    }
+
+    const readySteps: PlanStep[] = [];
+    for (const stepId of validation.orderedStepIds) {
+      const step = plan.steps.find((s) => s.id === stepId);
+      if (!step || step.status !== "pending") continue;
+
+      const allDepsSatisfied = step.dependsOn.every((depId) => {
+        const dep = plan.steps.find((s) => s.id === depId);
+        return dep && isStepDependencySatisfied(step, dep, workspaceDir, plan);
+      });
+      if (allDepsSatisfied) {
+        readySteps.push(step);
+      }
+    }
+
+    if (readySteps.length === 0) {
+      return { wave: [], mode: "empty" };
+    }
+
+    const priorityScore = (p?: string): number => {
+      switch (p) {
+        case "critical": return 4;
+        case "high": return 3;
+        case "low": return 1;
+        default: return 2;
+      }
+    };
+    const defaultGoalPriority = priorityScore(plan.goal?.priority);
+
+    readySteps.sort((a, b) => {
+      const pa = a.priority ? priorityScore(a.priority) : defaultGoalPriority;
+      const pb = b.priority ? priorityScore(b.priority) : defaultGoalPriority;
+      if (pa !== pb) return pb - pa;
+      const da = downstreamCount.get(a.id) || 0;
+      const db = downstreamCount.get(b.id) || 0;
+      if (da !== db) return db - da;
+      return (topoIndex.get(a.id) ?? 0) - (topoIndex.get(b.id) ?? 0);
+    });
+
+    const parallelSafe = readySteps.filter((s) => isStepParallelSafe(s));
+    const serializedOnly = readySteps.filter((s) => !isStepParallelSafe(s));
+
+    // Check remaining budget slots
+    const maxPar = Math.max(
+      1,
+      Math.min(
+        options?.maxParallelSteps ?? MAX_PARALLEL_STEPS_LIMIT,
+        options?.remainingSteps ?? MAX_PARALLEL_STEPS_LIMIT,
+        options?.remainingToolCalls ?? MAX_PARALLEL_STEPS_LIMIT,
+        MAX_PARALLEL_STEPS_LIMIT,
+      ),
+    );
+
+    if (options?.remainingSteps !== undefined && options.remainingSteps <= 0) {
+      return { wave: [], mode: "empty", blockedReason: "BUDGET_EXHAUSTED: maxSteps reached." };
+    }
+    if (options?.remainingToolCalls !== undefined && options.remainingToolCalls <= 0) {
+      return { wave: [], mode: "empty", blockedReason: "BUDGET_EXHAUSTED: maxToolCalls reached." };
+    }
+
+    if (parallelSafe.length > 0) {
+      const wave = parallelSafe.slice(0, maxPar);
+      return {
+        wave,
+        mode: wave.length > 1 ? "parallel_readonly" : "serialized",
+      };
+    }
+
+    // Strict serialization barrier for modifying, destructive, approval-dependent, and stateful steps
+    return {
+      wave: [serializedOnly[0]],
+      mode: "serialized",
+    };
+  }
 
   /**
    * Deterministically finds the next executable step whose dependencies
@@ -1459,7 +2906,14 @@ export class TaskOrchestrator {
    */
   emergencyStop(): void {
     for (const [planId, controller] of this._activeAbortControllers.entries()) {
-      controller.abort();
+      try {
+        if (!controller.signal.aborted) {
+          controller.abort(new Error("EMERGENCY_STOP_ACTIVE: Plan execution aborted."));
+        }
+      } catch {
+        /* ignore */
+      }
+      this._executionLocks.delete(planId);
     }
     this._activeAbortControllers.clear();
     this._executionLocks.clear();

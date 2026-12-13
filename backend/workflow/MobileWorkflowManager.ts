@@ -218,6 +218,8 @@ export class MobileWorkflowManager {
       const plan = await plannerCoordinator.createPlan(rawQuery, {
         deviceId: targetDeviceId,
         preferredLanguage: preferredLang,
+        ownerId: secContext.identityId,
+        ownerRole: secContext.role,
         ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       });
 
@@ -227,7 +229,11 @@ export class MobileWorkflowManager {
       }
 
       // ── 6. Execute Plan via Phase 5 PlannerCoordinator ──────────────────
-      const executedPlan = await plannerCoordinator.executePlan(plan.id);
+      const executedPlan = await plannerCoordinator.executePlan(plan.id, {
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+        ownerId: secContext.identityId,
+        callerRole: secContext.role,
+      });
 
       // Audit log the workflow execution
       securityAuditLogger.logEvent({
@@ -249,6 +255,33 @@ export class MobileWorkflowManager {
       const msg = sanitizeError(err?.message || String(err));
       return this._errorResponse("", "EXECUTION_ERROR", msg, `Workflow execution error: ${msg}`);
     }
+  }
+
+  private _isAuthorizedForWorkflow(
+    plan: TaskPlan,
+    secContext?: SecurityContext,
+    requireWrite = false,
+  ): { allowed: boolean; code?: "PERMISSION_DENIED"; reason?: string } {
+    if (!secContext) return { allowed: true };
+    const role = String(secContext.role || "").toLowerCase();
+    if (role === "guest" || (requireWrite && role === "read_only")) {
+      return {
+        allowed: false,
+        code: "PERMISSION_DENIED",
+        reason: `Role '${role || "unknown"}' is not permitted for this workflow operation.`,
+      };
+    }
+    if (role === "admin") return { allowed: true };
+    const matchesOwner = Boolean(plan.ownerId && plan.ownerId === secContext.identityId);
+    const matchesDevice = Boolean(plan.deviceId && secContext.deviceId && plan.deviceId === secContext.deviceId);
+    if ((plan.ownerId && !matchesOwner && !matchesDevice) || (!plan.ownerId && plan.deviceId && secContext.deviceId && !matchesDevice)) {
+      return {
+        allowed: false,
+        code: "PERMISSION_DENIED",
+        reason: "Workflow plan belongs to another operator or device.",
+      };
+    }
+    return { allowed: true };
   }
 
   /**
@@ -275,6 +308,11 @@ export class MobileWorkflowManager {
         `Workflow plan '${planId}' was not found.`,
         "Plan nahi mila.",
       );
+    }
+
+    const authz = this._isAuthorizedForWorkflow(plan, secContext, false);
+    if (!authz.allowed) {
+      return this._errorResponse(planId, "SECURITY_VIOLATION", authz.reason!, "Permission denied.");
     }
 
     const lang = (plan.preferredLanguage as WorkflowLanguage) || "hinglish";
@@ -319,12 +357,24 @@ export class MobileWorkflowManager {
       );
     }
 
+    const authz = this._isAuthorizedForWorkflow(plan, secContext, true);
+    if (!authz.allowed) {
+      return this._errorResponse(planId, "SECURITY_VIOLATION", authz.reason!, "Permission denied.");
+    }
+
     try {
       const updatedPlan = await plannerCoordinator.confirmCheckpoint(
         planId,
         checkpointId,
         approved,
         userFeedback,
+        secContext
+          ? {
+              ownerId: secContext.identityId,
+              callerRole: secContext.role,
+              ...(plan.projectId ? { projectId: plan.projectId } : {}),
+            }
+          : undefined,
       );
 
       const lang = (updatedPlan.preferredLanguage as WorkflowLanguage) || "hinglish";
@@ -340,9 +390,19 @@ export class MobileWorkflowManager {
    */
   async pauseWorkflow(
     planId: string,
-    _secContext?: SecurityContext,
+    secContext?: SecurityContext,
   ): Promise<MobileWorkflowResponse> {
-    const plan = await plannerCoordinator.pausePlan(planId);
+    const existing = await plannerCoordinator.getPlan(planId);
+    if (existing) {
+      const authz = this._isAuthorizedForWorkflow(existing, secContext, true);
+      if (!authz.allowed) {
+        return this._errorResponse(planId, "SECURITY_VIOLATION", authz.reason!, "Permission denied.");
+      }
+    }
+    const plan = await plannerCoordinator.pausePlan(
+      planId,
+      secContext ? { ownerId: secContext.identityId, callerRole: secContext.role } : undefined,
+    );
     const lang = (plan.preferredLanguage as WorkflowLanguage) || "hinglish";
     return this._formatPlanResponse(plan, lang);
   }
@@ -352,7 +412,7 @@ export class MobileWorkflowManager {
    */
   async resumeWorkflow(
     planId: string,
-    _secContext?: SecurityContext,
+    secContext?: SecurityContext,
   ): Promise<MobileWorkflowResponse> {
     if (emergencyStopCoordinator.isActive()) {
       return this._errorResponse(
@@ -362,7 +422,17 @@ export class MobileWorkflowManager {
         "Emergency stop active hai.",
       );
     }
-    const plan = await plannerCoordinator.resumePlan(planId);
+    const existing = await plannerCoordinator.getPlan(planId);
+    if (existing) {
+      const authz = this._isAuthorizedForWorkflow(existing, secContext, true);
+      if (!authz.allowed) {
+        return this._errorResponse(planId, "SECURITY_VIOLATION", authz.reason!, "Permission denied.");
+      }
+    }
+    const plan = await plannerCoordinator.resumePlan(
+      planId,
+      secContext ? { ownerId: secContext.identityId, callerRole: secContext.role } : undefined,
+    );
     const lang = (plan.preferredLanguage as WorkflowLanguage) || "hinglish";
     return this._formatPlanResponse(plan, lang);
   }
@@ -372,8 +442,21 @@ export class MobileWorkflowManager {
    */
   async cancelWorkflow(
     planId: string,
-    _secContext?: SecurityContext,
+    secContext?: SecurityContext,
   ): Promise<MobileWorkflowResponse> {
+    const existing = await plannerCoordinator.getPlan(planId);
+    if (!existing) {
+      return this._errorResponse(
+        planId,
+        "PLAN_NOT_FOUND",
+        `Workflow plan '${planId}' not found.`,
+        "Plan nahi mila.",
+      );
+    }
+    const authz = this._isAuthorizedForWorkflow(existing, secContext, true);
+    if (!authz.allowed) {
+      return this._errorResponse(planId, "SECURITY_VIOLATION", authz.reason!, "Permission denied.");
+    }
     const plan = await plannerCoordinator.cancelPlan(planId);
     if (!plan) {
       return this._errorResponse(

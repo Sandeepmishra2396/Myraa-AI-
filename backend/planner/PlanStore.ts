@@ -77,12 +77,48 @@ async function writePlans(plans: Map<string, TaskPlan>): Promise<void> {
 // PlanStore
 // ---------------------------------------------------------------------------
 
+const _fileLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serialize all read-modify-write operations on a plans JSON file within
+ * the Node process so concurrent updates to distinct or same plans never
+ * overwrite each other via interleaved readPlans() -> writePlans().
+ */
+async function withPlansFileLock<T>(plansFile: string, fn: () => Promise<T>): Promise<T> {
+  const prev = _fileLocks.get(plansFile) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  _fileLocks.set(plansFile, prev.then(() => next, () => next));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (_fileLocks.get(plansFile) === next) {
+      _fileLocks.delete(plansFile);
+    }
+  }
+}
+
 export class PlanStore {
   /** Save (create or replace) a plan. */
   async savePlan(plan: TaskPlan): Promise<void> {
-    const plans = await readPlans();
-    plans.set(plan.id, { ...plan, updatedAt: new Date().toISOString() });
-    await writePlans(plans);
+    const plansFile = getPlansFile();
+    await withPlansFileLock(plansFile, async () => {
+      const plans = await readPlans();
+      const existing = plans.get(plan.id);
+      const nextVersion =
+        typeof plan.version === "number" && Number.isFinite(plan.version)
+          ? plan.version
+          : typeof existing?.version === "number"
+            ? existing.version
+            : 1;
+      plan.version = nextVersion;
+      plans.set(plan.id, { ...plan, version: nextVersion, updatedAt: new Date().toISOString() });
+      await writePlans(plans);
+    });
   }
 
   /** Return a single plan by ID, or undefined if not found. */
@@ -121,44 +157,88 @@ export class PlanStore {
    * Only `PlannerCoordinator._resolveCheckpoint()` may advance that status.
    */
   async updatePlan(id: string, patch: Partial<TaskPlan>): Promise<TaskPlan | undefined> {
-    const plans = await readPlans();
-    const existing = plans.get(id);
-    if (!existing) return undefined;
-    const updated: TaskPlan = { ...existing, ...patch, id, updatedAt: new Date().toISOString() };
-    plans.set(id, updated);
-    await writePlans(plans);
-    return updated;
+    const plansFile = getPlansFile();
+    return withPlansFileLock(plansFile, async () => {
+      const plans = await readPlans();
+      const existing = plans.get(id);
+      if (!existing) return undefined;
+      const baseVersion = existing.version ?? 0;
+      const updatedVersion =
+        typeof patch.version === "number" && patch.version > baseVersion
+          ? patch.version
+          : baseVersion + 1;
+      const updated: TaskPlan = {
+        ...existing,
+        ...patch,
+        id,
+        version: updatedVersion,
+        updatedAt: new Date().toISOString(),
+      };
+      plans.set(id, updated);
+      await writePlans(plans);
+      return updated;
+    });
   }
 
   /** Delete a plan by ID. Returns true if it existed, false otherwise. */
   async deletePlan(id: string): Promise<boolean> {
-    const plans = await readPlans();
-    const existed = plans.has(id);
-    if (existed) {
-      plans.delete(id);
-      await writePlans(plans);
-    }
-    return existed;
+    const plansFile = getPlansFile();
+    return withPlansFileLock(plansFile, async () => {
+      const plans = await readPlans();
+      const existed = plans.has(id);
+      if (existed) {
+        plans.delete(id);
+        await writePlans(plans);
+      }
+      return existed;
+    });
   }
 
   /**
    * Save a plan with optimistic concurrency control / version check.
-   * If expectedVersion is specified and does not match existing plan version,
-   * rejects with STALE_UPDATE_DETECTED error to prevent stale overwrite.
+   * If expectedVersion is specified and does not match existing plan version
+   * (or plan was deleted concurrently), rejects with STALE_UPDATE_DETECTED
+   * error to prevent stale overwrite. Automatically advances `plan.version`
+   * when the caller has not already incremented it.
    */
-  async savePlanAtomic(plan: TaskPlan, expectedVersion?: number): Promise<void> {
-    const plans = await readPlans();
-    const existing = plans.get(plan.id);
-    if (existing && expectedVersion !== undefined) {
-      const currentVersion = (existing as any).version;
-      if (currentVersion !== undefined && currentVersion !== expectedVersion) {
-        throw new Error(
-          `STALE_UPDATE_DETECTED: Plan '${plan.id}' version mismatch. Expected ${expectedVersion}, but store has ${currentVersion}.`,
-        );
+  async savePlanAtomic(plan: TaskPlan, expectedVersion?: number): Promise<TaskPlan> {
+    const plansFile = getPlansFile();
+    return withPlansFileLock(plansFile, async () => {
+      const plans = await readPlans();
+      const existing = plans.get(plan.id);
+      if (expectedVersion !== undefined) {
+        if (!existing) {
+          if (expectedVersion > 0) {
+            throw new Error(
+              `STALE_UPDATE_DETECTED: Plan '${plan.id}' was deleted concurrently (expected version ${expectedVersion}).`,
+            );
+          }
+        } else {
+          const currentVersion = existing.version;
+          if (currentVersion !== undefined && currentVersion !== expectedVersion) {
+            throw new Error(
+              `STALE_UPDATE_DETECTED: Plan '${plan.id}' version mismatch. Expected ${expectedVersion}, but store has ${currentVersion}.`,
+            );
+          }
+        }
       }
-    }
-    plans.set(plan.id, { ...plan, updatedAt: new Date().toISOString() });
-    await writePlans(plans);
+
+      const baseline = existing?.version ?? 0;
+      const nextVersion =
+        typeof plan.version === "number" && plan.version > baseline
+          ? plan.version
+          : Math.max(baseline, expectedVersion ?? 0, plan.version ?? 0) + 1;
+      plan.version = nextVersion;
+
+      const persisted: TaskPlan = {
+        ...plan,
+        version: nextVersion,
+        updatedAt: new Date().toISOString(),
+      };
+      plans.set(plan.id, persisted);
+      await writePlans(plans);
+      return persisted;
+    });
   }
 
   /**

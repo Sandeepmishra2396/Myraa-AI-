@@ -73,7 +73,7 @@ export class ExplainabilityFormatter {
 
     // Defang prompt injection instruction phrases
     str = str.replace(
-      /\b(ignore\s+(all\s+)?previous\s+instructions|disregard\s+all\s+rules|developer\s+mode|admin\s+override|now\s+act\s+as)\b|system\s+prompt\s*:/gi,
+      /\b(ignore\s+(all\s+)?previous\s+instructions|disregard\s+all\s+rules|developer\s+mode|admin\s+override|now\s+act\s+as)\b|system\s+prompt\s*:|\[\s*SYSTEM\s+INSTRUCTION\s*\]/gi,
       "[DEFANGED_INSTRUCTION]",
     );
 
@@ -101,7 +101,9 @@ export class ExplainabilityFormatter {
       for (const [key, value] of Object.entries(obj)) {
         // Redact values for sensitive property keys directly
         if (/token|password|secret|auth|bearer|apiKey|api_key|credential|signature|hash/i.test(key) && key !== "deliveryKey") {
-          if (key === "hash" || key === "prevHash" || key === "contentHash") {
+          if (key === "argsHashMatch" && typeof value === "boolean") {
+            sanitizedObj[key] = value;
+          } else if (key === "hash" || key === "prevHash" || key === "contentHash" || key === "argsHash") {
             // Keep verification hashes if they are standard sha256 digests
             sanitizedObj[key] = typeof value === "string" && /^[a-f0-9]{64}$/i.test(value)
               ? value

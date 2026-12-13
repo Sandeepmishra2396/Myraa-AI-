@@ -44,8 +44,13 @@ import {
 } from "../projects/ProjectAstIndexer.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { securityRiskEngine } from "../security/SecurityRiskEngine.ts";
+import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
 import { toolExecutionFirewall } from "../security/ToolExecutionFirewall.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
+import { goalParser } from "../planner/GoalParser.ts";
+import { hashArgs } from "../planner/CheckpointManager.ts";
+import { planStore } from "../planner/PlanStore.ts";
+import { taskOrchestrator, type OrchestratedTaskPlan } from "../planner/TaskOrchestrator.ts";
 import type { SecurityContext } from "../security/SecurityTypes.ts";
 import type {
   ActionVerificationResult,
@@ -1252,6 +1257,64 @@ export class IntentCapabilityOrchestrator {
 
     plan.status = "awaiting_confirmation";
     plan.updatedAt = new Date().toISOString();
+
+    try {
+      const canonical = await taskOrchestrator.createCanonicalTrackedPlan({
+        planId,
+        goal: goalParser.parse(`Desktop code workflow for ${path.basename(filePath)}`),
+        steps: [
+          {
+            id: "wf_inspect",
+            phase: "inspect",
+            description: `Inspect & compare ${path.basename(filePath)}`,
+            toolName: "analyzeProject",
+            toolArgs: {},
+            argsHash: hashArgs({}),
+            requiredCapabilities: [],
+            dependsOn: [],
+            status: "pending",
+            isDestructive: false,
+            checkpointRequired: false,
+            maxRetries: 0,
+            retryCount: 0,
+            assignedAgent: "coder",
+          },
+          {
+            id: "wf_apply_verify",
+            phase: "verify",
+            description: `Apply & verify modification to ${path.basename(filePath)}`,
+            toolName: "verifyWorkflow",
+            toolArgs: {},
+            argsHash: hashArgs({}),
+            requiredCapabilities: [],
+            dependsOn: ["wf_inspect"],
+            status: "pending",
+            isDestructive: false,
+            checkpointRequired: false,
+            maxRetries: 0,
+            retryCount: 0,
+            assignedAgent: "executor",
+          },
+        ],
+        sourceCoordinator: "workflow",
+        externalCorrelationId: contextId,
+        ownerId: secContext.identityId,
+      });
+      taskOrchestrator.transitionPlan(canonical, "running", { actor: "coordinator" });
+      await planStore.savePlanAtomic(canonical, canonical.version);
+      await taskOrchestrator.syncExternalExecutionOutcome(planId, {
+        stepId: "wf_inspect",
+        actor: "coordinator",
+        targetStepStatus: "completed",
+        targetPlanStatus: "waiting_for_approval",
+        verificationStatus: "verified_success",
+        ownerId: secContext.identityId,
+        reason: "Desktop code workflow inspection ready; awaiting user confirmation.",
+      });
+    } catch {
+      // Non-fatal if canonical PlanStore cannot track an ad-hoc workflow
+    }
+
     return plan;
   }
 
@@ -1283,6 +1346,15 @@ export class IntentCapabilityOrchestrator {
       plan.status = "blocked";
       actionContextManager.setPendingAction(plan.contextId, null);
       plan.updatedAt = new Date().toISOString();
+      await taskOrchestrator.cancelTask(params.planId, "User declined proposed code modification.").catch(() => {});
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: { identityId: secContext.identityId, role: secContext.role, ipAddress: "127.0.0.1" },
+        target: { toolName: "modifyFile", resource: `workflow:plan:${params.planId}` },
+        decision: "BLOCK",
+        reason: "Desktop code workflow modification rejected by user.",
+        riskLevel: "MEDIUM",
+      });
       return plan;
     }
 
@@ -1306,6 +1378,15 @@ export class IntentCapabilityOrchestrator {
       step6.error = authDecision.reason;
       plan.status = "blocked";
       plan.updatedAt = new Date().toISOString();
+      await taskOrchestrator.cancelTask(params.planId, authDecision.reason || "Authorization denied.").catch(() => {});
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: { identityId: secContext.identityId, role: secContext.role, ipAddress: "127.0.0.1" },
+        target: { toolName: "modifyFile", resource: `workflow:plan:${params.planId}` },
+        decision: "BLOCK",
+        reason: authDecision.reason || "Desktop code workflow modification blocked by policy.",
+        riskLevel: "HIGH",
+      });
       return plan;
     }
 
@@ -1357,6 +1438,42 @@ export class IntentCapabilityOrchestrator {
 
     plan.status = verified ? "completed" : "failed";
     plan.updatedAt = new Date().toISOString();
+
+    try {
+      const canonical = await planStore.getPlan(params.planId);
+      if (canonical && canonical.status === "waiting_for_approval") {
+        taskOrchestrator.transitionPlan(canonical as OrchestratedTaskPlan, "running", {
+          actor: "coordinator",
+          reason: "Operator confirmed desktop code modification.",
+        });
+        await planStore.savePlanAtomic(canonical, canonical.version);
+      }
+      await taskOrchestrator.syncExternalExecutionOutcome(params.planId, {
+        stepId: "wf_apply_verify",
+        actor: verified ? "verifier" : "executor",
+        targetStepStatus: verified ? "completed" : "failed",
+        targetPlanStatus: verified ? "completed" : "failed",
+        verificationStatus: verified ? "verified_success" : "verified_failure",
+        output: step6.output,
+        ownerId: secContext.identityId,
+        reason: verified
+          ? "Desktop code modification applied and verified."
+          : "Desktop code modification verification failed.",
+      });
+    } catch {
+      // Non-fatal if canonical PlanStore cannot reconcile
+    }
+    securityAuditLogger.logEvent({
+      eventType: verified ? "TOOL_CONFIRMED" : "TOOL_BLOCKED",
+      actor: { identityId: secContext.identityId, role: secContext.role, ipAddress: "127.0.0.1" },
+      target: { toolName: "modifyFile", resource: `workflow:plan:${params.planId}` },
+      decision: verified ? "ALLOW" : "BLOCK",
+      reason: verified
+        ? `Desktop code modification applied & verified for '${filePath}'.`
+        : `Desktop code modification verification failed for '${filePath}'.`,
+      riskLevel: verified ? "LOW" : "HIGH",
+    });
+
     return plan;
   }
 

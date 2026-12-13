@@ -30,6 +30,8 @@ import { callDesktopAgent, DESKTOP_TOOLS } from "../tasks/TaskManager.ts";
 import { projectManager } from "../projects/ProjectManager.ts";
 import { knowledgeManager } from "../knowledge/KnowledgeManager.ts";
 import { changeSetManager } from "../coding/ChangeSetManager.ts";
+import { engineeringRunner } from "../coding/EngineeringRunner.ts";
+import type { EngineeringRunnerKind } from "../coding/CodingEngineerTypes.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
 import { isPathWithinWorkspace, isPathWithinSafeRoots, sanitizeError } from "../security/PermissionManager.ts";
@@ -72,7 +74,12 @@ async function dispatchTool(
   toolName: string,
   toolArgs: Record<string, unknown>,
   verifiedCheckpointId?: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<unknown> {
+  if (signal?.aborted) {
+    throw new Error("STEP_ABORTED: Execution aborted before tool dispatch.");
+  }
   const args = toolArgs as any;
 
   // ── Project Intelligence tools ─────────────────────────────────────────
@@ -121,6 +128,54 @@ async function dispatchTool(
       limit: args.limit ? Number(args.limit) : 5,
     });
     return { summary: res.summary, matchCount: res.matches.length };
+  }
+
+  // ── Phase 16.5 Controlled EngineeringRunner Checks (tsc/vitest/jest/pytest/eslint/ruff/build)
+  if (toolName === "runEngineeringChecks") {
+    if (emergencyStopCoordinator.isActive()) {
+      throw new Error("EMERGENCY_STOP_ACTIVE: EngineeringRunner checks halted.");
+    }
+    const wsRoot =
+      typeof args.workspaceRoot === "string" && args.workspaceRoot.trim()
+        ? path.resolve(args.workspaceRoot.trim())
+        : path.resolve(WORKSPACE);
+    if (!isPathWithinWorkspace(wsRoot, WORKSPACE) && !isPathWithinSafeRoots(wsRoot, WORKSPACE)) {
+      throw new Error(
+        `Access denied: workspaceRoot '${sanitizeError(wsRoot)}' is outside the active workspace boundary.`,
+      );
+    }
+    const checks = Array.isArray(args.checks)
+      ? args.checks.map((c: unknown) => String(c || "").trim()).filter(Boolean)
+      : [];
+    if (checks.length === 0) {
+      throw new Error("INVALID_RUNNER_ARGS: 'checks' must be a non-empty array of EngineeringRunnerKind.");
+    }
+    const targetFiles = Array.isArray(args.targetFiles)
+      ? args.targetFiles.map((f: unknown) => String(f || "").trim()).filter(Boolean)
+      : undefined;
+    const results = await engineeringRunner.runSuite(wsRoot, checks as EngineeringRunnerKind[], {
+      targetFiles,
+      timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : timeoutMs,
+      signal,
+    });
+    const anyFailedOrBlocked = results.some(
+      (r) => r.status === "FAILED" || r.status === "BLOCKED" || r.status === "TIMEOUT" || r.status === "CANCELLED",
+    );
+    const allVerified = results.length > 0 && results.every((r) => r.verified);
+    if (anyFailedOrBlocked || !allVerified) {
+      const firstIssue = results.find((r) => !r.verified) || results[0];
+      throw new Error(
+        firstIssue?.summary || `EngineeringRunner checks did not pass (${firstIssue?.status || "UNVERIFIED"}).`,
+      );
+    }
+    return {
+      ok: true,
+      executed: results.some((r) => r.executed),
+      verified: true,
+      status: "PASSED",
+      runnerResults: results,
+      summary: results.map((r) => `[${r.runner}:${r.status}] ${r.summary}`).join(" | "),
+    };
   }
 
   // ── Unified Diff & ChangeSet Atomic Patch Execution (Phase 16.4) ───────
@@ -209,7 +264,7 @@ async function dispatchTool(
         );
       }
     }
-    const result = await callDesktopAgent(toolName, toolArgs);
+    const result = await callDesktopAgent(toolName, toolArgs, { signal, timeoutMs });
     if (!result.ok) throw new Error(result.error || `Desktop agent error for ${toolName}.`);
     return result.result ?? { result: "Done." };
   }
@@ -384,6 +439,27 @@ async function dispatchTool(
 // StepExecutor
 // ---------------------------------------------------------------------------
 
+export function extractVerifiedTokenUsage(output: unknown): number | undefined {
+  if (!output || typeof output !== "object") return undefined;
+  const obj = output as Record<string, unknown>;
+  if (typeof obj.tokenUsage === "number" && Number.isFinite(obj.tokenUsage) && obj.tokenUsage >= 0) {
+    return obj.tokenUsage;
+  }
+  if (obj.tokenUsage && typeof obj.tokenUsage === "object") {
+    const tu = obj.tokenUsage as Record<string, unknown>;
+    if (typeof tu.totalTokens === "number" && Number.isFinite(tu.totalTokens) && tu.totalTokens >= 0) {
+      return tu.totalTokens;
+    }
+  }
+  if (obj.usage && typeof obj.usage === "object") {
+    const u = obj.usage as Record<string, unknown>;
+    if (typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens >= 0) {
+      return u.totalTokens;
+    }
+  }
+  return undefined;
+}
+
 export class StepExecutor {
   /**
    * Execute a single plan step.
@@ -407,11 +483,45 @@ export class StepExecutor {
   async executeStep(
     step: PlanStep,
     policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    options?: {
+      signal?: AbortSignal;
+      maxRetriesOverride?: number;
+      deadlineMs?: number;
+      consumeToolCallSlot?: () => boolean;
+      consumeRetrySlot?: () => boolean;
+    },
   ): Promise<StepExecutionResult> {
+    const externalSignal = options?.signal;
+    if (externalSignal?.aborted) {
+      return this._abortedResult(step);
+    }
+
+    if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      return {
+        ...this._blockedResult(step, "BUDGET_EXHAUSTED: maxWallClockMs deadline exceeded before step execution."),
+        attemptsMade: 0,
+        retriesMade: 0,
+      };
+    }
+
     // Sentinel steps are handled by coordinator — should never reach here
     if (step.toolName === "_checkpoint" || step.toolName === "_report") {
-      return this._sentinelResult(step, "Sentinel step — handled by coordinator.");
+      return {
+        ...this._sentinelResult(step, "Sentinel step — handled by coordinator."),
+        attemptsMade: 0,
+        retriesMade: 0,
+      };
     }
+
+    // Align step timeout dynamically when step args specify an explicit Python/shell timeout
+    const rawArgTimeoutSec =
+      typeof step.toolArgs?.timeout === "number" && Number.isFinite(step.toolArgs.timeout)
+        ? Math.max(1, Math.min(120, Math.floor(step.toolArgs.timeout)))
+        : undefined;
+    const effectiveTimeoutMs =
+      rawArgTimeoutSec !== undefined
+        ? Math.min(135_000, Math.max(policy.timeoutMs, (rawArgTimeoutSec + 8) * 1000))
+        : policy.timeoutMs;
 
     // ── 1. DIRECT PATH & WORKSPACE VALIDATION (INDEPENDENT OF ARGSHASH) ──────────
     // MANDATORY SECURITY INVARIANT: A valid hash must NEVER authorize an unsafe path.
@@ -456,11 +566,30 @@ export class StepExecutor {
     let currentArgs = { ...step.toolArgs };
     let lastError = "";
     const verifiedCheckpointId = isModifying ? step.checkpointId : undefined;
+    const effectiveMaxRetries = step.isDestructive
+      ? 0
+      : Math.max(0, Math.min(step.maxRetries, options?.maxRetriesOverride ?? step.maxRetries));
 
-    for (let attempt = 0; attempt <= step.maxRetries; attempt++) {
+    let attemptsMade = 0;
+    let retriesMade = 0;
+
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+      if (externalSignal?.aborted) {
+        return { ...this._abortedResult(step), attemptsMade, retriesMade };
+      }
+      if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+        lastError = "BUDGET_EXHAUSTED: maxWallClockMs deadline exceeded during step execution.";
+        break;
+      }
       if (attempt > 0) {
         // Destructive steps must never reach attempt > 0
         if (step.isDestructive) {
+          break;
+        }
+        if (options?.consumeRetrySlot && !options.consumeRetrySlot()) {
+          lastError = lastError
+            ? `${lastError} (BUDGET_EXHAUSTED: maxRetriesPerPlan limit reached)`
+            : "BUDGET_EXHAUSTED: maxRetriesPerPlan limit reached.";
           break;
         }
         const { shouldRetry, delayMs } = recoveryEngine.shouldRetry(
@@ -468,19 +597,55 @@ export class StepExecutor {
           policy,
         );
         if (!shouldRetry) break;
-        await recoveryEngine.sleep(delayMs, policy.timeoutMs);
+        retriesMade++;
+        const remainingMs =
+          options?.deadlineMs !== undefined
+            ? Math.max(1, options.deadlineMs - Date.now())
+            : policy.timeoutMs;
+        try {
+          await recoveryEngine.sleep(delayMs, Math.min(policy.timeoutMs, remainingMs), externalSignal);
+        } catch {
+          return { ...this._abortedResult(step), attemptsMade, retriesMade };
+        }
       }
+
+      if (options?.consumeToolCallSlot && !options.consumeToolCallSlot()) {
+        lastError = lastError
+          ? `${lastError} (BUDGET_EXHAUSTED: maxToolCalls limit reached)`
+          : "BUDGET_EXHAUSTED: maxToolCalls limit reached.";
+        const blocked = this._blockedResult(step, lastError);
+        return { ...blocked, attemptsMade, retriesMade };
+      }
+
+      attemptsMade++;
+      const attemptTimeoutMs =
+        options?.deadlineMs !== undefined
+          ? Math.max(1, Math.min(effectiveTimeoutMs, options.deadlineMs - Date.now()))
+          : effectiveTimeoutMs;
 
       const start = Date.now();
       try {
-        const output = await this._withTimeout(
-          dispatchTool(currentTool, currentArgs, verifiedCheckpointId),
-          policy.timeoutMs,
+        const output = await this._withTimeoutAndAbort(
+          (attemptSignal) =>
+            dispatchTool(currentTool, currentArgs, verifiedCheckpointId, attemptSignal, attemptTimeoutMs),
+          attemptTimeoutMs,
+          externalSignal,
         );
+        if (externalSignal?.aborted) {
+          return { ...this._abortedResult(step), attemptsMade, retriesMade };
+        }
         const elapsedMs = Date.now() - start;
         const evaluation = resultEvaluator.evaluate(step, { output, elapsedMs });
+        const tokenUsage = extractVerifiedTokenUsage(output);
 
-        const result: StepExecutionResult = { output, elapsedMs, evaluation };
+        const result: StepExecutionResult = {
+          output,
+          elapsedMs,
+          evaluation,
+          attemptsMade,
+          retriesMade,
+          ...(tokenUsage !== undefined ? { tokenUsage } : {}),
+        };
 
         if (evaluation.suggestedAction === "proceed" || evaluation.suggestedAction === "retry") {
           if (evaluation.status === "success" || evaluation.status === "partial") {
@@ -499,6 +664,9 @@ export class StepExecutor {
 
         return result;
       } catch (err: any) {
+        if (externalSignal?.aborted) {
+          return { ...this._abortedResult(step), attemptsMade, retriesMade };
+        }
         lastError = sanitizeError(err?.message || String(err));
       }
     }
@@ -506,18 +674,63 @@ export class StepExecutor {
     // All retries exhausted
     const elapsedMs = 0;
     const evaluation = resultEvaluator.evaluate(step, { output: null, error: lastError, elapsedMs });
-    return { output: null, elapsedMs, error: lastError, evaluation };
+    return { output: null, elapsedMs, error: lastError, evaluation, attemptsMade, retriesMade };
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  private async _withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-    return Promise.race([
-      promise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`Tool execution timed out after ${timeoutMs}ms.`)), timeoutMs),
-      ),
-    ]);
+  private async _withTimeoutAndAbort<T>(
+    runner: (signal: AbortSignal) => Promise<T>,
+    timeoutMs: number,
+    externalSignal?: AbortSignal,
+  ): Promise<T> {
+    if (externalSignal?.aborted) {
+      throw new Error("STEP_ABORTED: Execution aborted by cancellation or Emergency Stop.");
+    }
+
+    const attemptController = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onExternalAbort = () => {
+      try {
+        attemptController.abort(new Error("STEP_ABORTED: Execution aborted by cancellation or Emergency Stop."));
+      } catch {
+        /* ignore */
+      }
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Tool execution timed out after ${timeoutMs}ms.`);
+          try {
+            attemptController.abort(err);
+          } catch {
+            /* ignore */
+          }
+          reject(err);
+        }, timeoutMs);
+      });
+
+      return await Promise.race([runner(attemptController.signal), timeoutPromise]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+
+  private _abortedResult(step: PlanStep): StepExecutionResult {
+    const message = `STEP_ABORTED: Step '${step.id}' interrupted by cancellation, pause, or Emergency Stop.`;
+    return {
+      output: null,
+      elapsedMs: 0,
+      error: message,
+      evaluation: { status: "critical_failure", score: 0, reason: message, suggestedAction: "abort" },
+    };
   }
 
   private _sentinelResult(step: PlanStep, message: string): StepExecutionResult {

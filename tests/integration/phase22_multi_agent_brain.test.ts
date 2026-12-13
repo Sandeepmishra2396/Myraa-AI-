@@ -69,6 +69,7 @@ describe("Phase 22 — Multi-Agent Brain", () => {
     }
     securityPolicyEngine.setMode("BALANCED");
     multiAgentBrainCoordinator.reset();
+    executorAgent.setMockExecutor(undefined);
     vi.restoreAllMocks();
   });
 
@@ -428,11 +429,42 @@ describe("Phase 22 — Multi-Agent Brain", () => {
       expect(initialResult.status).toBe("BLOCKED");
       expect(initialResult.approvalPrompt).toContain("Kya main ise execute karun?");
 
-      // Step 2: User approves ("haan kar do") -> executes and verifies
-      const approvedResult = await multiAgentBrainCoordinator.orchestrate({
+      // Step 1b: Boolean userApprovalGranted alone MUST NOT bypass cryptographic confirmation
+      const spoofedResult = await multiAgentBrainCoordinator.orchestrate({
         goal: "Build fail ho raha hai, reason find karke fix prepare karo",
         file: "src/auth.ts",
         userApprovalGranted: true,
+      });
+      expect(spoofedResult.status).toBe("BLOCKED");
+      expect(spoofedResult.requiresUserApproval).toBe(true);
+
+      // Step 2: Out-of-band operator mints a bound cryptographic sora_conf_ token -> executes and verifies
+      executorAgent.setMockExecutor(async (action) => ({
+        ok: true,
+        executed: true,
+        actionId: action.id,
+        toolName: action.toolName,
+        exitCode: 0,
+        stdout: "Patch applied and verified cleanly in E2E test mock",
+      }));
+      const pendingAction = initialResult.agentResults.coder?.proposedActions?.[0];
+      const confirmationToken = securityPolicyEngine.generateConfirmationToken(
+        "multiagent_execute",
+        {
+          goal: "Build fail ho raha hai, reason find karke fix prepare karo",
+          toolName: pendingAction?.toolName || "multiagent_execute",
+          filePath: pendingAction?.args?.filePath,
+        },
+        "sess_phase22_e2e",
+        { identityId: "operator-phase22" },
+      );
+
+      const approvedResult = await multiAgentBrainCoordinator.orchestrate({
+        goal: "Build fail ho raha hai, reason find karke fix prepare karo",
+        file: "src/auth.ts",
+        confirmationToken,
+        sessionId: "sess_phase22_e2e",
+        ownerId: "operator-phase22",
       });
 
       expect(approvedResult.status).toBe("COMPLETED");

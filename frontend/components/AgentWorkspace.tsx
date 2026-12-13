@@ -30,6 +30,7 @@ import { getAccessToken, getDeviceToken } from "../lib/secureTokenStore";
 export interface AgentWorkspaceProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenControlPlane?: () => void;
   themeColor?: string;
   getAuthHeaders?: () => Record<string, string>;
 }
@@ -338,6 +339,7 @@ function badgeForStatus(status?: string): string {
 export function AgentWorkspace({
   isOpen,
   onClose,
+  onOpenControlPlane,
   getAuthHeaders,
 }: AgentWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("workspace");
@@ -1091,6 +1093,18 @@ export function AgentWorkspace({
                     ))
                   )}
                 </select>
+
+                {onOpenControlPlane && (
+                  <button
+                    type="button"
+                    data-testid="open-control-plane-btn"
+                    onClick={onOpenControlPlane}
+                    className="px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-[#00F0FF] text-xs font-mono flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <GitBranch size={13} />
+                    Plans &amp; DAG
+                  </button>
+                )}
 
                 <button
                   data-testid="coding-refresh-btn"

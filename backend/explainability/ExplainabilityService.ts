@@ -10,7 +10,14 @@
  */
 
 import crypto from "crypto";
-import type { SecurityContext } from "../security/SecurityTypes.ts";
+import type { SecurityContext, IdentityRole } from "../security/SecurityTypes.ts";
+import { securityAuditLogger } from "../security/SecurityAuditLogger.ts";
+import { planStore } from "../planner/PlanStore.ts";
+import { completionVerifier } from "../planner/CompletionVerifier.ts";
+import { taskOrchestrator } from "../planner/TaskOrchestrator.ts";
+import { hashArgs } from "../planner/CheckpointManager.ts";
+import type { OrchestratedTaskPlan } from "../planner/TaskOrchestrator.ts";
+import type { VerificationReport } from "../planner/PlannerTypes.ts";
 import type {
   Explanation,
   SecurityExplanationQuery,
@@ -24,6 +31,12 @@ import type {
   MemoryExplanationItem,
   MemoryRetrievalExplanation,
   MemoryRetrievalExplanationQuery,
+  DecisionFactStatus,
+  PaginationMeta,
+  ExecutionDecisionFact,
+  PlanExplanationReport,
+  StepExplanationReport,
+  PlanExplanationListResponse,
 } from "./ExplainabilityTypes.ts";
 import {
   MAX_EVIDENCE_PER_EXPLANATION,
@@ -811,6 +824,1072 @@ export class ExplainabilityService {
         budgetLimit: result.diagnostics.budgetLimit,
         assembledLength: result.diagnostics.assembledLength,
       },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 17.9 — Grounded Execution Plan & Step Explainability Engine
+  // -------------------------------------------------------------------------
+
+  /**
+   * Bounded read-only listing of TaskPlans visible to the authenticated caller.
+   */
+  async listExplainablePlans(
+    context: SecurityContext,
+    options?: {
+      projectId?: string;
+      status?: string;
+      consistencyStatus?: string;
+      search?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<PlanExplanationListResponse> {
+    this._assertNonGuestPlanAccess(context);
+    const effectiveProjectId = this._resolveEffectiveProjectFilter(
+      context,
+      options?.projectId,
+    );
+
+    const { plans, pagination } = await this._reader.listTaskPlansForCaller({
+      identityId: context.identityId,
+      role: context.role,
+      projectId: effectiveProjectId,
+      status: options?.status?.trim() || undefined,
+      consistencyStatus: options?.consistencyStatus?.trim() || undefined,
+      search: options?.search?.trim() || undefined,
+      page: options?.page,
+      limit: options?.limit,
+    });
+
+    securityAuditLogger.logEvent({
+      eventType: "TOOL_ALLOW",
+      actor: {
+        identityId: context.identityId,
+        role: (context.role || "user") as IdentityRole,
+        ipAddress: context.ipAddress || "127.0.0.1",
+        sessionId: context.sessionId,
+        deviceId: context.deviceId,
+        isLocal: context.isLocal,
+      },
+      target: {
+        toolName: "explainability.listPlans",
+        resource: effectiveProjectId || "all_visible_plans",
+      },
+      riskLevel: "LOW",
+      decision: "ALLOW",
+      reason: "Listed explainable TaskPlans",
+      metadata: {
+        page: pagination.page,
+        limit: pagination.limit,
+        returnedCount: plans.length,
+        projectId: effectiveProjectId,
+      },
+    });
+
+    return {
+      plans: plans.map((p) => {
+        const uncertainCount = Array.isArray(p.uncertainStepIds) ? p.uncertainStepIds.length : 0;
+        const verified =
+          p.status === "completed" &&
+          p.consistencyStatus !== "INCONSISTENT" &&
+          p.consistencyStatus !== "UNVERIFIED" &&
+          uncertainCount === 0 &&
+          p.verificationReport?.verified === true;
+        return {
+          id: p.id,
+          status: p.status,
+          consistencyStatus: p.consistencyStatus || "UNVERIFIED",
+          goal: this._formatter.sanitizeText(p.goal?.objective || ""),
+          category: p.goal?.category || "general",
+          priority: p.goal?.priority || "normal",
+          stepCount: p.steps.length,
+          completedSteps: p.steps.filter((s) => s.status === "completed").length,
+          uncertainStepCount: uncertainCount,
+          verified,
+          ownerId: p.ownerId,
+          projectId: p.projectId,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+        };
+      }),
+      pagination,
+    };
+  }
+
+  /**
+   * Generate a grounded, evidence-backed explanation for a TaskPlan (read-only).
+   */
+  async explainPlanExecution(
+    context: SecurityContext,
+    query: {
+      planId: string;
+      projectId?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<PlanExplanationReport> {
+    this._assertNonGuestPlanAccess(context);
+    const plan = await this._loadAndAuthorizePlan(context, query.planId, query.projectId);
+    const built = await this._buildPlanExplanationCore(plan, {
+      page: query.page,
+      limit: query.limit,
+    });
+
+    securityAuditLogger.logEvent({
+      eventType: "TOOL_ALLOW",
+      actor: {
+        identityId: context.identityId,
+        role: (context.role || "user") as IdentityRole,
+        ipAddress: context.ipAddress || "127.0.0.1",
+        sessionId: context.sessionId,
+        deviceId: context.deviceId,
+        isLocal: context.isLocal,
+      },
+      target: {
+        toolName: "explainability.explainPlan",
+        resource: `plan:${plan.id}`,
+      },
+      riskLevel: "LOW",
+      decision: "ALLOW",
+      reason: "Read grounded plan execution explanation",
+      metadata: {
+        planId: plan.id,
+        projectId: plan.projectId,
+        page: built.report.historyPagination.page,
+        limit: built.report.historyPagination.limit,
+      },
+    });
+
+    return built.report;
+  }
+
+  /**
+   * Generate a grounded, evidence-backed explanation for a single PlanStep (read-only).
+   */
+  async explainStepExecution(
+    context: SecurityContext,
+    query: {
+      planId: string;
+      stepId: string;
+      projectId?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<StepExplanationReport> {
+    this._assertNonGuestPlanAccess(context);
+    const plan = await this._loadAndAuthorizePlan(context, query.planId, query.projectId);
+    const step = plan.steps.find((s) => s.id === query.stepId);
+    if (!step) {
+      throw new Error(`STEP_NOT_FOUND: Step '${query.stepId}' not found on plan '${plan.id}'.`);
+    }
+
+    const built = await this._buildPlanExplanationCore(plan, {
+      page: query.page,
+      limit: query.limit,
+    });
+
+    const stepMap = new Map(plan.steps.map((s) => [s.id, s]));
+    const dependencies = (step.dependsOn || []).map((depId) => {
+      const dep = stepMap.get(depId);
+      const satisfied =
+        !!dep &&
+        dep.status === "completed" &&
+        dep.verificationStatus !== "verified_failure" &&
+        dep.verificationStatus !== "outcome_unknown" &&
+        dep.verificationStatus !== "acknowledged_unverified";
+      return {
+        stepId: depId,
+        status: dep?.status || "missing",
+        verificationStatus: dep?.verificationStatus,
+        satisfied,
+      };
+    });
+
+    const expectedArgsHash = hashArgs(step.toolArgs || {});
+    const argsHashMatches = !step.argsHash || step.argsHash === expectedArgsHash;
+    const staleFlags = built.report.verificationSummary.staleFlags.filter(
+      (f) => f.includes(step.id) || f.startsWith("verification_report_stale"),
+    );
+    const conflictFlags = built.report.verificationSummary.conflictFlags.filter(
+      (f) => f.includes(step.id),
+    );
+    if (!argsHashMatches && !conflictFlags.some((f) => f.includes("args_hash_mismatch"))) {
+      conflictFlags.push(`step_args_hash_mismatch:${step.id}`);
+    }
+    const unverifiedFlags = built.report.verificationSummary.unverifiedFlags.filter(
+      (f) => f.includes(step.id) || step.verificationStatus === "outcome_unknown" || step.verificationStatus === "unverified",
+    );
+
+    const checkpoint = (plan.approvalCheckpoints || []).find(
+      (cp) => cp.stepId === step.id || cp.id === step.checkpointId,
+    );
+    const approvalOutcome = checkpoint
+      ? {
+          checkpointId: checkpoint.id,
+          status: checkpoint.status,
+          approvedBy: checkpoint.approvedBy,
+          rejectedBy: checkpoint.rejectedBy,
+          argsHashMatch: checkpoint.argsHash === expectedArgsHash,
+          expiresAt: checkpoint.expiresAt,
+        }
+      : undefined;
+
+    const recoveryAttempts = built.recoverySummaryList.filter(
+      (r) =>
+        r.stepId === step.id ||
+        (step.recoveryResultIds || []).includes(r.recoveryId),
+    );
+
+    const stepDecisions = built.report.decisions.filter(
+      (d) => !d.stepId || d.stepId === step.id,
+    );
+
+    const stepEvidence = built.allEvidence
+      .filter((ev) => {
+        const fields = ev.fields || {};
+        const meta = (fields.metadata as Record<string, unknown> | undefined) || {};
+        const stepMatch =
+          fields.stepId === step.id ||
+          meta.stepId === step.id ||
+          (fields.tool && fields.tool === step.toolName);
+        return Boolean(stepMatch);
+      })
+      .slice(0, MAX_EVIDENCE_PER_EXPLANATION);
+
+    const selectionRationale = this._formatter.sanitizeText(
+      step.selectionReason ||
+        `Selected tool '${step.toolName}' for phase '${step.phase}' (${step.isDestructive ? "modifying/destructive" : "read-only"}).`,
+    );
+
+    const schedulingRationale = this._formatter.sanitizeText(
+      step.waveScheduledMode === "parallel_readonly"
+        ? `Scheduled in bounded parallel read-only wave (dependencies: [${step.dependsOn.join(", ") || "none"}]).`
+        : step.isDestructive || step.checkpointRequired
+          ? `Serialized execution required (${step.checkpointRequired ? "human checkpoint barrier" : "modifying operation"}).`
+          : `Scheduled in serialized wave (dependencies: [${step.dependsOn.join(", ") || "none"}]).`,
+    );
+
+    const completenessStatus: CompletenessStatus =
+      conflictFlags.length > 0 || staleFlags.length > 0 || unverifiedFlags.length > 0
+        ? "partial"
+        : stepDecisions.length > 0
+          ? "complete"
+          : "partial";
+
+    const limitations: string[] = [];
+    if (stepEvidence.length === 0) {
+      limitations.push("No directly linked audit or checkpoint evidence records matched this stepId.");
+    }
+    if (!argsHashMatches) {
+      limitations.push("Step arguments hash does not match stored argsHash — treating step provenance as CONFLICTING.");
+    }
+
+    const safeNextSteps: string[] = [];
+    if (step.status === "outcome_unknown" || step.verificationStatus === "outcome_unknown") {
+      safeNextSteps.push("Run read-only verification (`POST /api/explain/plans/:id/verify`) or inspect workspace artifacts before retrying.");
+    } else if (checkpoint?.status === "pending") {
+      safeNextSteps.push("Operator confirmation required out-of-band before executing this step.");
+    }
+
+    securityAuditLogger.logEvent({
+      eventType: "TOOL_ALLOW",
+      actor: {
+        identityId: context.identityId,
+        role: (context.role || "user") as IdentityRole,
+        ipAddress: context.ipAddress || "127.0.0.1",
+        sessionId: context.sessionId,
+        deviceId: context.deviceId,
+        isLocal: context.isLocal,
+      },
+      target: {
+        toolName: "explainability.explainStep",
+        resource: `plan:${plan.id}:step:${step.id}`,
+      },
+      riskLevel: "LOW",
+      decision: "ALLOW",
+      reason: "Read grounded step execution explanation",
+      metadata: { planId: plan.id, stepId: step.id, projectId: plan.projectId },
+    });
+
+    return this._formatter.sanitizeForExplanation({
+      explanationId: `exp_step_${crypto.randomUUID()}`,
+      planId: plan.id,
+      stepId: step.id,
+      phase: step.phase,
+      status: step.status,
+      verificationStatus: step.verificationStatus || "unverified",
+      toolName: step.toolName,
+      argsHash: expectedArgsHash,
+      assignedAgent: step.assignedAgent,
+      executionAttemptId: step.executionAttemptId,
+      generatedAt: new Date().toISOString(),
+      selectionRationale,
+      dependencies,
+      schedulingRationale,
+      approvalOutcome,
+      recoveryAttempts,
+      decisions: stepDecisions,
+      evidence: stepEvidence,
+      staleFlags,
+      conflictFlags,
+      unverifiedFlags,
+      completenessStatus,
+      limitations,
+      safeNextSteps,
+    }).result;
+  }
+
+  /**
+   * Perform strictly read-only verification + convergence evaluation against a TaskPlan
+   * without mutating PlanStore or re-running any destructive operations.
+   */
+  async verifyPlanReadOnly(
+    context: SecurityContext,
+    query: { planId: string; projectId?: string },
+  ): Promise<{
+    verified: boolean;
+    consistencyStatus: string;
+    verificationReport: VerificationReport;
+    explanation: PlanExplanationReport;
+  }> {
+    this._assertNonGuestPlanAccess(context);
+    const plan = await this._loadAndAuthorizePlan(context, query.planId, query.projectId);
+    const built = await this._buildPlanExplanationCore(plan, { page: 1, limit: 20 });
+
+    securityAuditLogger.logEvent({
+      eventType: "TOOL_ALLOW",
+      actor: {
+        identityId: context.identityId,
+        role: (context.role || "user") as IdentityRole,
+        ipAddress: context.ipAddress || "127.0.0.1",
+        sessionId: context.sessionId,
+        deviceId: context.deviceId,
+        isLocal: context.isLocal,
+      },
+      target: {
+        toolName: "explainability.verifyPlanReadOnly",
+        resource: `plan:${plan.id}`,
+      },
+      riskLevel: "LOW",
+      decision: "ALLOW",
+      reason: "Executed read-only plan verification and grounded explanation",
+      metadata: {
+        planId: plan.id,
+        verified: built.liveVerification.verified,
+        consistencyStatus: built.liveConsistency.status,
+      },
+    });
+
+    return {
+      verified: built.report.verificationSummary.verified,
+      consistencyStatus: built.report.verificationSummary.consistencyStatus,
+      verificationReport: this._formatter.sanitizeForExplanation(built.liveVerification).result,
+      explanation: built.report,
+    };
+  }
+
+  private _assertNonGuestPlanAccess(context: SecurityContext): void {
+    this._assertAuthenticated(context);
+    const roleLower = (context.role || "").toLowerCase();
+    if (!roleLower || roleLower === "guest") {
+      throw new Error("PERMISSION_DENIED: Guest callers are not permitted to access plan explanations.");
+    }
+  }
+
+  private _resolveEffectiveProjectFilter(
+    context: SecurityContext,
+    requestedProjectId?: string,
+  ): string | undefined {
+    const reqProj = requestedProjectId?.trim() || undefined;
+    const ctxProj = (context as SecurityContext & { projectId?: string }).projectId?.trim() || undefined;
+    const roleLower = (context.role || "").toLowerCase();
+    if (ctxProj && reqProj && ctxProj !== reqProj && roleLower !== "admin") {
+      throw new Error(
+        `CROSS_PROJECT_ACCESS_DENIED: Caller scoped to project '${ctxProj}' cannot query project '${reqProj}'.`,
+      );
+    }
+    return reqProj || ctxProj;
+  }
+
+  private async _loadAndAuthorizePlan(
+    context: SecurityContext,
+    planId: string,
+    requestedProjectId?: string,
+  ): Promise<OrchestratedTaskPlan> {
+    if (!planId || typeof planId !== "string" || !planId.trim()) {
+      throw new Error("PLAN_NOT_FOUND: Valid planId is required.");
+    }
+    const plan = (await planStore.getPlan(planId.trim())) as OrchestratedTaskPlan | undefined;
+    if (!plan) {
+      throw new Error(`PLAN_NOT_FOUND: TaskPlan '${planId}' not found.`);
+    }
+
+    const roleLower = (context.role || "").toLowerCase();
+    if (roleLower !== "admin" && plan.ownerId && plan.ownerId !== context.identityId) {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: context.identityId,
+          role: (context.role || "user") as IdentityRole,
+          ipAddress: context.ipAddress || "127.0.0.1",
+          sessionId: context.sessionId,
+          deviceId: context.deviceId,
+          isLocal: context.isLocal,
+        },
+        target: { toolName: "explainability.plan", resource: `plan:${plan.id}` },
+        riskLevel: "MEDIUM",
+        decision: "BLOCK",
+        reason: "PLAN_OWNERSHIP_DENIED: Caller does not own this TaskPlan",
+        metadata: { planId: plan.id, ownerId: plan.ownerId },
+      });
+      throw new Error(`PLAN_OWNERSHIP_DENIED: Caller '${context.identityId}' does not own plan '${plan.id}'.`);
+    }
+
+    const reqProj = requestedProjectId?.trim();
+    const ctxProj = (context as SecurityContext & { projectId?: string }).projectId?.trim();
+    if (reqProj && plan.projectId && plan.projectId !== reqProj && roleLower !== "admin") {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: context.identityId,
+          role: (context.role || "user") as IdentityRole,
+          ipAddress: context.ipAddress || "127.0.0.1",
+          sessionId: context.sessionId,
+          deviceId: context.deviceId,
+          isLocal: context.isLocal,
+        },
+        target: { toolName: "explainability.plan", resource: `plan:${plan.id}` },
+        riskLevel: "MEDIUM",
+        decision: "BLOCK",
+        reason: "CROSS_PROJECT_ACCESS_DENIED",
+        metadata: { planId: plan.id, planProjectId: plan.projectId, requestedProjectId: reqProj },
+      });
+      throw new Error(`CROSS_PROJECT_ACCESS_DENIED: Plan '${plan.id}' belongs to another project.`);
+    }
+    if (ctxProj && plan.projectId && plan.projectId !== ctxProj && roleLower !== "admin") {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: context.identityId,
+          role: (context.role || "user") as IdentityRole,
+          ipAddress: context.ipAddress || "127.0.0.1",
+          sessionId: context.sessionId,
+          deviceId: context.deviceId,
+          isLocal: context.isLocal,
+        },
+        target: { toolName: "explainability.plan", resource: `plan:${plan.id}` },
+        riskLevel: "MEDIUM",
+        decision: "BLOCK",
+        reason: "CROSS_PROJECT_ACCESS_DENIED",
+        metadata: { planId: plan.id, planProjectId: plan.projectId, callerProjectId: ctxProj },
+      });
+      throw new Error(`CROSS_PROJECT_ACCESS_DENIED: Plan '${plan.id}' belongs to another project.`);
+    }
+
+    return plan;
+  }
+
+  private async _buildPlanExplanationCore(
+    plan: OrchestratedTaskPlan,
+    paginationInput: { page?: number; limit?: number },
+  ): Promise<{
+    report: PlanExplanationReport;
+    liveVerification: VerificationReport;
+    liveConsistency: { consistent: boolean; status: string; issues: string[]; uncertainStepIds: string[] };
+    allEvidence: EvidenceRecord[];
+    recoverySummaryList: Array<{
+      recoveryId: string;
+      strategyId: string;
+      status: string;
+      stepId?: string;
+      executed?: boolean;
+      rollbackVerified?: boolean;
+      timestamp: number;
+    }>;
+  }> {
+    // Deep-clone before running read-only CompletionVerifier & consistency validation so PlanStore is never mutated.
+    const planClone = JSON.parse(JSON.stringify(plan)) as OrchestratedTaskPlan;
+    const liveVerification = await completionVerifier.verify(planClone);
+    const liveConsistency = taskOrchestrator.validatePlanStateConsistency(planClone);
+
+    const auditEvents = await this._reader.getPlanRelatedAuditEvents(plan);
+    const runtimeRecoveryRecords = this._reader.getRecoveryRecordsForPlan(plan.id);
+
+    const allEvidence: EvidenceRecord[] = [
+      ...auditEvents.map((ev) => this._reader.auditEventToEvidence(ev)),
+      ...(plan.approvalCheckpoints || []).map((cp) => ({
+        evidenceId: cp.id,
+        source: "checkpoint" as const,
+        eventType: `CHECKPOINT_${cp.status.toUpperCase()}`,
+        timestamp: cp.resolvedAt || cp.createdAt,
+        verified: typeof cp.argsHash === "string" && cp.argsHash.length === 64,
+        fields: {
+          planId: cp.planId,
+          stepId: cp.stepId,
+          toolName: cp.toolName,
+          status: cp.status,
+          impactLevel: cp.impactLevel,
+          approvedBy: cp.approvedBy,
+          rejectedBy: cp.rejectedBy,
+          argsHash: cp.argsHash,
+          expiresAt: cp.expiresAt,
+        },
+        hash: cp.argsHash,
+      })),
+    ];
+
+    for (const rr of runtimeRecoveryRecords) {
+      const rollbackVerified = rr.rollbackReport
+        ? rr.rollbackReport.verifiedFiles.length > 0 &&
+          rr.rollbackReport.verifiedFiles.every((f) => f.restored)
+        : undefined;
+      allEvidence.push({
+        evidenceId: rr.recoveryId,
+        source: "recovery_engine",
+        eventType: `RECOVERY_${rr.status}`,
+        timestamp: new Date(rr.timestamp || Date.now()).toISOString(),
+        verified: rr.executed === true && (rr.status === "SUCCESS" || Boolean(rollbackVerified)),
+        fields: {
+          recoveryId: rr.recoveryId,
+          failureId: rr.failureId,
+          strategyId: rr.strategyId,
+          status: rr.status,
+          executed: rr.executed,
+          rollbackVerified,
+          durationMs: rr.elapsedMs,
+        },
+      });
+    }
+
+    if (plan.verificationReport) {
+      allEvidence.push({
+        evidenceId: `ver_${plan.id}`,
+        source: "verification_report",
+        eventType: "VERIFICATION_REPORT",
+        timestamp: plan.verificationReport.generatedAt,
+        verified: plan.verificationReport.verified === true,
+        fields: {
+          score: plan.verificationReport.score,
+          verified: plan.verificationReport.verified,
+          checkResults: plan.verificationReport.checkResults,
+          summary: plan.verificationReport.summary,
+        },
+      });
+    }
+
+    allEvidence.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+
+    const staleFlags: string[] = [];
+    const conflictFlags: string[] = [];
+    const unverifiedFlags: string[] = [];
+
+    if (
+      plan.verificationReport &&
+      Date.parse(plan.verificationReport.generatedAt) < Date.parse(plan.updatedAt)
+    ) {
+      staleFlags.push(
+        `verification_report_stale: stored VerificationReport (${plan.verificationReport.generatedAt}) predates latest TaskPlan update (${plan.updatedAt}).`,
+      );
+    }
+
+    if (plan.status === "outcome_unknown" || plan.status === "recovery_required") {
+      unverifiedFlags.push(`plan_status_${plan.status}`);
+    }
+    if (liveConsistency.status === "INCONSISTENT") {
+      conflictFlags.push(...liveConsistency.issues);
+    } else if (liveConsistency.status === "UNVERIFIED") {
+      unverifiedFlags.push(...liveConsistency.issues);
+    }
+
+    if (plan.status === "completed" && !liveVerification.verified) {
+      conflictFlags.push(
+        `false_completion_detected: plan status is 'completed' but read-only re-verification returned verified=false (${liveVerification.summary}).`,
+      );
+    }
+
+    const decisions: ExecutionDecisionFact[] = [];
+    const planningOrigin = plan.planningMetadata?.mode || "deterministic";
+    const isLlmAssisted = planningOrigin === "llm_assisted";
+
+    decisions.push({
+      id: `dec_goal_${plan.id}`,
+      factType: "goal_decomposition",
+      status: plan.planningMetadata?.groundedInWorkspace !== false ? "VERIFIED" : "UNVERIFIED",
+      isActualExecutionFact: !isLlmAssisted,
+      isLlmAssisted,
+      timestamp: plan.createdAt,
+      sourceComponent: isLlmAssisted ? "TaskPlanner+LLMProposal" : "GoalParser+TaskPlanner",
+      summary: isLlmAssisted
+        ? `Goal '${plan.goal.objective}' decomposed using constrained LLM proposal (grounded=${Boolean(plan.planningMetadata?.groundedInWorkspace)}).`
+        : `Goal '${plan.goal.objective}' decomposed deterministically (${plan.steps.length} step(s)).`,
+      evidenceRefs: [`plan:${plan.id}`],
+      details: {
+        planningOrigin,
+        groundedInWorkspace: plan.planningMetadata?.groundedInWorkspace,
+        criticApproved: plan.planningMetadata?.criticApproved,
+        criticRevisions: plan.planningMetadata?.criticRevisions,
+      },
+    });
+
+    const stepMap = new Map(plan.steps.map((s) => [s.id, s]));
+    const persistedCpByStep = new Map(
+      (plan.approvalCheckpoints || []).map((cp) => [cp.stepId, cp]),
+    );
+
+    for (const step of plan.steps) {
+      const expectedHash = hashArgs(step.toolArgs || {});
+      const argsMismatch = Boolean(step.argsHash && step.argsHash !== expectedHash);
+      if (argsMismatch) {
+        conflictFlags.push(`step_args_hash_mismatch:${step.id}`);
+      }
+      if (
+        step.status === "outcome_unknown" ||
+        step.verificationStatus === "outcome_unknown" ||
+        step.verificationStatus === "acknowledged_unverified"
+      ) {
+        unverifiedFlags.push(`step_unverified:${step.id}`);
+      }
+
+      decisions.push({
+        id: `dec_tool_${step.id}`,
+        factType: "tool_selection",
+        stepId: step.id,
+        status: argsMismatch
+          ? "CONFLICTING"
+          : step.status === "failed"
+            ? "FAILED"
+            : step.status === "skipped" || step.verificationStatus === "outcome_unknown"
+              ? "UNVERIFIED"
+              : "VERIFIED",
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: step.startedAt || step.completedAt || plan.createdAt,
+        sourceComponent: "TaskPlanner+TaskOrchestrator",
+        toolName: step.toolName,
+        summary:
+          step.selectionReason ||
+          `Selected '${step.toolName}' for '${step.phase}' phase (${step.isDestructive ? "modifying" : "read-only"}).`,
+        evidenceRefs: [...(step.verificationEvidenceRefs || []), `step:${step.id}`],
+        details: {
+          argsHashMatch: !argsMismatch,
+          dependsOn: step.dependsOn,
+          waveScheduledMode: step.waveScheduledMode,
+        },
+      });
+
+      if (step.dependsOn.length > 0) {
+        const missingDeps = step.dependsOn.filter((d) => !stepMap.has(d));
+        decisions.push({
+          id: `dec_dag_${step.id}`,
+          factType: "dag_dependency",
+          stepId: step.id,
+          status: missingDeps.length > 0 ? "CONFLICTING" : "VERIFIED",
+          isActualExecutionFact: true,
+          isLlmAssisted: false,
+          timestamp: step.startedAt || plan.createdAt,
+          sourceComponent: "TaskOrchestrator",
+          summary: `Step '${step.id}' depends on [${step.dependsOn.join(", ")}]${missingDeps.length > 0 ? ` (missing: ${missingDeps.join(", ")})` : ""}.`,
+          evidenceRefs: step.dependsOn.map((d) => `step:${d}`),
+        });
+      }
+
+      if (step.retryCount > 0) {
+        decisions.push({
+          id: `dec_retry_${step.id}`,
+          factType: "retry_attempt",
+          stepId: step.id,
+          status: step.status === "completed" ? "VERIFIED" : "FAILED",
+          isActualExecutionFact: true,
+          isLlmAssisted: false,
+          timestamp: step.completedAt || plan.updatedAt,
+          sourceComponent: "StepExecutor",
+          toolName: step.toolName,
+          summary: `Step '${step.id}' executed ${step.retryCount} retry attempt(s) (maxRetries=${step.maxRetries}).`,
+          evidenceRefs: [`step:${step.id}`],
+        });
+      }
+
+      const cp = persistedCpByStep.get(step.id);
+      if (cp) {
+        const cpExpired = cp.status === "expired" || (cp.status === "pending" && Date.parse(cp.expiresAt) < Date.now());
+        if (cpExpired && !staleFlags.includes(`checkpoint_expired:${cp.id}`)) {
+          staleFlags.push(`checkpoint_expired:${cp.id}`);
+        }
+        decisions.push({
+          id: `dec_cp_${cp.id}`,
+          factType: "approval_outcome",
+          stepId: step.id,
+          status:
+            cp.argsHash !== expectedHash
+              ? "CONFLICTING"
+              : cpExpired
+                ? "STALE"
+                : cp.status === "rejected"
+                  ? "BLOCKED"
+                  : cp.status === "approved" || cp.status === "consumed"
+                    ? "VERIFIED"
+                    : "UNVERIFIED",
+          isActualExecutionFact: true,
+          isLlmAssisted: false,
+          timestamp: cp.resolvedAt || cp.createdAt,
+          sourceComponent: "CheckpointManager",
+          toolName: step.toolName,
+          summary: `Checkpoint '${cp.id}' status='${cp.status}'${cp.approvedBy ? ` approvedBy='${cp.approvedBy}'` : ""}${cp.rejectedBy ? ` rejectedBy='${cp.rejectedBy}'` : ""}.`,
+          evidenceRefs: [`checkpoint:${cp.id}`],
+        });
+      }
+
+      if (step.verificationStatus || step.reconciliation || step.observedState) {
+        decisions.push({
+          id: `dec_ver_${step.id}`,
+          factType: "verification_outcome",
+          stepId: step.id,
+          status:
+            step.verificationStatus === "verified_success"
+              ? "VERIFIED"
+              : step.verificationStatus === "verified_failure"
+                ? "FAILED"
+                : "UNVERIFIED",
+          isActualExecutionFact: true,
+          isLlmAssisted: false,
+          timestamp: step.completedAt || plan.updatedAt,
+          sourceComponent: step.reconciliation ? "RecoveryReconciler" : "CompletionVerifier",
+          toolName: step.toolName,
+          summary: step.observedState
+            ? `Verification status='${step.verificationStatus || "unverified"}': ${step.observedState}`
+            : `Verification status='${step.verificationStatus || "unverified"}'.`,
+          evidenceRefs: step.verificationEvidenceRefs || [`step:${step.id}`],
+        });
+      }
+    }
+
+    for (const wd of plan.schedulingDecisions || []) {
+      decisions.push({
+        id: `dec_wave_${decisions.length}`,
+        factType: "wave_scheduling",
+        status: "VERIFIED",
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: wd.timestamp,
+        sourceComponent: "PlannerCoordinator+TaskOrchestrator",
+        summary: wd.reason,
+        evidenceRefs: wd.stepIds.map((id) => `step:${id}`),
+        details: { waveMode: wd.waveMode, stepIds: wd.stepIds },
+      });
+    }
+
+    for (const h of plan.agentHandoffs || []) {
+      decisions.push({
+        id: `dec_handoff_${h.id}`,
+        factType: "agent_handoff",
+        stepId: h.stepId,
+        status: h.status === "failed" || h.status === "rejected" ? "FAILED" : "VERIFIED",
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: h.timestamp,
+        sourceComponent: h.fromAgent,
+        summary: `Agent handoff '${h.fromAgent}' -> '${h.toAgent}' (${h.status})${h.notes ? `: ${h.notes}` : ""}`,
+        evidenceRefs: [`handoff:${h.id}`],
+      });
+    }
+
+    // Merge canonical plan recoveryResults with live SelfCorrectionCoordinator records (deduplicated)
+    const recoverySummaryMap = new Map<
+      string,
+      {
+        recoveryId: string;
+        failureId?: string;
+        strategyId: string;
+        status: string;
+        stepId?: string;
+        executed?: boolean;
+        rollbackVerified?: boolean;
+        timestamp: number;
+      }
+    >();
+    for (const rr of plan.recoveryResults || []) {
+      recoverySummaryMap.set(rr.recoveryId, {
+        recoveryId: rr.recoveryId,
+        failureId: rr.failureId,
+        strategyId: rr.strategyId,
+        status: rr.status,
+        stepId: rr.stepId,
+        executed: rr.executed,
+        rollbackVerified: rr.rollbackVerified,
+        timestamp: rr.timestamp,
+      });
+    }
+    for (const rr of runtimeRecoveryRecords) {
+      if (!recoverySummaryMap.has(rr.recoveryId)) {
+        const rollbackVerified = rr.rollbackReport
+          ? rr.rollbackReport.verifiedFiles.length > 0 &&
+            rr.rollbackReport.verifiedFiles.every((f) => f.restored)
+          : undefined;
+        recoverySummaryMap.set(rr.recoveryId, {
+          recoveryId: rr.recoveryId,
+          failureId: rr.failureId,
+          strategyId: rr.strategyId,
+          status: rr.status,
+          stepId: rr.stepId,
+          executed: rr.executed,
+          rollbackVerified,
+          timestamp: rr.timestamp,
+        });
+      }
+    }
+
+    const recoverySummaryList = [...recoverySummaryMap.values()];
+    for (const rec of recoverySummaryList) {
+      const st: DecisionFactStatus =
+        rec.status === "SUCCESS" || rec.status === "VERIFIED_FIXED"
+          ? "VERIFIED"
+          : rec.status === "ROLLED_BACK"
+            ? (rec.rollbackVerified ? "VERIFIED" : "UNVERIFIED")
+            : rec.status === "UNVERIFIED"
+              ? "UNVERIFIED"
+              : rec.status === "BLOCKED"
+                ? "BLOCKED"
+                : "FAILED";
+      decisions.push({
+        id: `dec_rec_${rec.recoveryId}`,
+        factType: "recovery_attempt",
+        stepId: rec.stepId,
+        status: st,
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: new Date(rec.timestamp || Date.now()).toISOString(),
+        sourceComponent: "SelfCorrectionCoordinator",
+        summary: `Recovery '${rec.recoveryId}' strategy='${rec.strategyId}' outcome='${rec.status}' (executed=${Boolean(rec.executed)}, rollbackVerified=${Boolean(rec.rollbackVerified)}).`,
+        evidenceRefs: [`recovery:${rec.recoveryId}`],
+      });
+    }
+
+    // Policy, RBAC, Emergency Stop, Security Lockdown, Rate Limit & Budget audit events
+    for (const ev of auditEvents) {
+      const isPolicyOrBlock =
+        ev.decision === "BLOCK" ||
+        ev.decision === "REQUIRE_CONFIRMATION" ||
+        ev.decision === "CONFIRMATION_REQUIRED" ||
+        ev.eventType === "TOOL_BLOCKED" ||
+        ev.eventType === "SECURITY_LOCKDOWN" ||
+        ev.eventType === "EMERGENCY_STOP_TRIGGERED" ||
+        ev.eventType === "RATE_LIMIT_EXCEEDED" ||
+        ev.eventType === "SECURITY_POLICY_VIOLATION";
+      if (!isPolicyOrBlock) continue;
+
+      const metaStepId = typeof ev.metadata?.stepId === "string" ? ev.metadata.stepId : undefined;
+      decisions.push({
+        id: `dec_audit_${ev.id || ev.eventId || crypto.randomUUID()}`,
+        factType: "policy_decision",
+        stepId: metaStepId,
+        status: ev.decision === "BLOCK" ? "BLOCKED" : "UNVERIFIED",
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: ev.timestamp,
+        sourceComponent: ev.eventType,
+        toolName: ev.tool || ev.target?.toolName,
+        summary: ev.reason || `${ev.eventType} (${ev.decision})`,
+        evidenceRefs: [ev.id || ev.eventId || "audit_event"],
+      });
+    }
+
+    // Budget telemetry & exhaustion checks
+    const budget = plan.budget || plan.goal.budget;
+    const usage = plan.budgetUsage || plan.goal.budgetUsage;
+    let costTelemetryStatus = "UNVERIFIED (cost telemetry unavailable)";
+    if (budget?.maxCostTokens !== undefined) {
+      if (usage?.costTelemetryStatus === "VERIFIED" && typeof usage.costTokens === "number") {
+        costTelemetryStatus = `VERIFIED (${usage.costTokens}/${budget.maxCostTokens} tokens)`;
+      } else {
+        unverifiedFlags.push("cost_telemetry_unavailable: maxCostTokens configured without reliable token usage telemetry.");
+      }
+    }
+    if (usage) {
+      const budgetExhausted =
+        usage.exhausted ||
+        (budget?.maxToolCalls !== undefined && usage.toolCalls >= budget.maxToolCalls) ||
+        (budget?.maxRetriesPerPlan !== undefined && usage.retriesUsed >= budget.maxRetriesPerPlan);
+      decisions.push({
+        id: `dec_budget_${plan.id}`,
+        factType: "budget_check",
+        status: budgetExhausted ? "BLOCKED" : "VERIFIED",
+        isActualExecutionFact: true,
+        isLlmAssisted: false,
+        timestamp: plan.updatedAt,
+        sourceComponent: "ExecutionBudgetGuard",
+        summary: `Execution usage: stepsStarted=${usage.stepsStarted}, stepsCompleted=${usage.stepsCompleted}, toolCalls=${usage.toolCalls}, retriesUsed=${usage.retriesUsed}, wallClockMs=${usage.elapsedWallClockMs}, costTelemetry=${costTelemetryStatus}.`,
+        evidenceRefs: [`plan:${plan.id}`],
+      });
+    }
+
+    // Paginate audit history cleanly within bounds
+    const limit = Math.min(Math.max(1, Number(paginationInput.limit) || 20), MAX_EXPLANATIONS_RETURNED);
+    const totalCount = allEvidence.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const page = Math.min(Math.max(1, Number(paginationInput.page) || 1), totalPages);
+    const offset = (page - 1) * limit;
+    const auditHistory = allEvidence.slice(offset, offset + limit);
+
+    const effectiveVerified =
+      plan.status === "completed" &&
+      liveVerification.verified === true &&
+      liveConsistency.status === "CONSISTENT" &&
+      conflictFlags.length === 0 &&
+      unverifiedFlags.length === 0;
+
+    const completenessStatus: CompletenessStatus =
+      allEvidence.length === 0 && plan.executionLog.length === 0
+        ? "unavailable"
+        : staleFlags.length > 0 || conflictFlags.length > 0 || unverifiedFlags.length > 0 || !effectiveVerified
+          ? "partial"
+          : "complete";
+
+    const unknowns: string[] = [];
+    if (budget?.maxCostTokens !== undefined && usage?.costTelemetryStatus !== "VERIFIED") {
+      unknowns.push("Exact LLM token consumption is unverified because provider telemetry was unavailable.");
+    }
+    if (unverifiedFlags.length > 0) {
+      unknowns.push(...unverifiedFlags);
+    }
+
+    const limitations: string[] = [];
+    if (staleFlags.length > 0) {
+      limitations.push("Stored VerificationReport predates latest plan mutations; live read-only re-verification evaluated.");
+    }
+    if (isLlmAssisted) {
+      limitations.push("Initial plan structure was LLM-assisted and distinguished from observed runtime execution facts.");
+    }
+
+    const safeNextSteps: string[] = [];
+    if (plan.status === "waiting_for_approval") {
+      safeNextSteps.push("Await explicit out-of-band human confirmation before resuming execution.");
+    } else if (plan.status === "recovery_required" || plan.status === "outcome_unknown") {
+      safeNextSteps.push("Review unverified steps and use POST /api/planner/plans/:id/recover with explicit approval if modifying recovery is required.");
+    }
+
+    const report: PlanExplanationReport = {
+      explanationId: `exp_plan_${crypto.randomUUID()}`,
+      planId: plan.id,
+      ownerId: plan.ownerId,
+      projectId: plan.projectId,
+      generatedAt: new Date().toISOString(),
+      planStatus: plan.status,
+      consistencyStatus: liveConsistency.status,
+      planningOrigin,
+      goalDecomposition: {
+        objective: plan.goal.objective,
+        category: plan.goal.category,
+        complexity: plan.goal.complexity,
+        priority: plan.goal.priority,
+        requiresModification: plan.goal.requiresModification,
+        objectives: plan.goal.objectives || [plan.goal.objective],
+        constraints: plan.goal.constraints || [],
+        expectedOutputs: (plan.goal.expectedOutputs || []).map((o) =>
+          typeof o === "string" ? o : (o as { description?: string }).description || "",
+        ),
+        successCriteria: plan.goal.successCriteria || [],
+        isLlmAssistedProposal: isLlmAssisted,
+        provenanceNote: isLlmAssisted
+          ? `LLM-assisted decomposition (groundedInWorkspace=${Boolean(plan.planningMetadata?.groundedInWorkspace)}, criticApproved=${Boolean(plan.planningMetadata?.criticApproved)}). Execution outcomes remain strictly grounded in runtime evidence.`
+          : `Deterministic rule-based decomposition (origin=${planningOrigin}).`,
+      },
+      dagRationale: plan.steps.map((s) => ({
+        stepId: s.id,
+        phase: s.phase,
+        status: s.status,
+        toolName: s.toolName,
+        description: s.description,
+        dependsOn: s.dependsOn,
+        selectionReason:
+          s.selectionReason || `Selected '${s.toolName}' for '${s.phase}' phase.`,
+        schedulingMode: s.waveScheduledMode,
+        isDestructive: s.isDestructive,
+        checkpointRequired: s.checkpointRequired,
+        checkpointId: s.checkpointId,
+        assignedAgent: s.assignedAgent,
+        executionAttemptId: s.executionAttemptId,
+        retryCount: s.retryCount,
+        maxRetries: s.maxRetries,
+        verificationStatus: s.verificationStatus,
+        observedState: s.observedState,
+        startedAt: s.startedAt,
+        completedAt: s.completedAt,
+      })),
+      priority: plan.goal?.priority || "normal",
+      activeStepIds: plan.activeStepIds,
+      pendingCheckpointId: plan.pendingCheckpointId,
+      uncertainStepIds: plan.uncertainStepIds,
+      cancelledAt: plan.cancelledAt,
+      cancellationReason: plan.cancellationReason,
+      version: plan.version,
+      createdAt: plan.createdAt,
+      updatedAt: plan.updatedAt,
+      startedAt: plan.startedAt,
+      completedAt: plan.completedAt,
+      approvalCheckpoints: (plan.approvalCheckpoints || []).map((cp) => ({
+        id: cp.id,
+        stepId: cp.stepId,
+        toolName: cp.toolName,
+        proposedAction: cp.proposedAction,
+        impactLevel: cp.impactLevel,
+        status: cp.status,
+        expiresAt: cp.expiresAt,
+        approvedBy: cp.approvedBy,
+        rejectedBy: cp.rejectedBy,
+        argsHash: cp.argsHash,
+      })),
+      agentHandoffs: (plan.agentHandoffs || []).map((h) => ({
+        id: h.id,
+        stepId: h.stepId,
+        fromAgent: h.fromAgent,
+        toAgent: h.toAgent,
+        action: h.action,
+        status: h.status,
+        timestamp: h.timestamp,
+        notes: h.notes,
+      })),
+      recoveryAttempts: recoverySummaryList,
+      verificationSummary: {
+        verified: effectiveVerified,
+        completenessStatus,
+        consistencyStatus: liveConsistency.status,
+        dependenciesVerified: liveVerification.checkResults?.dependencyIntegrityVerified ?? false,
+        recoveryVerified: liveVerification.checkResults?.recoveryVerified,
+        reportVerified: liveVerification.verified,
+        staleFlags,
+        conflictFlags,
+        unverifiedFlags,
+        reportSummary: liveVerification.summary,
+      },
+      budgetSummary:
+        budget || usage
+          ? {
+              budget: budget as unknown as Record<string, unknown>,
+              usage: usage as unknown as Record<string, unknown>,
+              costTelemetryStatus,
+            }
+          : undefined,
+      decisions,
+      auditHistory,
+      historyPagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages,
+        hasMore: offset + limit < totalCount,
+      },
+      limitations,
+      unknowns,
+      safeNextSteps,
+    };
+
+    return {
+      report: this._formatter.sanitizeForExplanation(report).result,
+      liveVerification,
+      liveConsistency,
+      allEvidence,
+      recoverySummaryList,
     };
   }
 

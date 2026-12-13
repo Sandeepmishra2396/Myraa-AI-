@@ -125,49 +125,44 @@ export class SecurityPolicyEngine {
 
   /**
    * Pre-approves an action when confirmed by user (e.g. via confirmCheckpoint).
+   * Strictly bound to toolName + argsHash (never args-blind wildcards).
    */
   preApproveAction(toolName: string, argsHash?: string, sessionId?: string): void {
+    if (!argsHash) return;
     const now = Date.now();
     const ttl = 5 * 60 * 1000; // 5 minutes validity
-    if (argsHash) {
-      this._preApprovedActions.set(`${toolName}:${argsHash}`, { expiresAt: now + ttl, toolName });
-    }
+    this._preApprovedActions.set(`${toolName}:${argsHash}`, { expiresAt: now + ttl, toolName });
     if (sessionId) {
-      this._preApprovedActions.set(`${toolName}:session:${sessionId}`, { expiresAt: now + ttl, toolName });
+      this._preApprovedActions.set(`${toolName}:session:${sessionId}:${argsHash}`, {
+        expiresAt: now + ttl,
+        toolName,
+      });
     }
-    this._preApprovedActions.set(`${toolName}:latest`, { expiresAt: now + ttl, toolName });
   }
 
   /**
-   * Checks and consumes a pre-approval if one exists.
+   * Checks and consumes a pre-approval if one exists (requires exact argsHash match).
    */
   consumePreApproval(toolName: string, args: Record<string, unknown>, sessionId?: string): boolean {
     const now = Date.now();
     const currentArgsHash = this._hashArgs(args);
 
-    // 1. Check exact tool + argsHash match
-    const hashKey = `${toolName}:${currentArgsHash}`;
-    const byHash = this._preApprovedActions.get(hashKey);
-    if (byHash && byHash.expiresAt > now) {
-      this._preApprovedActions.delete(hashKey);
-      return true;
-    }
-
-    // 2. Check session-bound tool match
+    // 1. Check session-bound tool + argsHash match
     if (sessionId) {
-      const sessionKey = `${toolName}:session:${sessionId}`;
+      const sessionKey = `${toolName}:session:${sessionId}:${currentArgsHash}`;
       const bySession = this._preApprovedActions.get(sessionKey);
       if (bySession && bySession.expiresAt > now) {
         this._preApprovedActions.delete(sessionKey);
+        this._preApprovedActions.delete(`${toolName}:${currentArgsHash}`);
         return true;
       }
     }
 
-    // 3. Check latest tool approval
-    const latestKey = `${toolName}:latest`;
-    const byLatest = this._preApprovedActions.get(latestKey);
-    if (byLatest && byLatest.expiresAt > now) {
-      this._preApprovedActions.delete(latestKey);
+    // 2. Check exact tool + argsHash match
+    const hashKey = `${toolName}:${currentArgsHash}`;
+    const byHash = this._preApprovedActions.get(hashKey);
+    if (byHash && byHash.expiresAt > now) {
+      this._preApprovedActions.delete(hashKey);
       return true;
     }
 
@@ -279,6 +274,32 @@ export class SecurityPolicyEngine {
     return undefined;
   }
 
+  private _canonicalizeArgValue(val: unknown, key?: string): unknown {
+    if (val === null || val === undefined) return val;
+    if (val instanceof Date) return val.toISOString();
+    if (typeof val === "string") {
+      if (key === "path" || key === "filePath" || key === "targetFile" || key === "file" || key === "cwd" || key === "name") {
+        const p = val.replace(/\\/g, "/").trim();
+        return process.platform === "win32" ? p.toLowerCase() : p;
+      }
+      return val.replace(/\r\n/g, "\n").trim();
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => (item === undefined ? null : this._canonicalizeArgValue(item)));
+    }
+    if (typeof val === "object") {
+      const obj = val as Record<string, unknown>;
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(obj).sort()) {
+        if (obj[k] !== undefined) {
+          sorted[k] = this._canonicalizeArgValue(obj[k], k);
+        }
+      }
+      return sorted;
+    }
+    return val;
+  }
+
   private _hashArgs(args: Record<string, unknown>): string {
     const clean: Record<string, unknown> = {};
     const excludedKeys = new Set([
@@ -295,19 +316,8 @@ export class SecurityPolicyEngine {
       .filter((k) => !excludedKeys.has(k) && !k.startsWith("_"))
       .sort();
     for (const k of keys) {
-      const val = args[k];
-      if (typeof val === "string") {
-        if (k === "path" || k === "filePath" || k === "targetFile" || k === "file" || k === "cwd" || k === "name") {
-          let p = val.replace(/\\/g, "/").trim();
-          if (process.platform === "win32") {
-            p = p.toLowerCase();
-          }
-          clean[k] = p;
-        } else {
-          clean[k] = val.replace(/\r\n/g, "\n").trim();
-        }
-      } else {
-        clean[k] = val;
+      if (args[k] !== undefined) {
+        clean[k] = this._canonicalizeArgValue(args[k], k);
       }
     }
     return crypto.createHash("sha256").update(JSON.stringify(clean)).digest("hex");
@@ -315,12 +325,18 @@ export class SecurityPolicyEngine {
 
   /**
    * Issues a cryptographically signed confirmation token bound to tool, canonical args,
-   * session ID, and per-process boot generation ID (SEC-P3-R1.3-01).
+   * session ID, per-process boot generation ID, and optional operator/plan/step bindings.
    */
   generateConfirmationToken(
     toolName: string,
     args: Record<string, unknown>,
     sessionId = "local",
+    binding?: {
+      identityId?: string;
+      planId?: string;
+      stepId?: string;
+      checkpointId?: string;
+    },
   ): string {
     const tokenId = crypto.randomUUID();
     const now = Date.now();
@@ -330,6 +346,10 @@ export class SecurityPolicyEngine {
       argsHash: this._hashArgs(args),
       targetPath: this._extractTargetPath(args),
       sessionId,
+      ...(binding?.identityId ? { identityId: binding.identityId } : {}),
+      ...(binding?.planId ? { planId: binding.planId } : {}),
+      ...(binding?.stepId ? { stepId: binding.stepId } : {}),
+      ...(binding?.checkpointId ? { checkpointId: binding.checkpointId } : {}),
       issuedAt: now,
       expiresAt: now + CONFIRMATION_TOKEN_TTL_MS,
       processBootId: this._processBootId,
@@ -373,7 +393,15 @@ export class SecurityPolicyEngine {
     toolName: string,
     args: Record<string, unknown>,
     sessionId?: string,
-    options?: { requireSessionMatch?: boolean },
+    options?: {
+      requireSessionMatch?: boolean;
+      expectedIdentityId?: string;
+      expectedPlanId?: string;
+      expectedStepId?: string;
+      expectedCheckpointId?: string;
+      expectedToolArgs?: Record<string, unknown>;
+      expectedTargetToolName?: string;
+    },
   ):
     | { valid: true; payload: ConfirmationTokenPayload & { processBootId: string } }
     | { valid: false; reason: string } {
@@ -447,10 +475,54 @@ export class SecurityPolicyEngine {
       return { valid: false, reason: "CONFIRMATION_TOKEN_EXPIRED: TOKEN_EXPIRED: Token has expired." };
     }
 
-    // 4. Tool binding verification
-    const isUniversalConfirm = toolName === "confirmCheckpoint" || payload.toolName === "confirmCheckpoint";
+    // 4. Operator & Plan/Step/Checkpoint binding verification
+    if (payload.identityId) {
+      if (!options?.expectedIdentityId || payload.identityId !== options.expectedIdentityId) {
+        return {
+          valid: false,
+          reason: "OPERATOR_IDENTITY_MISMATCH: Confirmation token is bound to a different operator.",
+        };
+      }
+    }
+    if (options?.expectedPlanId !== undefined) {
+      if (!payload.planId || payload.planId !== options.expectedPlanId) {
+        return {
+          valid: false,
+          reason: "PLAN_ID_MISMATCH: Confirmation token is not bound to this task plan.",
+        };
+      }
+    } else if (payload.planId) {
+      return {
+        valid: false,
+        reason: "PLAN_SCOPE_MISMATCH: Plan-bound confirmation token cannot authorize unrelated tool calls.",
+      };
+    }
+    if (options?.expectedStepId !== undefined) {
+      if (!payload.stepId || payload.stepId !== options.expectedStepId) {
+        return {
+          valid: false,
+          reason: "STEP_ID_MISMATCH: Confirmation token is not bound to this plan step.",
+        };
+      }
+    }
+    if (options?.expectedCheckpointId !== undefined) {
+      if (payload.checkpointId && payload.checkpointId !== options.expectedCheckpointId) {
+        return {
+          valid: false,
+          reason: "CHECKPOINT_ID_MISMATCH: Confirmation token is bound to a different checkpoint.",
+        };
+      }
+    }
+
+    // 5. Tool binding verification
+    const isConfirmStep = toolName === "confirmCheckpoint";
     const toolMatch =
-      isUniversalConfirm ||
+      (isConfirmStep && !options?.expectedPlanId) ||
+      (isConfirmStep &&
+        options?.expectedPlanId !== undefined &&
+        (payload.toolName === "confirmCheckpoint" ||
+          payload.toolName === "executeTaskPlan" ||
+          (options.expectedTargetToolName ? payload.toolName === options.expectedTargetToolName : false))) ||
       payload.toolName === toolName ||
       (payload.toolName === "executeTaskPlan" && (toolName === "confirmCheckpoint" || toolName === "executePlan")) ||
       (payload.toolName === "confirmCheckpoint" && (toolName === "executeTaskPlan" || toolName === "confirmCheckpoint")) ||
@@ -464,9 +536,10 @@ export class SecurityPolicyEngine {
       };
     }
 
-    // 5. Canonical arguments hash verification
-    if (!isUniversalConfirm) {
-      const currentArgsHash = this._hashArgs(args);
+    // 6. Canonical arguments hash verification
+    if (!isConfirmStep || options?.expectedToolArgs !== undefined) {
+      const targetArgs = options?.expectedToolArgs ?? args;
+      const currentArgsHash = this._hashArgs(targetArgs);
       if (payload.argsHash && payload.argsHash !== "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") {
         if (payload.argsHash !== currentArgsHash) {
           return {
@@ -474,6 +547,11 @@ export class SecurityPolicyEngine {
             reason: "CONFIRMATION_ARGS_TAMPERED: ARGS_MISMATCH: Arguments have been modified since confirmation.",
           };
         }
+      } else if (options?.expectedToolArgs !== undefined && !payload.argsHash) {
+        return {
+          valid: false,
+          reason: "CONFIRMATION_ARGS_TAMPERED: Token missing required argsHash binding.",
+        };
       }
     }
 
@@ -492,7 +570,15 @@ export class SecurityPolicyEngine {
     toolName: string,
     args: Record<string, unknown>,
     sessionId?: string,
-    options?: { requireSessionMatch?: boolean },
+    options?: {
+      requireSessionMatch?: boolean;
+      expectedIdentityId?: string;
+      expectedPlanId?: string;
+      expectedStepId?: string;
+      expectedCheckpointId?: string;
+      expectedToolArgs?: Record<string, unknown>;
+      expectedTargetToolName?: string;
+    },
   ): ConfirmationVerificationResult {
     const check = this._verifyConfirmationToken(token, toolName, args, sessionId, options);
     if (check.valid === false) {
@@ -537,9 +623,24 @@ export class SecurityPolicyEngine {
     toolName: string,
     args: Record<string, unknown>,
     sessionId: string,
+    options?: {
+      requireSessionMatch?: boolean;
+      expectedIdentityId?: string;
+      expectedPlanId?: string;
+      expectedStepId?: string;
+      expectedCheckpointId?: string;
+      expectedToolArgs?: Record<string, unknown>;
+      expectedTargetToolName?: string;
+    },
   ): ConfirmationRevocationResult {
     const check = this._verifyConfirmationToken(token, toolName, args, sessionId, {
-      requireSessionMatch: true,
+      requireSessionMatch: options?.requireSessionMatch ?? true,
+      expectedIdentityId: options?.expectedIdentityId,
+      expectedPlanId: options?.expectedPlanId,
+      expectedStepId: options?.expectedStepId,
+      expectedCheckpointId: options?.expectedCheckpointId,
+      expectedToolArgs: options?.expectedToolArgs,
+      expectedTargetToolName: options?.expectedTargetToolName,
     });
     if (check.valid === false) {
       return { revoked: false, reason: (check as { valid: false; reason: string }).reason };
@@ -923,23 +1024,23 @@ export class SecurityPolicyEngine {
           toolName,
           args,
           context.sessionId,
+          { expectedIdentityId: context.identityId },
         );
         isTokenValid = verifyRes.valid;
         rejectReason = verifyRes.reason || "Invalid confirmation token.";
       } else if (typeof providedToken === "string" && providedToken.trim()) {
-        // Planner Checkpoint ID: verify it exists, is strictly APPROVED (never pending), not expired, and matches tool + argsHash
+        // Planner Checkpoint ID: atomically verify and consume so UUID cannot be replayed
         try {
-          const { checkpointManager, hashArgs } = await import("../planner/CheckpointManager.ts");
-          const cp = checkpointManager.get(providedToken.trim());
-          const notExpired = Boolean(cp && Date.now() <= new Date(cp.expiresAt).getTime());
-          const toolMatches = Boolean(cp && cp.toolName === toolName);
-          const argsMatch = Boolean(cp && cp.argsHash === hashArgs(args));
-          if (cp && cp.status === "approved" && notExpired && toolMatches && argsMatch) {
-            isTokenValid = true;
-          } else {
-            isTokenValid = false;
-            rejectReason = `Provided checkpoint credential is invalid, unapproved, expired, or mismatched (status: ${cp?.status || "not found"}).`;
-          }
+          const { checkpointManager } = await import("../planner/CheckpointManager.ts");
+          const consumeRes = checkpointManager.consumeApprovedByCheckpointId(
+            providedToken.trim(),
+            toolName,
+            args,
+          );
+          isTokenValid = consumeRes.consumed;
+          rejectReason =
+            consumeRes.reason ||
+            "Provided checkpoint credential is invalid, unapproved, expired, consumed, or mismatched.";
         } catch {
           isTokenValid = false;
           rejectReason = "Checkpoint manager resolution failed.";

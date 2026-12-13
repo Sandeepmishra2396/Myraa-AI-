@@ -293,6 +293,7 @@ export const CAPABILITY_DEFINITIONS: Readonly<Record<string, CapabilityMetadata>
       "createFile",
       "createPythonFile",
       "write_to_file",
+      "write_file",
       "replace_file_content",
       "renameFile",
       "moveFile",
@@ -444,7 +445,175 @@ export const CAPABILITY_DEFINITIONS: Readonly<Record<string, CapabilityMetadata>
     confirmationRequired: false,
     verifier: "verifyPhoneAppInteraction",
   },
+  "code.runChecks": {
+    capability: "code.runChecks",
+    toolNames: ["runEngineeringChecks"],
+    target: "DESKTOP",
+    supportedTargets: ["DESKTOP", "REMOTE_DESKTOP", "CURRENT_DEVICE"],
+    riskLevel: "LOW",
+    permissionRequired: "standard",
+    confirmationRequired: false,
+    verifier: "verifyCodeChecks",
+  },
+  "git.status": {
+    capability: "git.status",
+    toolNames: ["getProjectGitStatus", "getProjectArchitecture", "trackProjectTask"],
+    target: "DESKTOP",
+    supportedTargets: ["DESKTOP", "REMOTE_DESKTOP", "CURRENT_DEVICE"],
+    riskLevel: "LOW",
+    permissionRequired: "read_only",
+    confirmationRequired: false,
+    verifier: "verifyCodeInspection",
+  },
+  "phone.workflow": {
+    capability: "phone.workflow",
+    toolNames: [
+      "calendar",
+      "createReminder",
+      "setAlarm",
+      "setTimer",
+      "notifications",
+      "deviceStatus",
+      "mobileContext",
+      "mobileScreen",
+      "sharedMemory",
+      "mobileProactive",
+      "verifyWorkflow",
+      "openBrowser",
+      "findOnPage",
+      "navigateBack",
+      "navigateForward",
+      "openApp",
+      "openUrl",
+      "openSettings",
+      "mediaControls",
+      "clipboard",
+    ],
+    target: "PHONE",
+    supportedTargets: ["PHONE", "CURRENT_DEVICE"],
+    riskLevel: "LOW",
+    permissionRequired: "standard",
+    confirmationRequired: false,
+    verifier: "verifyPhoneWorkflow",
+  },
 };
+
+const PLANNER_STEP_DISPATCHABLE_TOOLS: ReadonlySet<string> = new Set([
+  // Sentinels
+  "_checkpoint",
+  "_report",
+  // Project Intelligence & Research (StepExecutor direct)
+  "analyzeProject",
+  "getProjectArchitecture",
+  "searchProjectCode",
+  "getProjectGitStatus",
+  "trackProjectTask",
+  "researchWeb",
+  "fetchOfficialDocs",
+  "readUrl",
+  "queryKnowledgeBase",
+  // Controlled Phase 16.5 EngineeringRunner
+  "runEngineeringChecks",
+  // Legacy / Desktop alias used in StepExecutor & recovery tests
+  "write_file",
+  // Desktop tools
+  "openApplication",
+  "openInVsCode",
+  "closeApplication",
+  "openWebsite",
+  "searchWeb",
+  "searchYouTube",
+  "searchGoogle",
+  "searchGitHub",
+  "createFile",
+  "modifyFile",
+  "readFile",
+  "renameFile",
+  "deleteFile",
+  "moveFile",
+  "openFolder",
+  "openFile",
+  "listFiles",
+  "searchFiles",
+  "volumeUp",
+  "volumeDown",
+  "muteToggle",
+  "setVolume",
+  "requestPowerAction",
+  "executePowerAction",
+  "minimizeWindow",
+  "maximizeWindow",
+  "closeWindow",
+  "switchApplication",
+  "copySelected",
+  "pasteClipboard",
+  "getClipboard",
+  "clearClipboard",
+  "takeScreenshot",
+  "saveScreenshot",
+  "analyzeScreenshot",
+  "readScreen",
+  "desktopBrowserOpen",
+  "desktopBrowserNavigate",
+  "desktopBrowserOpenTab",
+  "desktopBrowserCloseTab",
+  "desktopBrowserSearch",
+  "desktopBrowserClick",
+  "desktopBrowserType",
+  "desktopBrowserFillForm",
+  "desktopBrowserGoBack",
+  "desktopBrowserGoForward",
+  "desktopBrowserScroll",
+  "createPythonFile",
+  "runPythonScript",
+  "createProjectFolder",
+  "writeCodeFile",
+  "runShellCommand",
+  "systemInfo",
+  "gpuInfo",
+  "temperatureInfo",
+  "brightnessUp",
+  "brightnessDown",
+  "setBrightness",
+  "enableAutoStart",
+  "disableAutoStart",
+  "getAutoStartStatus",
+  // Mobile & Workflow capabilities
+  "verifyWorkflow",
+  "sharedMemory",
+  "mobileProactive",
+  "calendar",
+  "createReminder",
+  "setAlarm",
+  "setTimer",
+  "notifications",
+  "deviceStatus",
+  "mobileContext",
+  "mobileScreen",
+  "interactApp",
+  "openBrowser",
+  "findOnPage",
+  "navigateBack",
+  "navigateForward",
+  "openApp",
+  "openUrl",
+  "openSettings",
+  "mediaControls",
+  "clipboard",
+]);
+
+const PLANNER_FORBIDDEN_META_TOOLS: ReadonlySet<string> = new Set([
+  "confirmCheckpoint",
+  "planTask",
+  "executeTaskPlan",
+  "pauseTaskPlan",
+  "resumeTaskPlan",
+  "getTaskPlanStatus",
+  "unlockDesktopControl",
+  "requestDesktopControl",
+  "resetEmergencyStop",
+  "triggerEmergencyStop",
+]);
 
 // ---------------------------------------------------------------------------
 // 3. CapabilityRegistry Class
@@ -473,6 +642,33 @@ export class CapabilityRegistry {
 
   resetForTesting(): void {
     this._availabilityOverrides = {};
+  }
+
+  /**
+   * Returns true only when `capabilityId` is explicitly registered in CAPABILITY_DEFINITIONS.
+   * Rejects invented/unsupported capabilities cleanly instead of synthesizing fake fallbacks.
+   */
+  isKnownCapability(capabilityId: string): boolean {
+    if (!capabilityId || typeof capabilityId !== "string") return false;
+    return Object.prototype.hasOwnProperty.call(CAPABILITY_DEFINITIONS, capabilityId);
+  }
+
+  /**
+   * Returns true only when `toolName` is a concrete supported planner step tool
+   * (excluding control/self-approval meta-tools and unknown/hallucinated names).
+   */
+  isPlannerToolSupported(toolName: string): boolean {
+    if (!toolName || typeof toolName !== "string") return false;
+    if (PLANNER_FORBIDDEN_META_TOOLS.has(toolName)) return false;
+    return PLANNER_STEP_DISPATCHABLE_TOOLS.has(toolName);
+  }
+
+  getPlannerSupportedTools(): ReadonlySet<string> {
+    return PLANNER_STEP_DISPATCHABLE_TOOLS;
+  }
+
+  getRegisteredCapabilityIds(): string[] {
+    return Object.keys(CAPABILITY_DEFINITIONS);
   }
 
   /**
