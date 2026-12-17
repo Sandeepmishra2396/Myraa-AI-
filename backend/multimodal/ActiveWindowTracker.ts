@@ -95,31 +95,9 @@ export class ActiveWindowTracker {
     const now = Date.now();
 
     try {
-      // 1. Probe via desktop agent (skip cloud RPC unless an actual desktop companion is connected)
-      const isCloud =
-        (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
-        process.env.SORA_LAUNCHED_BY !== "electron" &&
-        process.env.MYRAA_LOCAL_DESKTOP !== "true";
-      let shouldProbeDesktopAgent = true;
-      if (isCloud) {
-        const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
-        const { remoteStore } = await import("../remote/RemoteStore.ts");
-        const companion = remoteSessionManager.getActiveDesktopCompanion();
-        const pairedDevice = companion?.session?.deviceId
-          ? await remoteStore.getDevice(companion.session.deviceId)
-          : undefined;
-        const devType = pairedDevice?.deviceType;
-        const devName = (companion?.session?.deviceName || "").toLowerCase();
-        const ua = (companion?.session?.userAgent || "").toLowerCase();
-        const isActualDesktopApp =
-          devType === "desktop_client" ||
-          ua.includes("electron") ||
-          devName.includes("desktop companion");
-        shouldProbeDesktopAgent = Boolean(companion && isActualDesktopApp);
-      }
-
-      if (shouldProbeDesktopAgent) {
-        const agentRes = await callDesktopAgent("readScreen", { max_chars: 100 });
+      // 1. Probe via local Windows Python Desktop Agent directly (desktop-only mode)
+      const agentRes = await callDesktopAgent("readScreen", { max_chars: 100 });
+      {
         const resAny = agentRes as any;
         const rawTitle = resAny?.active_window || resAny?.result?.active_window;
         if (rawTitle && typeof rawTitle === "string" && rawTitle.trim()) {

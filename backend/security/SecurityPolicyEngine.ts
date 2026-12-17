@@ -24,7 +24,14 @@ import type {
 } from "./SecurityTypes.ts";
 import { CONFIRMATION_TOKEN_TTL_MS } from "./SecurityTypes.ts";
 import { securityAuditLogger } from "./SecurityAuditLogger.ts";
-import { isPathWithinWorkspace, isPathWithinSafeRoots, isSsrfSafeUrl } from "./PermissionManager.ts";
+import {
+  isPathWithinWorkspace,
+  isPathWithinSafeRoots,
+  isPathSafeForUnlockedDesktop,
+  isPathAuthorizedByGrant,
+  explainPathSafetyDenialDetailed,
+  isSsrfSafeUrl,
+} from "./PermissionManager.ts";
 import { contentSanitizer } from "./ContentSanitizer.ts";
 import { desktopSecurityGate } from "./DesktopSecurityGate.ts";
 import { DESKTOP_TOOLS } from "../tasks/TaskManager.ts";
@@ -298,6 +305,10 @@ export class SecurityPolicyEngine {
       return sorted;
     }
     return val;
+  }
+
+  public hashToolArgs(args: Record<string, unknown>): string {
+    return this._hashArgs(args);
   }
 
   private _hashArgs(args: Record<string, unknown>): string {
@@ -695,10 +706,78 @@ export class SecurityPolicyEngine {
   async validateArguments(
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<{ valid: boolean; reason?: string }> {
+    context?: SecurityContext,
+  ): Promise<{
+    valid: boolean;
+    reason?: string;
+    code?: string;
+    requiresLocationGrant?: boolean;
+    targetPath?: string;
+  }> {
+    const isUnlockedLocalDesktop =
+      desktopSecurityGate.isUnlocked() &&
+      Boolean(context?.isLocal) &&
+      (context?.role === "admin" || context?.role === "standard");
+
+    const DRIVE_ROOT_ALLOWED_TOOLS = new Set([
+      "openFolder",
+      "openFile",
+      "listFiles",
+      "searchFiles",
+      "openInVsCode",
+      "openApplication",
+    ]);
+
+    const READ_ONLY_FILE_NAV_TOOLS = new Set([
+      "openFolder",
+      "openFile",
+      "readFile",
+      "listFiles",
+      "searchFiles",
+      "openInVsCode",
+      "openApplication",
+    ]);
+
+    const FILE_TOOLS_WITH_NAME_ARG = new Set([
+      "openFolder",
+      "openFile",
+      "listFiles",
+      "searchFiles",
+      "openInVsCode",
+      "createFile",
+      "modifyFile",
+      "readFile",
+      "renameFile",
+      "deleteFile",
+      "moveFile",
+    ]);
+
     // 1. Filesystem boundary & traversal check
-    const pathKeys = ["path", "filePath", "filename", "folderPath", "target", "source", "dest", "cwd", "workingDirectory", "workdir"];
+    const pathKeys = [
+      "path",
+      "filePath",
+      "targetFile",
+      "outputFile",
+      "file",
+      "filename",
+      "folderPath",
+      "folder",
+      "directory",
+      "under",
+      "target",
+      "source",
+      "dest",
+      "destination",
+      "cwd",
+      "workingDirectory",
+      "workdir",
+      ...(FILE_TOOLS_WITH_NAME_ARG.has(toolName) ? ["name"] : []),
+    ];
     for (const k of pathKeys) {
+      // 'target' in modifyFile is replacement search text, not a filesystem path
+      if (k === "target" && toolName === "modifyFile") {
+        continue;
+      }
       const val = args[k];
       if (typeof val === "string" && val.trim()) {
         let clean = val.trim();
@@ -715,31 +794,139 @@ export class SecurityPolicyEngine {
         ) {
           return {
             valid: false,
-            reason: `ARGUMENT_VIOLATION: Directory traversal (..) detected in argument '${k}'.`,
+            code: "PATH_ESCAPE_BLOCKED",
+            reason: `ARGUMENT_VIOLATION: Directory traversal (..) or junction escape blocked in argument '${k}'.`,
           };
         }
 
-        // Check if path is within workspace or safe desktop roots (Windows system drives & safe user folders)
-        if (!isPathWithinSafeRoots(clean, WORKSPACE)) {
+        const allowDriveRootForArg =
+          DRIVE_ROOT_ALLOWED_TOOLS.has(toolName) ||
+          (toolName === "moveFile" && (k === "destination" || k === "dest"));
+
+        const isReadOnlyNavTool = READ_ONLY_FILE_NAV_TOOLS.has(toolName);
+        const allowReadGrant = isReadOnlyNavTool && context?.isLocal !== false;
+
+        // First check hard safety invariants (UNC, traversal, protected OS dirs, secrets, drive roots)
+        const hardDetail = explainPathSafetyDenialDetailed(clean, {
+          allowDriveRoot: isUnlockedLocalDesktop && allowDriveRootForArg,
+        });
+        if (hardDetail) {
           return {
             valid: false,
-            reason: `ARGUMENT_VIOLATION: Path '${clean}' is outside the authorized workspace boundary.`,
+            code: hardDetail.code,
+            reason: `ARGUMENT_VIOLATION: ${hardDetail.message} (outside the authorized workspace boundary).`,
           };
         }
 
+        const pathPermitted = isUnlockedLocalDesktop
+          ? isPathSafeForUnlockedDesktop(clean, {
+              allowDriveRoot: allowDriveRootForArg,
+            })
+          : isPathWithinSafeRoots(clean, WORKSPACE, {
+              includeReadGrants: allowReadGrant,
+            });
+
+        if (!pathPermitted) {
+          const hasReadOnlyGrant = !isReadOnlyNavTool && isPathAuthorizedByGrant(clean, { access: "read" });
+          if (hasReadOnlyGrant) {
+            return {
+              valid: false,
+              code: "READ_ONLY_GRANT",
+              targetPath: clean,
+              reason: `READ_ONLY_GRANT: Read permission for '${clean}' does not silently authorize '${toolName}' (outside the authorized workspace boundary).`,
+            };
+          }
+          const detailed = explainPathSafetyDenialDetailed(clean, {
+            allowDriveRoot: allowDriveRootForArg,
+            workspaceRoot: WORKSPACE,
+            checkSafeRoots: true,
+          });
+          if (detailed?.code === "PATH_ESCAPE_BLOCKED") {
+            return {
+              valid: false,
+              code: detailed.code,
+              targetPath: clean,
+              reason: `ARGUMENT_VIOLATION: ${detailed.message} (outside the authorized workspace boundary).`,
+            };
+          }
+          const canRequestGrant = isReadOnlyNavTool && context?.isLocal !== false;
+          return {
+            valid: false,
+            code: canRequestGrant ? "LOCATION_NOT_AUTHORIZED" : detailed?.code || "LOCATION_NOT_AUTHORIZED",
+            requiresLocationGrant: canRequestGrant,
+            targetPath: clean,
+            reason: canRequestGrant
+              ? `LOCATION_NOT_AUTHORIZED: Location not yet authorized — '${clean}' requires an access grant (outside the authorized workspace boundary).`
+              : `ARGUMENT_VIOLATION: Location not yet authorized — '${clean}' (outside the authorized workspace boundary).`,
+          };
+        }
       }
     }
 
     // 2. URL / Network SSRF Check
+    const BROWSER_URL_TOOLS = new Set([
+      "desktopBrowserOpen",
+      "desktopBrowserNavigate",
+      "desktopBrowserOpenTab",
+      "openWebsite",
+      "browserOpen",
+      "openUrl",
+      "readUrl",
+    ]);
+    const NAMED_SITE_SHORTCUTS: Record<string, string> = {
+      youtube: "https://www.youtube.com",
+      gmail: "https://mail.google.com",
+      chatgpt: "https://chatgpt.com",
+      openai: "https://chat.openai.com",
+      google: "https://www.google.com",
+      github: "https://github.com",
+      wikipedia: "https://www.wikipedia.org",
+      reddit: "https://www.reddit.com",
+      twitter: "https://twitter.com",
+      x: "https://x.com",
+      instagram: "https://www.instagram.com",
+      facebook: "https://www.facebook.com",
+      linkedin: "https://www.linkedin.com",
+      maps: "https://maps.google.com",
+      translate: "https://translate.google.com",
+      drive: "https://drive.google.com",
+      calendar: "https://calendar.google.com",
+      amazon: "https://www.amazon.com",
+      netflix: "https://www.netflix.com",
+      spotify: "https://open.spotify.com",
+      stackoverflow: "https://stackoverflow.com",
+      "stack overflow": "https://stackoverflow.com",
+      huggingface: "https://huggingface.co",
+    };
     const urlKeys = ["url", "targetUrl", "link"];
     for (const k of urlKeys) {
       const val = args[k];
       if (typeof val === "string" && val.trim()) {
-        const check = await isSsrfSafeUrl(val.trim());
+        let candidateUrl = val.trim();
+        if (BROWSER_URL_TOOLS.has(toolName)) {
+          const low = candidateUrl.toLowerCase();
+          if (toolName === "openWebsite" && NAMED_SITE_SHORTCUTS[low]) {
+            candidateUrl = NAMED_SITE_SHORTCUTS[low];
+          } else if (
+            low !== "about:blank" &&
+            !low.includes("://") &&
+            !/^[a-z][a-z0-9+.-]*:/i.test(low)
+          ) {
+            candidateUrl = `https://${candidateUrl}`;
+          }
+        }
+        if (BROWSER_URL_TOOLS.has(toolName) && candidateUrl.toLowerCase() === "about:blank") {
+          continue;
+        }
+        const check = await isSsrfSafeUrl(candidateUrl);
         if (!check.safe) {
+          const isTransientDns = Boolean(check.reason && /\(ENOTFOUND\)|EAI_AGAIN/i.test(check.reason));
           return {
             valid: false,
-            reason: `SSRF_VIOLATION: ${check.reason || "Target URL is restricted."}`,
+            code: isTransientDns ? "NETWORK_DNS_ERROR" : "SSRF_VIOLATION",
+            reason: isTransientDns
+              ? `NETWORK_DNS_ERROR: ${check.reason}`
+              : `SSRF_VIOLATION: ${check.reason || "Target URL is restricted."}`,
           };
         }
       }
@@ -934,21 +1121,27 @@ export class SecurityPolicyEngine {
     }
 
     // ── Pipeline Step 4: Argument Validation ─────────────────────────────
-    const argValidation = await this.validateArguments(toolName, args);
+    const argValidation = await this.validateArguments(toolName, args, context);
     if (!argValidation.valid) {
+      const isNonAttackOperational =
+        argValidation.code === "LOCATION_NOT_AUTHORIZED" ||
+        argValidation.code === "NETWORK_DNS_ERROR";
       securityAuditLogger.logEvent({
-        eventType: "ARGUMENT_VIOLATION",
+        eventType: isNonAttackOperational ? "TOOL_BLOCKED" : "ARGUMENT_VIOLATION",
         actor: { identityId: context.identityId, role: context.role, ipAddress: context.ipAddress, sessionId: context.sessionId },
         target: { toolName },
         decision: "BLOCK",
         reason: argValidation.reason,
-        riskLevel: "HIGH",
+        riskLevel: isNonAttackOperational ? "LOW" : "HIGH",
       });
       return {
         decision: "BLOCK",
         allowed: false,
         risk,
         reason: argValidation.reason,
+        ...(argValidation.code ? { code: argValidation.code } : {}),
+        ...(argValidation.requiresLocationGrant ? { requiresLocationGrant: true } : {}),
+        ...(argValidation.targetPath ? { targetPath: argValidation.targetPath } : {}),
         auditId,
       };
     }

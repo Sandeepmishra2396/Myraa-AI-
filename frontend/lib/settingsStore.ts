@@ -38,6 +38,8 @@ export interface MyraaSettings {
   sensitivity: number;
   /** Master toggle for UI animations. */
   animations: boolean;
+  /** Application Light/Dark UI theme mode. */
+  themeMode?: "light" | "dark";
   /** Multilingual voice engine language preference: "auto" or one of 10 languages. */
   languagePreference: SupportedLanguageSetting;
 }
@@ -49,6 +51,7 @@ export const DEFAULT_SETTINGS: MyraaSettings = {
   micDeviceId: "",
   sensitivity: 60,
   animations: true,
+  themeMode: "light",
   languagePreference: "hindi",
 };
 

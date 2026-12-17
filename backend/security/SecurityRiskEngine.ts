@@ -186,10 +186,23 @@ export class SecurityRiskEngine {
        /^\s*(node|python|python3|py)\s+--version\b/i.test(rawCmd) ||
        /^\s*Set-ExecutionPolicy\s+RemoteSigned\s+-Scope\s+CurrentUser\s+-Force\b/i.test(rawCmd));
 
+    const isWindowsThemeChange =
+      toolName === "changeBackground" &&
+      (["windows", "system", "os"].includes(
+        String(sanitizedArgs.target || sanitizedArgs.scope || "").trim().toLowerCase(),
+      ) ||
+        /\b(windows|system|os)\s+(light|dark|theme|mode)\b/i.test(
+          String(sanitizedArgs.mode || sanitizedArgs.color || ""),
+        ));
+
     if (isSafePackageCommand) {
       toolCat = "state_altering";
       baseScore = 65;
       reasons.push(`Tool 'runShellCommand' with package manager / dev command '${rawCmd.slice(0, 40)}' classified as standard build operation.`);
+    } else if (isWindowsThemeChange) {
+      toolCat = "state_altering";
+      baseScore = 70;
+      reasons.push("Changing Windows OS Light/Dark system theme alters host OS registry settings and requires explicit confirmation.");
     } else if (CRITICAL_TOOLS.has(toolName)) {
       toolCat = "critical_system";
       baseScore = 90;

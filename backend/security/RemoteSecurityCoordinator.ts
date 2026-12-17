@@ -94,149 +94,18 @@ export class RemoteSecurityCoordinator {
       return { authenticated: false, error: e.message };
     }
 
-    // ── Case A: Short-Lived Access Token (myraa_at_...) ────────────────────────
-    if (token.startsWith("myraa_at_")) {
-      let validation = identityAuthManager.validateAccessToken(token, ipAddress);
-      let storedDevice: PairedDevice | undefined;
-
-      // Check stateless claims when session wasn't found in memory OR when ephemeral
-      // container storage (remote_devices.json) may have been wiped across restart.
-      if (!validation.valid && validation.error?.startsWith("SESSION_NOT_FOUND")) {
-        const recovered = await this._recoverDeviceFromStatelessToken(token, ipAddress, userAgent);
-        if (recovered.error) {
-          return { authenticated: false, error: recovered.error };
-        }
-        if (recovered.device && recovered.statelessPayload) {
-          storedDevice = recovered.device;
-          try {
-            const restoredSession = identityAuthManager.restoreSessionFromVerifiedClaims(
-              {
-                ...recovered.statelessPayload,
-                role: this._mapDeviceRoleToIdentityRole(storedDevice.role),
-              },
-              ipAddress,
-              userAgent,
-            );
-            validation = { valid: true, session: restoredSession };
-          } catch (restoreErr: any) {
-            return {
-              authenticated: false,
-              error: restoreErr?.message || "SESSION_REVOKED",
-            };
-          }
-        }
-      }
-
-      if (!validation.valid || !validation.session) {
-        this._recordAnomalyEvent(ipAddress, "INVALID_ACCESS_TOKEN", validation.error);
-        return { authenticated: false, error: validation.error || "INVALID_ACCESS_TOKEN" };
-      }
-
-      const session = validation.session;
-      let device = storedDevice ?? (await remoteStore.getDevice(session.deviceId));
-      if (!device) {
-        const recovered = await this._recoverDeviceFromStatelessToken(token, ipAddress, userAgent);
-        if (recovered.error) {
-          identityAuthManager.revokeSession(session.sessionId, recovered.error);
-          return { authenticated: false, error: recovered.error };
-        }
-        device = recovered.device;
-      }
-
-      if (!device || device.revoked) {
-        // Device was revoked; invalidate session in IdentityAuthManager
-        identityAuthManager.revokeSession(session.sessionId, "Associated device has been revoked.");
-        return { authenticated: false, error: "DEVICE_REVOKED: This device registration has been revoked." };
-      }
-
-      // Update device last seen
-      device.lastSeenAt = new Date().toISOString();
-      device.lastIp = ipAddress;
-      device.userAgent = userAgent;
-      await remoteStore.saveDevice(device);
-
-      securityAuditLogger.logEvent({
-        eventType: "AUTH_SUCCESS",
-        actor: {
-          identityId: session.identityId,
-          role: session.role,
-          ipAddress,
-          sessionId: session.sessionId,
-          deviceId: session.deviceId,
-        },
-        decision: "ALLOW",
-        reason: "Remote device authenticated via access token.",
-        riskLevel: "LOW",
-      });
-
-      return { authenticated: true, device, session };
-    }
-
-    // ── Case B: Paired Device Token (sora_dev_...) ────────────────────────────
-    if (token.startsWith("sora_dev_")) {
-      const device = await remoteSessionManager.authenticateToken(token, ipAddress, userAgent);
-      if (!device) {
-        this._recordAnomalyEvent(ipAddress, "INVALID_DEVICE_TOKEN", "Paired token verification failed.");
-        return { authenticated: false, error: "UNAUTHORIZED: Device token invalid or revoked." };
-      }
-
-      // Verify or establish associated IdentityAuthManager session
-      const role = this._mapDeviceRoleToIdentityRole(device.role);
-      const sessionResult = identityAuthManager.createSession({
-        deviceId: device.id,
-        identityId: `device:${device.id}`,
-        role,
-        ipAddress,
-        userAgent,
-      });
-
-      return { authenticated: true, device, session: sessionResult.session };
-    }
-
-    // ── Case C: Standalone Mobile Device Session (mob_standalone_... / mob_...) ────────
-    if (token.startsWith("mob_standalone_") || token.startsWith("myraa_standalone_") || token.startsWith("mob_")) {
-      const deviceId = token;
-      let device = await remoteStore.getDevice(deviceId);
-      if (device?.revoked) {
-        return {
-          authenticated: false,
-          error: "DEVICE_REVOKED: This standalone mobile device registration has been revoked.",
-        };
-      }
-      if (!device) {
-        device = {
-          id: deviceId,
-          name: userAgent?.includes("Android") ? "Android Standalone Mobile" : "MYRAA Standalone Mobile",
-          deviceType: "mobile",
-          role: "standard",
-          roleExplicit: true,
-          tokenHash: "",
-          pairedAt: new Date().toISOString(),
-          lastSeenAt: new Date().toISOString(),
-          lastIp: ipAddress,
-          userAgent,
-          revoked: false,
-        };
-        await remoteStore.saveDevice(device);
-      } else {
-        device.lastSeenAt = new Date().toISOString();
-        device.lastIp = ipAddress;
-        device.userAgent = userAgent;
-        await remoteStore.saveDevice(device);
-      }
-
-      const sessionResult = identityAuthManager.createSession({
-        deviceId: device.id,
-        identityId: `standalone:${device.id}`,
-        role: "standard",
-        ipAddress,
-        userAgent,
-      });
-
-      return { authenticated: true, device, session: sessionResult.session };
-    }
-
-    return { authenticated: false, error: "UNSUPPORTED_TOKEN_TYPE: Token format unrecognized." };
+    // Remote device pairing and standalone mobile companion authentication have been retired
+    // in desktop-only mode. Fail closed on all sora_dev_*, mob_standalone_*, myraa_standalone_*,
+    // mob_*, and remote paired device tokens, and never auto-enroll synthetic devices.
+    this._recordAnomalyEvent(
+      ipAddress,
+      "REMOTE_AUTH_RETIRED",
+      `Blocked remote credential authentication attempt (ua=${userAgent}).`,
+    );
+    return {
+      authenticated: false,
+      error: "REMOTE_FEATURE_RETIRED: Remote device and mobile companion authentication has been retired in desktop-only mode.",
+    };
   }
 
   // ---------------------------------------------------------------------------

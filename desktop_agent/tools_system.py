@@ -12,7 +12,7 @@ from __future__ import annotations
 import platform
 from typing import Any, Dict
 
-from .registry import register
+from .registry import ToolError, register
 
 
 def _bytes_human(n: float) -> str:
@@ -171,4 +171,98 @@ def temperature_info(args: Dict[str, Any]) -> Dict[str, Any]:
     return {"result": f"Temperatures: {summary}.", "temperatures": temps}
 
 
-__all__ = ["system_info", "gpu_info", "temperature_info"]
+_WIN_PERSONALIZE_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+
+def _read_windows_theme_state(winreg_mod: Any) -> Dict[str, int]:
+    with winreg_mod.OpenKey(winreg_mod.HKEY_CURRENT_USER, _WIN_PERSONALIZE_SUBKEY, 0, winreg_mod.KEY_READ) as key:
+        try:
+            apps_val, _ = winreg_mod.QueryValueEx(key, "AppsUseLightTheme")
+        except FileNotFoundError:
+            apps_val = 1
+        try:
+            sys_val, _ = winreg_mod.QueryValueEx(key, "SystemUsesLightTheme")
+        except FileNotFoundError:
+            sys_val = 1
+    return {
+        "appsUseLightTheme": int(apps_val),
+        "systemUsesLightTheme": int(sys_val),
+    }
+
+
+def _broadcast_windows_theme_change() -> None:
+    try:
+        import ctypes
+
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x001A
+        SMTO_ABORTIFHUNG = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            "ImmersiveColorSet",
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        )
+    except Exception:
+        pass
+
+
+def set_windows_theme(mode: str) -> Dict[str, Any]:
+    """Safely read or update Windows 10/11 Light/Dark theme via HKCU Personalize registry and verify state."""
+    if platform.system() != "Windows":
+        raise ToolError("UNSUPPORTED_OS: Windows OS Light/Dark theme control is only supported on Windows.")
+
+    norm = str(mode or "").strip().lower()
+    if norm not in {"light", "dark", "toggle", "status"}:
+        raise ToolError(f"Unsupported Windows theme mode '{mode}'. Supported modes: light, dark, toggle, status.")
+
+    import winreg  # type: ignore
+
+    current = _read_windows_theme_state(winreg)
+    if norm == "status":
+        cur_mode = "light" if current["appsUseLightTheme"] == 1 else "dark"
+        return {
+            "ok": True,
+            "verified": True,
+            "target": "windows",
+            "mode": cur_mode,
+            "appsUseLightTheme": current["appsUseLightTheme"],
+            "systemUsesLightTheme": current["systemUsesLightTheme"],
+            "result": f"Windows system theme is currently {cur_mode}.",
+        }
+
+    if norm == "toggle":
+        target_mode = "dark" if current["appsUseLightTheme"] == 1 else "light"
+    else:
+        target_mode = norm
+
+    target_dword = 1 if target_mode == "light" else 0
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _WIN_PERSONALIZE_SUBKEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, target_dword)
+        winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, target_dword)
+
+    _broadcast_windows_theme_change()
+    verified_state = _read_windows_theme_state(winreg)
+    if (
+        verified_state["appsUseLightTheme"] != target_dword
+        or verified_state["systemUsesLightTheme"] != target_dword
+    ):
+        raise ToolError(
+            "WINDOWS_THEME_VERIFY_FAILED: Registry values did not match requested Windows theme after update."
+        )
+
+    return {
+        "ok": True,
+        "verified": True,
+        "target": "windows",
+        "mode": target_mode,
+        "appsUseLightTheme": verified_state["appsUseLightTheme"],
+        "systemUsesLightTheme": verified_state["systemUsesLightTheme"],
+        "result": f"Windows OS theme switched to {target_mode} mode and verified.",
+    }
+
+
+__all__ = ["system_info", "gpu_info", "temperature_info", "set_windows_theme"]

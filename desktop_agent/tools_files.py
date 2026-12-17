@@ -14,14 +14,99 @@ Safety model:
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import platform
 import re
 import subprocess
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .registry import ToolError, register
+
+_UNLOCKED_DESKTOP_CTX = threading.local()
+_AUTHORIZED_LOCATIONS_CTX = threading.local()
+
+
+@contextmanager
+def bind_unlocked_desktop_context(unlocked: bool):
+    prev = getattr(_UNLOCKED_DESKTOP_CTX, "unlocked", False)
+    _UNLOCKED_DESKTOP_CTX.unlocked = bool(unlocked)
+    try:
+        yield
+    finally:
+        _UNLOCKED_DESKTOP_CTX.unlocked = prev
+
+
+def is_unlocked_desktop_context() -> bool:
+    return bool(getattr(_UNLOCKED_DESKTOP_CTX, "unlocked", False))
+
+
+@contextmanager
+def bind_authorized_locations_context(locations: Optional[List[Dict[str, Any]]]):
+    prev = getattr(_AUTHORIZED_LOCATIONS_CTX, "locations", None)
+    _AUTHORIZED_LOCATIONS_CTX.locations = list(locations) if locations else None
+    try:
+        yield
+    finally:
+        _AUTHORIZED_LOCATIONS_CTX.locations = prev
+
+
+def _load_location_grants() -> List[Dict[str, Any]]:
+    ctx_locs = getattr(_AUTHORIZED_LOCATIONS_CTX, "locations", None)
+    if isinstance(ctx_locs, list):
+        return ctx_locs
+
+    data_dir = os.environ.get("MYRAA_DATA_DIR") or os.environ.get("SORA_DATA_DIR") or "data"
+    grants_path = Path(data_dir) / "location_grants.json"
+    if not os.path.exists(str(grants_path)):
+        return []
+    try:
+        with open(str(grants_path), "r", encoding="utf-8") as gf:
+            parsed = json.load(gf)
+        if isinstance(parsed, dict) and isinstance(parsed.get("grants"), list):
+            return parsed["grants"]
+    except Exception:
+        return []
+    return []
+
+
+def _is_same_or_descendant(candidate: Path, root: Path) -> bool:
+    try:
+        c_str = os.path.normcase(os.path.abspath(str(candidate))).rstrip("\\/")
+        r_str = os.path.normcase(os.path.abspath(str(root))).rstrip("\\/")
+        if platform.system() == "Windows":
+            if re.match(r"^[a-zA-Z]:$", c_str):
+                c_str += "\\"
+            if re.match(r"^[a-zA-Z]:$", r_str):
+                r_str += "\\"
+        return Path(c_str) == Path(r_str) or Path(c_str).is_relative_to(Path(r_str))
+    except Exception:
+        return False
+
+
+def _is_authorized_by_location_grant(p_abs: Path, p_real: Path, *, operation: str = "read") -> bool:
+    if operation != "read":
+        return False
+    for g in _load_location_grants():
+        if not isinstance(g, dict):
+            continue
+        if g.get("access", "read") != "read":
+            continue
+        raw_g = str(g.get("canonicalPath") or g.get("path") or "").strip()
+        if not raw_g:
+            continue
+        g_type = str(g.get("type") or "folder").lower()
+        g_real = _resolve_deepest_real_path(Path(os.path.abspath(raw_g)))
+        if g_type == "file":
+            if os.path.normcase(str(p_abs)) == os.path.normcase(str(g_real)) and os.path.normcase(str(p_real)) == os.path.normcase(str(g_real)):
+                return True
+        else:
+            if _is_same_or_descendant(p_abs, g_real) and _is_same_or_descendant(p_real, g_real):
+                return True
+    return False
 
 IGNORED_SEARCH_DIRS = {
     ".git",
@@ -145,6 +230,138 @@ FOLDER_ALIASES: Dict[str, Path] = {
 }
 
 
+def _normalize_drive_phrase(raw: str) -> Optional[str]:
+    """Normalize phrases like 'd drive', 'drive d', 'd drive/QYROX', 'local disk (c:)', 'C:' -> 'D:\\...'."""
+    s = raw.strip()
+    m_bare = re.match(r"^([a-zA-Z]):[\\/]*$", s)
+    if m_bare:
+        return f"{m_bare.group(1).upper()}:\\"
+
+    m_root = re.match(
+        r"^(?:root\s+of\s+)?(?:local\s+disk\s*\(?\s*([a-zA-Z]):?\s*\)?|drive\s+([a-zA-Z])|([a-zA-Z]):?\s*(?:drive|:\s*)(?:\s+root)?)$",
+        s,
+        re.I,
+    )
+    if m_root:
+        letter = (m_root.group(1) or m_root.group(2) or m_root.group(3)).upper()
+        return f"{letter}:\\"
+
+    m_sub = re.match(
+        r"^(?:drive\s+([a-zA-Z])|([a-zA-Z])\s*drive)[\\/]+(.+)$",
+        s,
+        re.I,
+    )
+    if m_sub:
+        letter = (m_sub.group(1) or m_sub.group(2)).upper()
+        sub = m_sub.group(3).lstrip("\\/")
+        return f"{letter}:\\{sub}"
+
+    return None
+
+
+def _get_existing_windows_drives() -> List[Path]:
+    if platform.system() != "Windows":
+        return []
+    drives: List[Path] = []
+    for code in range(ord("C"), ord("Z") + 1):
+        drv = Path(f"{chr(code)}:\\")
+        try:
+            if drv.exists():
+                drives.append(drv)
+        except Exception:
+            continue
+    return drives
+
+
+_SYSTEM_TOP_DIRS = {
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "system volume information",
+    "$recycle.bin",
+    "recovery",
+    "perflogs",
+    "msocache",
+}
+
+
+def _norm_token(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", name.lower())
+
+
+def _fuzzy_walk_existing(target_path: Path, *, want_dir: bool) -> Path:
+    """Resolve existing segments case-insensitively / fuzzily from anchor without dereferencing symlinks."""
+    try:
+        abs_target = Path(os.path.abspath(str(target_path)))
+    except Exception:
+        abs_target = target_path
+    if os.path.lexists(str(abs_target)):
+        return abs_target
+
+    parts = abs_target.parts
+    if not parts:
+        return abs_target
+
+    cur = Path(parts[0])
+    if not cur.exists():
+        return abs_target
+
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        direct = cur / part
+        if os.path.lexists(str(direct)):
+            cur = direct
+            continue
+        if not cur.is_dir():
+            return abs_target
+
+        part_lower = part.lower()
+        part_norm = _norm_token(part)
+        matched: Optional[Path] = None
+        try:
+            entries = list(cur.iterdir())
+        except Exception:
+            return abs_target
+
+        # 1. Exact case-insensitive match
+        for entry in entries:
+            if is_last and want_dir and not entry.is_dir():
+                continue
+            if is_last and not want_dir and not entry.is_file():
+                continue
+            if entry.name.lower() == part_lower:
+                matched = entry
+                break
+
+        # 2. Stem or normalized fuzzy match
+        if matched is None:
+            for entry in entries:
+                if is_last and want_dir and not entry.is_dir():
+                    continue
+                if is_last and not want_dir and not entry.is_file():
+                    continue
+                e_norm = _norm_token(entry.name)
+                stem_norm = _norm_token(entry.stem) if not want_dir and is_last else ""
+                if (
+                    part_norm
+                    and (
+                        part_norm == e_norm
+                        or (stem_norm and part_norm == stem_norm)
+                        or (len(part_norm) >= 3 and (part_norm in e_norm or e_norm in part_norm))
+                    )
+                ):
+                    matched = entry
+                    break
+
+        if matched is None:
+            # Remaining suffix doesn't exist yet (e.g., new file to be created inside matched parent)
+            return Path(os.path.abspath(str(cur / Path(*parts[idx:]))))
+        cur = matched
+
+    return Path(os.path.abspath(str(cur)))
+
+
 def _resolve_folder(name_or_path: Optional[str]) -> Path:
     if not name_or_path:
         raise ToolError("Parameter 'path' or 'name' is required.")
@@ -156,6 +373,10 @@ def _resolve_folder(name_or_path: Optional[str]) -> Path:
     if key in FOLDER_ALIASES:
         return FOLDER_ALIASES[key]
 
+    normalized_drive = _normalize_drive_phrase(raw)
+    if normalized_drive:
+        raw = normalized_drive
+
     expanded = os.path.expandvars(os.path.expanduser(raw))
     p = Path(expanded)
 
@@ -163,23 +384,7 @@ def _resolve_folder(name_or_path: Optional[str]) -> Path:
     if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":"):
         if len(raw) == 2 and raw[1] == ":":
             p = Path(f"{raw}\\")
-        resolved = p.resolve()
-        if resolved.exists():
-            return resolved
-        # If absolute path doesn't exist directly, check parent directory for fuzzy-matching folder
-        # e.g. "D:\coding game" -> check D:\ for folders matching "coding game" -> "D:\Daily New Coding Game"
-        target_norm = resolved.name.lower().replace(" ", "").replace("_", "").replace("-", "")
-        parent = resolved.parent
-        try:
-            if parent.exists():
-                for entry in parent.iterdir():
-                    if entry.is_dir():
-                        e_norm = entry.name.lower().replace(" ", "").replace("_", "").replace("-", "")
-                        if target_norm in e_norm or e_norm in target_norm:
-                            return entry.resolve()
-        except Exception:
-            pass
-        return resolved
+        return _fuzzy_walk_existing(p, want_dir=True)
 
     # 2. Check current working directory
     cwd_candidate = (Path(os.getcwd()) / p).resolve()
@@ -192,20 +397,61 @@ def _resolve_folder(name_or_path: Optional[str]) -> Path:
         if candidate.exists():
             return candidate
 
-    # 4. Search across approved safe roots only
+    # 4. Search across approved safe roots (and user drives when unlocked)
     target_name = p.name.lower()
-    target_norm = target_name.replace(" ", "").replace("_", "").replace("-", "")
-    for s_root in get_safe_roots():
+    target_norm = _norm_token(p.name)
+
+    search_roots = list(get_safe_roots())
+    if is_unlocked_desktop_context():
+        for extra_user in (HOME, HOME / "Pictures", HOME / "Videos", HOME / "Music"):
+            if extra_user.exists() and extra_user not in search_roots:
+                search_roots.append(extra_user)
+        for drv in _get_existing_windows_drives():
+            if drv not in search_roots:
+                search_roots.append(drv)
+
+    for s_root in search_roots:
         try:
-            if s_root.exists():
-                for entry in s_root.iterdir():
-                    if entry.is_dir():
-                        e_lower = entry.name.lower()
-                        e_norm = e_lower.replace(" ", "").replace("_", "").replace("-", "")
-                        if e_lower == target_name or target_norm in e_norm or e_norm in target_norm:
-                            return entry.resolve()
+            if not s_root.exists():
+                continue
+            direct = (s_root / p).resolve()
+            if direct.exists() and direct.is_dir():
+                return direct
+            for entry in s_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                if entry.name.lower() in _SYSTEM_TOP_DIRS:
+                    continue
+                e_lower = entry.name.lower()
+                e_norm = _norm_token(entry.name)
+                if e_lower == target_name or (target_norm and (target_norm in e_norm or e_norm in target_norm)):
+                    return entry.resolve()
         except Exception:
             pass
+
+    # Shallow level-2 scan on non-system drives when unlocked
+    if is_unlocked_desktop_context():
+        sys_drive = os.environ.get("SystemDrive", "C:").lower()
+        scanned_dirs = 0
+        for drv in _get_existing_windows_drives():
+            if str(drv.drive).lower() == sys_drive:
+                continue
+            try:
+                for top in drv.iterdir():
+                    if not top.is_dir() or top.name.lower() in _SYSTEM_TOP_DIRS or top.name in IGNORED_SEARCH_DIRS or top.name.startswith("."):
+                        continue
+                    scanned_dirs += 1
+                    if scanned_dirs > 250:
+                        break
+                    for sub in top.iterdir():
+                        if not sub.is_dir() or sub.name in IGNORED_SEARCH_DIRS or sub.name.startswith("."):
+                            continue
+                        e_lower = sub.name.lower()
+                        e_norm = _norm_token(sub.name)
+                        if e_lower == target_name or (target_norm and (target_norm == e_norm or (len(target_norm) >= 4 and (target_norm in e_norm or e_norm in target_norm)))):
+                            return sub.resolve()
+            except Exception:
+                pass
 
     return cwd_candidate
 
@@ -217,20 +463,20 @@ def _resolve_file(path_or_name: Optional[str], *, must_exist: bool = False) -> P
     if raw.startswith(("\\\\", "//")):
         raise ToolError("Access denied: UNC and network paths are not permitted.")
 
+    normalized_drive = _normalize_drive_phrase(raw)
+    if normalized_drive:
+        raw = normalized_drive
+
     expanded = os.path.expandvars(os.path.expanduser(raw))
     p = Path(expanded)
 
     # 1. Absolute path or drive path
     if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":"):
-        resolved = p.resolve()
+        if len(raw) == 2 and raw[1] == ":":
+            p = Path(f"{raw}\\")
+        resolved = _fuzzy_walk_existing(p, want_dir=False)
         if resolved.exists():
             return resolved
-        # If parent folder doesn't exist, try resolving parent folder via fuzzy matching
-        if not resolved.parent.exists():
-            resolved_parent = _resolve_folder(str(resolved.parent))
-            candidate = (resolved_parent / resolved.name).resolve()
-            if candidate.exists() or not must_exist:
-                return candidate
         if must_exist and not resolved.exists():
             raise ToolError(f"File does not exist: {resolved}")
         return resolved
@@ -246,24 +492,82 @@ def _resolve_file(path_or_name: Optional[str], *, must_exist: bool = False) -> P
         if candidate.exists():
             return candidate
 
-    # 4. Search for matching file within approved safe roots only
+    # 4. Search for matching file within safe roots (and unlocked user drives)
     if must_exist:
         fname_lower = p.name.lower()
-        for s_dir in get_safe_roots():
+        fname_norm = _norm_token(p.name)
+        stem_norm = _norm_token(p.stem)
+        search_dirs = list(get_safe_roots())
+        if is_unlocked_desktop_context():
+            for extra_user in (HOME, HOME / "Pictures", HOME / "Videos", HOME / "Music"):
+                if extra_user.exists() and extra_user not in search_dirs:
+                    search_dirs.append(extra_user)
+            for drv in _get_existing_windows_drives():
+                if drv not in search_dirs:
+                    search_dirs.append(drv)
+
+        for s_dir in search_dirs:
             try:
-                if s_dir.exists():
-                    for entry in s_dir.iterdir():
-                        if entry.is_file() and entry.name.lower() == fname_lower:
+                if not s_dir.exists():
+                    continue
+                direct = (s_dir / p).resolve()
+                if direct.exists() and direct.is_file():
+                    return direct
+                for entry in s_dir.iterdir():
+                    if entry.is_file():
+                        if entry.name.lower() == fname_lower or (stem_norm and _norm_token(entry.stem) == stem_norm) or (fname_norm and _norm_token(entry.name) == fname_norm):
                             return entry.resolve()
             except Exception:
                 pass
+
+        # Shallow level-2 scan on non-system drives when unlocked
+        if is_unlocked_desktop_context():
+            sys_drive = os.environ.get("SystemDrive", "C:").lower()
+            scanned_dirs = 0
+            for drv in _get_existing_windows_drives():
+                if str(drv.drive).lower() == sys_drive:
+                    continue
+                try:
+                    for top in drv.iterdir():
+                        if not top.is_dir() or top.name.lower() in _SYSTEM_TOP_DIRS or top.name in IGNORED_SEARCH_DIRS or top.name.startswith("."):
+                            continue
+                        scanned_dirs += 1
+                        if scanned_dirs > 250:
+                            break
+                        for sub in top.iterdir():
+                            if sub.is_file():
+                                if sub.name.lower() == fname_lower or (stem_norm and _norm_token(sub.stem) == stem_norm):
+                                    return sub.resolve()
+                except Exception:
+                    pass
+
         raise ToolError(f"File does not exist: {cwd_candidate}")
 
     return cwd_candidate
 
 
-def _ensure_safe(p: Path) -> None:
+def _resolve_deepest_real_path(p: Path) -> Path:
+    """Resolve symlinks/junctions/reparse points on the deepest existing ancestor."""
+    cur = Path(os.path.abspath(str(p)))
+    suffix: List[str] = []
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        suffix.append(cur.name)
+        cur = parent
+    try:
+        real_base = Path(os.path.realpath(str(cur)))
+    except Exception:
+        real_base = cur
+    for part in reversed(suffix):
+        real_base = real_base / part
+    return real_base
+
+
+def _ensure_safe(p: Path, *, allow_drive_root: bool = False, operation: str = "read") -> None:
     raw_str = str(p).strip()
+    unlocked_desktop = is_unlocked_desktop_context()
     # 1. Block UNC and network paths
     if raw_str.startswith(("\\\\", "//")):
         raise ToolError("Access denied: UNC and network paths are not permitted.")
@@ -271,22 +575,33 @@ def _ensure_safe(p: Path) -> None:
     # 2. Block directory traversal sequences in path components
     for part in p.parts:
         if part in ("..", "..."):
-            raise ToolError("Access denied: Directory traversal (..) detected in path.")
+            raise ToolError("Access denied: Directory traversal (..) or junction escape blocked.")
 
+    # Normalize bare Windows drive root before resolve() so "C:" never resolves to C-drive CWD
+    if platform.system() == "Windows" and re.match(r"^[a-zA-Z]:[\\/]*$", raw_str):
+        drv = raw_str[:2].upper()
+        if not (unlocked_desktop and allow_drive_root):
+            raise ToolError(f"Access denied: Direct drive root access to '{drv}' is not permitted.")
+        return
+
+    p_abs = Path(os.path.abspath(str(p)))
     try:
         p_resolved = p.resolve(strict=False)
     except Exception:
         p_resolved = p.absolute()
 
-    # 3. Block direct Windows drive root access (e.g. C:\ or D:\)
+    p_real = _resolve_deepest_real_path(p_abs)
+
+    # 3. Block direct Windows drive root access (e.g. C:\ or D:\) unless explicitly allowed for unlocked browse/open
     if platform.system() == "Windows":
-        drv = p_resolved.drive
-        if drv and str(p_resolved).rstrip("/\\").lower() == drv.lower():
-            raise ToolError(f"Access denied: Direct drive root access to '{drv}' is not permitted.")
+        for cand in (p_abs, p_resolved, p_real):
+            drv = cand.drive
+            if drv and str(cand).rstrip("/\\").lower() == drv.lower():
+                if not (unlocked_desktop and allow_drive_root):
+                    raise ToolError(f"Access denied: Direct drive root access to '{drv}' is not permitted.")
+                return
 
-    p_lower = str(p_resolved).lower()
-
-    # 4. Block protected system folders
+    # 4. Block protected system folders (checked on logical, resolved, and canonical real paths)
     critical_blocked = [
         os.environ.get("SystemRoot", "c:\\windows").lower(),
         os.path.join(os.environ.get("SystemRoot", "c:\\windows"), "system32").lower(),
@@ -297,12 +612,14 @@ def _ensure_safe(p: Path) -> None:
         "system volume information",
         "$recycle.bin",
     ]
-    for cb in critical_blocked:
-        if p_lower == cb or p_lower.startswith(cb + os.sep) or (os.sep + cb + os.sep) in (os.sep + p_lower + os.sep):
-            raise ToolError(f"Access denied: Path '{p}' is inside a protected Windows system folder.")
+    for cand in (p_abs, p_resolved, p_real):
+        p_lower = str(cand).lower()
+        for cb in critical_blocked:
+            if p_lower == cb or p_lower.startswith(cb + os.sep) or (os.sep + cb + os.sep) in (os.sep + p_lower + os.sep):
+                raise ToolError(f"Access denied — Protected system location: Path '{p}' is inside a protected Windows system folder.")
 
     # 5. Block protected credentials, secrets, and private keys
-    import re
+    import re as _re
     blocked_patterns = [
         r"[\\/]\.ssh($|[\\/])",
         r"[\\/]id_rsa($|\.)",
@@ -323,32 +640,55 @@ def _ensure_safe(p: Path) -> None:
         r"[\\/]sam$",
         r"[\\/]ntds\.dit$",
     ]
-    for pat in blocked_patterns:
-        if re.search(pat, p_lower):
-            raise ToolError(f"Access denied: Path '{p}' matches a protected secret or credential pattern.")
+    for cand in (p_abs, p_resolved, p_real):
+        p_lower = str(cand).lower()
+        for pat in blocked_patterns:
+            if _re.search(pat, p_lower):
+                raise ToolError(f"Protected secret path: Path '{p}' matches a protected secret or credential pattern.")
 
-    # 6. Check containment within approved safe roots
+    # 6. Check containment within approved safe roots or explicit location grants
+    if unlocked_desktop:
+        return
+
     safe_roots = get_safe_roots()
+    logical_in_safe_or_grant = False
     is_safe = False
     for root in safe_roots:
         try:
             r_resolved = root.resolve()
-            if p_resolved == r_resolved:
-                is_safe = True
-                break
-            if hasattr(p_resolved, "is_relative_to") and p_resolved.is_relative_to(r_resolved):
-                is_safe = True
-                break
-            r_str = str(r_resolved).rstrip(os.sep)
-            if p_lower.startswith(r_str.lower() + os.sep):
-                is_safe = True
-                break
+            if _is_same_or_descendant(p_abs, r_resolved):
+                logical_in_safe_or_grant = True
+                if _is_same_or_descendant(p_real, r_resolved):
+                    is_safe = True
+                    break
         except Exception:
             continue
 
     if not is_safe:
+        if _is_authorized_by_location_grant(p_abs, p_real, operation=operation):
+            is_safe = True
+        elif operation == "read":
+            for g in _load_location_grants():
+                if not isinstance(g, dict):
+                    continue
+                raw_g = str(g.get("canonicalPath") or g.get("path") or "").strip()
+                if raw_g:
+                    g_real = _resolve_deepest_real_path(Path(os.path.abspath(raw_g)))
+                    if _is_same_or_descendant(p_abs, g_real):
+                        logical_in_safe_or_grant = True
+                        break
+
+    if not is_safe:
+        if logical_in_safe_or_grant:
+            raise ToolError(
+                f"Path traversal or junction escape blocked: '{p}' resolves outside authorized location."
+            )
+        if operation != "read" and _is_authorized_by_location_grant(p_abs, p_real, operation="read"):
+            raise ToolError(
+                f"READ_ONLY_GRANT: Read access grant for '{p}' does not silently authorize modification or deletion (outside MYRAA's authorized workspace roots)."
+            )
         raise ToolError(
-            f"Access denied: Path '{p}' is outside MYRAA's authorized workspace roots."
+            f"Location not yet authorized: Path '{p}' requires an access grant (outside MYRAA's authorized workspace roots)."
         )
 
 
@@ -362,35 +702,38 @@ def modify_file(args: Dict[str, Any]) -> Dict[str, Any]:
     if not path:
         raise ToolError("Parameter 'path' is required.")
     p = _resolve_file(path)
-    _ensure_safe(p)
+    _ensure_safe(p, operation="write")
 
     mode = (args.get("mode") or "overwrite").strip().lower()
     content = args.get("content")
 
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(str(content or ""), encoding="utf-8")
-        return {"result": f"Created and wrote file: {p}", "path": str(p)}
+    try:
+        if not p.exists():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(content or ""), encoding="utf-8")
+            return {"result": f"Created and wrote file: {p}", "path": str(p)}
 
-    if mode == "append":
-        existing = p.read_text(encoding="utf-8", errors="replace")
-        new_text = existing + ("\n" if not existing.endswith("\n") else "") + str(content or "")
-        p.write_text(new_text, encoding="utf-8")
-        return {"result": f"Appended content to {p.name}.", "path": str(p)}
-    elif mode == "replace":
-        target = str(args.get("target") or "")
-        replacement = str(args.get("replacement") or content or "")
-        if not target:
-            raise ToolError("Parameter 'target' is required when mode is 'replace'.")
-        existing = p.read_text(encoding="utf-8", errors="replace")
-        if target not in existing:
-            raise ToolError(f"Target text '{target[:50]}' not found in {p.name}.")
-        new_text = existing.replace(target, replacement)
-        p.write_text(new_text, encoding="utf-8")
-        return {"result": f"Replaced target text in {p.name}.", "path": str(p)}
-    else:  # overwrite
-        p.write_text(str(content or ""), encoding="utf-8")
-        return {"result": f"Updated {p.name} with new content.", "path": str(p)}
+        if mode == "append":
+            existing = p.read_text(encoding="utf-8", errors="replace")
+            new_text = existing + ("\n" if not existing.endswith("\n") else "") + str(content or "")
+            p.write_text(new_text, encoding="utf-8")
+            return {"result": f"Appended content to {p.name}.", "path": str(p)}
+        elif mode == "replace":
+            target = str(args.get("target") or "")
+            replacement = str(args.get("replacement") or content or "")
+            if not target:
+                raise ToolError("Parameter 'target' is required when mode is 'replace'.")
+            existing = p.read_text(encoding="utf-8", errors="replace")
+            if target not in existing:
+                raise ToolError(f"Target text '{target[:50]}' not found in {p.name}.")
+            new_text = existing.replace(target, replacement)
+            p.write_text(new_text, encoding="utf-8")
+            return {"result": f"Replaced target text in {p.name}.", "path": str(p)}
+        else:  # overwrite
+            p.write_text(str(content or ""), encoding="utf-8")
+            return {"result": f"Updated {p.name} with new content.", "path": str(p)}
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: '{p}' cannot be modified ({e}).") from e
 
 
 @register("createFile")
@@ -399,14 +742,17 @@ def create_file(args: Dict[str, Any]) -> Dict[str, Any]:
     content = args.get("content", "")
     overwrite = bool(args.get("overwrite", False))
     p = _resolve_file(path)
-    _ensure_safe(p)
+    _ensure_safe(p, operation="write")
 
     if p.exists() and not overwrite:
         raise ToolError(
             f"File already exists: {p}. Pass overwrite=true to replace it."
         )
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(str(content), encoding="utf-8")
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(content), encoding="utf-8")
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot create '{p}' ({e}).") from e
     return {"result": f"Created file: {p}", "path": str(p)}
 
 
@@ -445,7 +791,7 @@ def read_file(args: Dict[str, Any]) -> Dict[str, Any]:
         raise ToolError("Parameter 'endLine' must be >= 'startLine'.")
 
     p = _resolve_file(path, must_exist=True)
-    _ensure_safe(p)
+    _ensure_safe(p, operation="read")
     if not p.is_file():
         raise ToolError(f"Path is not a regular file: {p}")
 
@@ -458,6 +804,8 @@ def read_file(args: Dict[str, Any]) -> Dict[str, Any]:
             sample = bf.read(4096)
             if b"\x00" in sample:
                 return {"result": f"(Binary file, {file_size} bytes): {p}", "path": str(p), "isBinary": True}
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot read '{p}' ({e}).") from e
     except Exception as e:
         raise ToolError(f"Could not read file '{p}': {e}") from e
 
@@ -474,42 +822,45 @@ def read_file(args: Dict[str, Any]) -> Dict[str, Any]:
     scan_capped = False
     actual_end = eff_start - 1
 
-    with p.open("r", encoding="utf-8", errors="replace") as f:
-        for idx, line in enumerate(f, start=1):
-            total_lines = idx
-            bytes_scanned += len(line.encode("utf-8", errors="replace"))
-            stripped_line = line.rstrip("\r\n")
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f, start=1):
+                total_lines = idx
+                bytes_scanned += len(line.encode("utf-8", errors="replace"))
+                stripped_line = line.rstrip("\r\n")
 
-            if idx >= eff_start and (end_line is None or idx <= end_line):
-                numbered_line = f"{idx}: {stripped_line}"
-                # Enforce bounded character budget while streaming
-                if (raw_len + len(stripped_line) + 1) <= max_chars and (num_len + len(numbered_line) + 1) <= max_chars + 4096:
-                    selected_raw.append(stripped_line)
-                    selected_numbered.append(numbered_line)
-                    raw_len += len(stripped_line) + 1
-                    num_len += len(numbered_line) + 1
-                    actual_end = idx
-                else:
-                    truncated = True
-                    if end_line is None and bytes_scanned >= MAX_SCAN_BYTES:
-                        scan_capped = True
-                        break
+                if idx >= eff_start and (end_line is None or idx <= end_line):
+                    numbered_line = f"{idx}: {stripped_line}"
+                    # Enforce bounded character budget while streaming
+                    if (raw_len + len(stripped_line) + 1) <= max_chars and (num_len + len(numbered_line) + 1) <= max_chars + 4096:
+                        selected_raw.append(stripped_line)
+                        selected_numbered.append(numbered_line)
+                        raw_len += len(stripped_line) + 1
+                        num_len += len(numbered_line) + 1
+                        actual_end = idx
+                    else:
+                        truncated = True
+                        if end_line is None and bytes_scanned >= MAX_SCAN_BYTES:
+                            scan_capped = True
+                            break
 
-            if end_line is not None and idx >= end_line:
-                # Finish counting total_lines only up to MAX_SCAN_BYTES
-                for extra_idx, extra_line in enumerate(f, start=idx + 1):
-                    total_lines = extra_idx
-                    bytes_scanned += len(extra_line.encode("utf-8", errors="replace"))
-                    if bytes_scanned >= MAX_SCAN_BYTES:
-                        scan_capped = True
-                        break
-                break
+                if end_line is not None and idx >= end_line:
+                    # Finish counting total_lines only up to MAX_SCAN_BYTES
+                    for extra_idx, extra_line in enumerate(f, start=idx + 1):
+                        total_lines = extra_idx
+                        bytes_scanned += len(extra_line.encode("utf-8", errors="replace"))
+                        if bytes_scanned >= MAX_SCAN_BYTES:
+                            scan_capped = True
+                            break
+                    break
 
-            if bytes_scanned >= MAX_SCAN_BYTES:
-                scan_capped = True
-                if idx >= eff_start:
-                    truncated = True
-                break
+                if bytes_scanned >= MAX_SCAN_BYTES:
+                    scan_capped = True
+                    if idx >= eff_start:
+                        truncated = True
+                    break
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot read '{p}' ({e}).") from e
 
     if start_line is not None and total_lines > 0 and start_line > total_lines:
         return {
@@ -549,12 +900,15 @@ def rename_file(args: Dict[str, Any]) -> Dict[str, Any]:
     if not new_name:
         raise ToolError("Parameter 'new_name' is required.")
     p = _resolve_file(path, must_exist=True)
-    _ensure_safe(p)
+    _ensure_safe(p, operation="write")
     target = (p.parent / str(new_name)).resolve()
-    _ensure_safe(target)
+    _ensure_safe(target, operation="write")
     if target.exists():
         raise ToolError(f"A file already exists at the target name: {target}")
-    p.rename(target)
+    try:
+        p.rename(target)
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot rename '{p}' ({e}).") from e
     return {"result": f"Renamed {p.name} -> {target.name}", "path": str(target)}
 
 
@@ -563,7 +917,7 @@ def delete_file(args: Dict[str, Any]) -> Dict[str, Any]:
     path = args.get("path")
     permanent = bool(args.get("permanent", False))
     p = _resolve_file(path, must_exist=True)
-    _ensure_safe(p)
+    _ensure_safe(p, operation="write")
 
     # SEC-03 safety guard: never allow deleting any registered safe root itself
     p_resolved = p.resolve()
@@ -607,23 +961,57 @@ def delete_file(args: Dict[str, Any]) -> Dict[str, Any]:
 def move_file(args: Dict[str, Any]) -> Dict[str, Any]:
     path = args.get("path")
     destination = args.get("destination")
+    if not destination:
+        raise ToolError("Parameter 'destination' is required.")
     p = _resolve_file(path, must_exist=True)
-    _ensure_safe(p)
-    dest = Path(os.path.expandvars(os.path.expanduser(str(destination)))).resolve()
-    # If destination is an existing directory, keep the filename.
-    if dest.is_dir():
-        dest = dest / p.name
-    _ensure_safe(dest)
+    _ensure_safe(p, operation="write")
+
+    dest_raw = str(destination).strip()
+    if dest_raw.startswith(("\\\\", "//")):
+        raise ToolError("Access denied: UNC and network paths are not permitted.")
+
+    normalized_drive = _normalize_drive_phrase(dest_raw)
+    is_explicit_dir_target = (
+        bool(normalized_drive)
+        or dest_raw.lower().rstrip("/\\") in FOLDER_ALIASES
+        or dest_raw.endswith(("/", "\\"))
+        or bool(re.match(r"^[a-zA-Z]:[\\/]?$", dest_raw))
+    )
+
+    if is_explicit_dir_target:
+        dest_dir = _resolve_folder(dest_raw)
+        _ensure_safe(dest_dir, allow_drive_root=True, operation="write")
+        dest = (dest_dir / p.name).resolve()
+    else:
+        dest_candidate = _resolve_file(dest_raw, must_exist=False)
+        if dest_candidate.exists() and dest_candidate.is_dir():
+            _ensure_safe(dest_candidate, allow_drive_root=True, operation="write")
+            dest = (dest_candidate / p.name).resolve()
+        else:
+            dest = dest_candidate
+
+    _ensure_safe(dest, operation="write")
     if dest.exists():
         raise ToolError(f"Destination already exists: {dest}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    p.rename(dest)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        p.rename(dest)
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot move '{p}' ({e}).") from e
     return {"result": f"Moved {p.name} -> {dest}", "path": str(dest)}
 
 
 @register("openFolder")
 def open_folder(args: Dict[str, Any]) -> Dict[str, Any]:
-    raw_target = args.get("path") or args.get("name") or args.get("folder")
+    raw_target = (
+        args.get("path")
+        or args.get("folderPath")
+        or args.get("directory")
+        or args.get("folder")
+        or args.get("under")
+        or args.get("target")
+        or args.get("name")
+    )
     norm_target = str(raw_target or "").strip().lower()
 
     # Direct File Manager / File Explorer activation
@@ -651,82 +1039,154 @@ def open_folder(args: Dict[str, Any]) -> Dict[str, Any]:
             return {"result": "Opened File Explorer.", "path": "explorer", "verified": True}
 
     folder = _resolve_folder(raw_target)
-    _ensure_safe(folder)
+    _ensure_safe(folder, allow_drive_root=True, operation="read")
     if not folder.exists():
         raise ToolError(f"Folder does not exist: {folder}")
+    try:
+        if folder.is_dir():
+            os.listdir(str(folder))
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: '{folder}' cannot be accessed ({e}).") from e
+
     # Explorer on Windows, open elsewhere.
-    if platform.system() == "Windows":
-        if folder.is_file():
-            os.startfile(str(folder))
-            try:
-                from .tools_windows import wait_and_bring_to_foreground
-                wait_and_bring_to_foreground(target=[folder.name, folder.stem], timeout_sec=2.5)
-            except Exception:
-                pass
-            return {"result": f"Opened file: {folder}", "path": str(folder)}
+    try:
+        if platform.system() == "Windows":
+            if folder.is_file():
+                os.startfile(str(folder))
+                try:
+                    from .tools_windows import wait_and_bring_to_foreground
+                    wait_and_bring_to_foreground(target=[folder.name, folder.stem], timeout_sec=2.5)
+                except Exception:
+                    pass
+                return {"result": f"Opened file: {folder}", "path": str(folder)}
+            else:
+                explorer_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+                subprocess.Popen(
+                    [explorer_exe if os.path.exists(explorer_exe) else "explorer", str(folder)],
+                    close_fds=True,
+                )
+                try:
+                    from .tools_windows import wait_and_bring_to_foreground
+                    drive, _ = os.path.splitdrive(str(folder))
+                    search_targets = []
+                    if folder.name:
+                        search_targets.append(folder.name)
+                    if folder.stem:
+                        search_targets.append(folder.stem)
+                    if drive:
+                        search_targets.append(f"({drive})")
+                        search_targets.append(drive)
+                    search_targets.append(str(folder))
+                    search_targets.append("File Explorer")
+                    wait_and_bring_to_foreground(target=search_targets, folder_path=str(folder), timeout_sec=2.5)
+                except Exception:
+                    pass
+                return {"result": f"Opened folder: {folder}", "path": str(folder)}
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", str(folder)], close_fds=True)
         else:
-            subprocess.Popen(f'explorer "{folder}"', shell=True, close_fds=True)
-            try:
-                from .tools_windows import wait_and_bring_to_foreground
-                drive, _ = os.path.splitdrive(str(folder))
-                search_targets = []
-                if folder.name:
-                    search_targets.append(folder.name)
-                if folder.stem:
-                    search_targets.append(folder.stem)
-                if drive:
-                    search_targets.append(f"({drive})")
-                    search_targets.append(drive)
-                search_targets.append(str(folder))
-                search_targets.append("File Explorer")
-                wait_and_bring_to_foreground(target=search_targets, folder_path=str(folder), timeout_sec=2.5)
-            except Exception:
-                pass
-            return {"result": f"Opened folder: {folder}", "path": str(folder)}
-    elif platform.system() == "Darwin":
-        subprocess.Popen(["open", str(folder)], close_fds=True)
-    else:
-        subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
+            subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: '{folder}' cannot be opened ({e}).") from e
+    except OSError as e:
+        raise ToolError(f"Failed to open folder '{folder}': {e}") from e
     return {"result": f"Opened folder: {folder}", "path": str(folder)}
 
 
 @register("openFile")
 def open_file(args: Dict[str, Any]) -> Dict[str, Any]:
-    raw_target = args.get("path") or args.get("name") or args.get("file")
-    p = _resolve_file(raw_target, must_exist=True)
-    _ensure_safe(p)
-    if platform.system() == "Windows":
-        os.startfile(str(p))
-        try:
-            from .tools_windows import wait_and_bring_to_foreground
-            wait_and_bring_to_foreground(target=[p.name, p.stem], timeout_sec=2.5)
-        except Exception:
-            pass
-    elif platform.system() == "Darwin":
-        subprocess.Popen(["open", str(p)], close_fds=True)
-    else:
-        subprocess.Popen(["xdg-open", str(p)], close_fds=True)
+    raw_target = (
+        args.get("path")
+        or args.get("filePath")
+        or args.get("file")
+        or args.get("target")
+        or args.get("name")
+    )
+    if not raw_target:
+        raise ToolError("Parameter 'path' or 'name' is required.")
+    raw_str = str(raw_target).strip()
+    if (
+        _normalize_drive_phrase(raw_str)
+        or raw_str.lower().rstrip("/\\") in FOLDER_ALIASES
+        or re.match(r"^[a-zA-Z]:[\\/]?$", raw_str)
+    ):
+        return open_folder({"path": raw_str})
+
+    try:
+        p = _resolve_file(raw_target, must_exist=True)
+    except ToolError:
+        folder_candidate = _resolve_folder(raw_str)
+        if folder_candidate.exists() and folder_candidate.is_dir():
+            return open_folder({"path": str(folder_candidate)})
+        raise
+
+    if p.is_dir():
+        return open_folder({"path": str(p)})
+    _ensure_safe(p, operation="read")
+    try:
+        if platform.system() == "Windows":
+            os.startfile(str(p))
+            try:
+                from .tools_windows import wait_and_bring_to_foreground
+                wait_and_bring_to_foreground(target=[p.name, p.stem], timeout_sec=2.5)
+            except Exception:
+                pass
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", str(p)], close_fds=True)
+        else:
+            subprocess.Popen(["xdg-open", str(p)], close_fds=True)
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: '{p}' cannot be opened ({e}).") from e
+    except FileNotFoundError as e:
+        raise ToolError(f"File does not exist: {p}") from e
+    except OSError as e:
+        winerr = getattr(e, "winerror", None)
+        if winerr == 1155:
+            raise ToolError(
+                f"Unsupported file type: No associated desktop application found for '{p.name}'."
+            ) from e
+        raise ToolError(f"Could not open file '{p}': {e}") from e
     return {"result": f"Opened file: {p}", "path": str(p)}
 
 
 @register("listFiles")
 def list_files(args: Dict[str, Any]) -> Dict[str, Any]:
-    raw_target = args.get("path") or args.get("name")
+    raw_target = (
+        args.get("path")
+        or args.get("folderPath")
+        or args.get("directory")
+        or args.get("folder")
+        or args.get("under")
+        or args.get("target")
+        or args.get("name")
+    )
     folder = _resolve_folder(raw_target)
-    _ensure_safe(folder)
+    _ensure_safe(folder, allow_drive_root=True, operation="read")
     if not folder.exists():
         raise ToolError(f"Folder does not exist: {folder}")
     pattern = args.get("pattern") or "*"
+    hidden_system_entries = {"system volume information", "$recycle.bin", "documents and settings"}
+    is_drive_root = platform.system() == "Windows" and bool(folder.drive) and str(folder).rstrip("/\\").lower() == folder.drive.lower()
     try:
-        names = sorted(
-            [p.name + ("/" if p.is_dir() else "") for p in folder.glob(pattern)]
-        )
+        entries: List[str] = []
+        for p in folder.glob(pattern):
+            if is_drive_root and p.name.lower() in hidden_system_entries:
+                continue
+            try:
+                is_dir = p.is_dir()
+            except OSError:
+                is_dir = False
+            entries.append(p.name + ("/" if is_dir else ""))
+        names = sorted(entries)
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: '{folder}' cannot be listed ({e}).") from e
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"Could not list folder: {e}")
     return {
         "result": f"{len(names)} item(s) in {folder}",
         "items": names[:500],
         "count": len(names),
+        "path": str(folder),
     }
 
 
@@ -740,9 +1200,9 @@ def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
       extension="py"                          -> same as name="*.py"
       query="def main" path="."               -> content search with line numbers
     """
-    raw_folder = args.get("path") or args.get("folder") or args.get("under") or "."
+    raw_folder = args.get("path") or args.get("folderPath") or args.get("directory") or args.get("folder") or args.get("under") or "."
     folder = _resolve_folder(raw_folder)
-    _ensure_safe(folder)
+    _ensure_safe(folder, allow_drive_root=True, operation="read")
     name = args.get("name") or args.get("pattern")
     extension = args.get("extension")
     content_query = args.get("query") or args.get("content")
@@ -783,6 +1243,24 @@ def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
             raise ToolError(f"Invalid search regex: {exc}") from exc
 
     MAX_CONTENT_FILE_BYTES = 512 * 1024  # 512 KB cap per file
+    PROTECTED_WALK_DIRS = {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "system volume information",
+        "$recycle.bin",
+        "recovery",
+    }
+
+    def _is_walk_dir_allowed(parent_root: str, d_name: str) -> bool:
+        if d_name in IGNORED_SEARCH_DIRS or d_name.startswith("."):
+            return False
+        cand = Path(parent_root) / d_name
+        if d_name.lower() in PROTECTED_WALK_DIRS and str(cand.drive).rstrip("\\/").lower() == str(Path(parent_root).resolve()).rstrip("\\/").lower():
+            return False
+        if d_name.lower() in {"system volume information", "$recycle.bin"}:
+            return False
+        return True
 
     if content_matcher is not None:
         content_limit = min(limit, 100)
@@ -790,7 +1268,7 @@ def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
         for root, dirs, files in os.walk(folder):
             dirs[:] = [
                 d for d in sorted(dirs)
-                if d not in IGNORED_SEARCH_DIRS and not d.startswith(".")
+                if _is_walk_dir_allowed(root, d)
             ]
             for fname in sorted(files):
                 if file_pattern and not fnmatch.fnmatch(fname.lower(), file_pattern.lower()):
@@ -850,7 +1328,7 @@ def search_files(args: Dict[str, Any]) -> Dict[str, Any]:
     for root, dirs, files in os.walk(folder):
         dirs[:] = [
             d for d in sorted(dirs)
-            if d not in IGNORED_SEARCH_DIRS and not d.startswith(".")
+            if _is_walk_dir_allowed(root, d)
         ]
         for fname in sorted(files):
             fpath = Path(root) / fname

@@ -183,17 +183,30 @@ export class MyraaWakeWordDetector {
       rec.onend = () => {
         this.active = false;
         if (!this.intended) return;
-        // Auto-recover with exponential-ish backoff to avoid hammering on perm errors.
-        const delay = Math.min(1000 * this.consecutiveErrors * 2, 15000);
-        this.restartTimer = setTimeout(() => this.launch(), Math.max(150, delay));
+        if (this.restartTimer) {
+          clearTimeout(this.restartTimer);
+          this.restartTimer = null;
+        }
+        // Auto-recover with bounded backoff to avoid hammering on permission errors.
+        const delay = Math.min(1000 * Math.max(1, this.consecutiveErrors * 2), 10000);
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          this.launch();
+        }, Math.max(150, delay));
       };
 
       this.recognition = rec;
       rec.start();
     } catch {
       this.setState("error");
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+      }
       // Retry once shortly.
-      this.restartTimer = setTimeout(() => this.launch(), 1000);
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        this.launch();
+      }, 1000);
     }
   }
 

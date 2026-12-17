@@ -64,7 +64,9 @@ hiddenimports += [
     "PIL.Image",
 ]
 
-# Optional (graceful if unavailable at runtime).
+# Optional / browser automation stack (Playwright + greenlet + pyee).
+hiddenimports += collect_submodules("playwright")
+hiddenimports += ["greenlet", "pyee"]
 for opt in ("pytesseract", "send2trash", "nvidia_ml_py3", "pynvml"):
     try:
         hiddenimports.append(opt)
@@ -81,7 +83,6 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        "playwright",
         "tkinter",
         # Headless server — no GUI toolkits. pyautogui's helper libs (mouseinfo,
         # pymsgbox) can pull in Qt bindings, and mixing PyQt5+PyQt6 aborts the

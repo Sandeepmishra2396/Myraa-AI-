@@ -172,7 +172,7 @@ export class EmergencyStopCoordinator {
       console.error("[EmergencyStop] Error posting security audit event:", err);
     }
 
-    // 9. Broadcast to all active clients (desktop & mobile)
+    // 9. Broadcast to local /live WebSocket clients (remote device fanout retired in desktop-only mode)
     this._broadcast({
       type: "emergency_stop",
       active: true,
@@ -180,19 +180,6 @@ export class EmergencyStopCoordinator {
       triggeredBy: this._state.triggeredBy,
       reason,
     });
-
-    try {
-      const { remoteSessionManager } = await import("./RemoteSessionManager.ts");
-      remoteSessionManager.broadcastToAllSessions({
-        type: "emergency_stop",
-        active: true,
-        timestamp: now,
-        triggeredBy: this._state.triggeredBy,
-        reason,
-      });
-    } catch {
-      /* best-effort */
-    }
 
     return { ...this._state };
   }
@@ -220,25 +207,13 @@ export class EmergencyStopCoordinator {
       console.error("[EmergencyStop] Error resetting study session emergency stop:", err);
     }
 
-    // Broadcast reset event to clients
+    // Broadcast reset event to local /live WebSocket clients
     this._broadcast({
       type: "emergency_stop",
       active: false,
       timestamp: now,
       resetBy,
     });
-
-    try {
-      const { remoteSessionManager } = await import("./RemoteSessionManager.ts");
-      remoteSessionManager.broadcastToAllSessions({
-        type: "emergency_stop",
-        active: false,
-        timestamp: now,
-        resetBy,
-      });
-    } catch {
-      /* best-effort */
-    }
 
     return { ...this._state };
   }

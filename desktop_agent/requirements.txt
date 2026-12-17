@@ -12,7 +12,7 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 pyautogui==0.9.54
-playwright==1.49.1
+playwright>=1.49.1,<2.0.0
 psutil==6.1.1
 pywin32==308
 pyperclip==1.9.0

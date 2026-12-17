@@ -97,9 +97,9 @@ export class OutputDataFirewall {
         }
 
         // Sensitive env variables or password lines
-        if (/(password|secret|token|api_key|private_key)\s*[:=]\s*["']?([^\s"',;]+)/i.test(str)) {
+        if (/(password|passcode|secret|token|api_key|private_key)\s*[:=]\s*["']?([^\s"',;]+)/i.test(str)) {
           str = str.replace(
-            /(password|secret|token|api_key|private_key)\s*[:=]\s*["']?([^\s"',;]+)/gi,
+            /(password|passcode|secret|token|api_key|private_key)\s*[:=]\s*["']?([^\s"',;]+)/gi,
             "$1: [REDACTED]",
           );
           modified = true;
@@ -128,7 +128,7 @@ export class OutputDataFirewall {
           if (sanitizedVal !== v) {
             // Already matched a specific pattern (AIzaSy, sk-, JWT, URL)
             out[k] = sanitizedVal;
-          } else if (/password|passwd|secret|token|key|credential|private/i.test(k) && typeof v === "string") {
+          } else if (/password|passwd|passcode|secret|token|key|credential|private/i.test(k) && typeof v === "string") {
             out[k] = "[REDACTED]";
             redactedCount++;
           } else {

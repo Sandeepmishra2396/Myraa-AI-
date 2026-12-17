@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, FormEvent } from "react";
 import { MyraAudioSession, LiveState } from "./lib/audio";
 import { MyraaCoreVisualizer, MyraaEmotion } from "./components/MyraaCoreVisualizer";
 import { BrowserAgent } from "./components/BrowserAgent";
+import { VoiceTranscriptBar } from "./components/VoiceTranscriptBar";
 import { 
   Volume2, 
   Globe, 
@@ -48,8 +49,7 @@ import { VisionModal } from "./components/VisionModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MyraaSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from "./lib/settingsStore";
 import { MyraaWakeWordDetector } from "./lib/wakeWord";
-import { CloudPairingModal, StoredRemoteSession, STORAGE_KEY } from "./components/remote/CloudPairingModal";
-import { authenticatedRemoteFetch, getAccessTokenExpiryInfo, refreshRemoteSession } from "./lib/remoteAuth";
+import { getAccessTokenExpiryInfo } from "./lib/remoteAuth";
 import { ProductionControlHubModal } from "./components/ux/ProductionUxPanels";
 import { RuntimeStatusIndicator } from "./components/ux/RuntimeStatusIndicator";
 import {
@@ -71,85 +71,25 @@ import {
 import {
   setAuthTokens,
   getAccessToken,
-  getRefreshToken,
-  getDeviceToken,
   clearAuthTokens,
-  saveSessionMetadata,
-  loadSessionMetadata,
   clearSessionMetadata,
   purgeUnsafeStorage,
 } from "./lib/secureTokenStore";
 
-function getStoredRemoteAuthHeaders(): Record<string, string> {
-  const memToken = getAccessToken() || getDeviceToken();
-  if (memToken) {
-    return { Authorization: `Bearer ${memToken}` };
-  }
-  return {};
-}
-
 export default function App() {
   const [state, setState] = useState<LiveState>("disconnected");
   const [showControlHub, setShowControlHub] = useState<boolean>(false);
-  const [showCloudPairing, setShowCloudPairing] = useState<boolean>(false);
-
-  const isRemoteHost =
-    typeof window !== "undefined" &&
-    window.location.hostname !== "localhost" &&
-    window.location.hostname !== "127.0.0.1" &&
-    window.location.hostname !== "::1";
-
-  // SEC-11: Load session metadata only; credentials remain strictly in memory
-  const [remoteSession, setRemoteSession] = useState<StoredRemoteSession | null>(() => {
-    if (typeof window === "undefined") return null;
-    try {
-      const meta = loadSessionMetadata();
-      if (!meta || !meta.deviceId) return null;
-      return {
-        deviceId: meta.deviceId,
-        deviceName: meta.deviceName || "Remote Device",
-        role: (meta.role as any) || "standard",
-        pairedAt: meta.pairedAt || Date.now(),
-        token: getDeviceToken() || "",
-        accessToken: getAccessToken() || undefined,
-        refreshToken: getRefreshToken() || undefined,
-      };
-    } catch {
-      return null;
-    }
-  });
 
   const [operatorToken, setOperatorToken] = useState<string>(() => {
     return getAccessToken() || "";
   });
 
-  // Ensure valid desktop operator session or remote session
+  // Ensure valid local desktop operator session
   useEffect(() => {
     // SEC-11: Proactively purge legacy tokens from persistent browser storage
     purgeUnsafeStorage();
 
     const initSession = async () => {
-      if (isRemoteHost) {
-        // On deployed/remote hosts, NEVER mint a desktop_local operator session (it clobbers
-        // paired remote cookies and fails /remote-live auth with 401/1006). Instead, try to
-        // restore the paired remote session from HttpOnly cookies if metadata exists.
-        if (!remoteSession) return;
-        const existingExpiry = getAccessTokenExpiryInfo(remoteSession);
-        if (remoteSession.accessToken && !existingExpiry.isExpired) return;
-
-        const refreshed = await refreshRemoteSession(
-          remoteSession,
-          (updated) => setRemoteSession(updated),
-          { allowCookieFallback: true },
-        );
-        if (!refreshed.success && refreshed.authInvalid) {
-          clearAuthTokens();
-          clearSessionMetadata();
-          setRemoteSession(null);
-        }
-        return;
-      }
-
       const memToken = operatorToken || getAccessToken();
       if (memToken) {
         const expiry = getAccessTokenExpiryInfo(memToken);
@@ -190,36 +130,18 @@ export default function App() {
   }, []);
 
   const hasActiveAuthToken = (): boolean => {
-    if (isRemoteHost) {
-      return Boolean(remoteSession && (remoteSession.accessToken || remoteSession.token));
-    }
-    return Boolean(
-      operatorToken ||
-        getAccessToken() ||
-        (remoteSession && (remoteSession.accessToken || remoteSession.token)),
-    );
+    return Boolean(operatorToken || getAccessToken());
   };
 
   const getAuthHeaders = (): Record<string, string> => {
-    const isLocalHost = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
     const activeToken = operatorToken || getAccessToken();
-    if (isLocalHost && activeToken) {
-      return { Authorization: `Bearer ${activeToken}` };
-    }
-    if (remoteSession) {
-      const expiry = getAccessTokenExpiryInfo(remoteSession);
-      const token = (remoteSession.accessToken && !expiry.isExpired)
-        ? remoteSession.accessToken
-        : remoteSession.token || getDeviceToken();
-      if (token) return { Authorization: `Bearer ${token}` };
-    }
     if (activeToken) {
       const expiry = getAccessTokenExpiryInfo(activeToken);
       if (!expiry.isExpired) {
         return { Authorization: `Bearer ${activeToken}` };
       }
     }
-    return getStoredRemoteAuthHeaders();
+    return {};
   };
 
   // Phase 8 Multimodal Vision & Suggestion States
@@ -240,11 +162,18 @@ export default function App() {
   const [isScreenSharingPaused, setIsScreenSharingPaused] = useState<boolean>(false);
   const [screenVisionMode, setScreenVisionMode] = useState<boolean>(true);
 
-  // References to preserve state across intervals
+  // References to preserve state across intervals and prevent start/stop races
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const screenPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const screenIntervalRef = useRef<any>(null);
+  const screenIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const screenStartupTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenResumeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenShareEpochRef = useRef<number>(0);
+  const screenSessionIdRef = useRef<string | null>(null);
+  const isScreenSharingRef = useRef<boolean>(false);
+  const continuousToggleInFlightRef = useRef<boolean>(false);
 
   const isPausedRef = useRef<boolean>(false);
   const screenVisionRef = useRef<boolean>(true);
@@ -263,12 +192,10 @@ export default function App() {
     stateRef.current = state;
   }, [state]);
 
-  // Clean up streaming intervals on unmount
+  // Clean up streaming intervals, timers, and active screen tracks on unmount
   useEffect(() => {
     return () => {
-      if (screenIntervalRef.current) {
-        clearInterval(screenIntervalRef.current);
-      }
+      stopScreenSharing();
     };
   }, []);
 
@@ -276,14 +203,7 @@ export default function App() {
   useEffect(() => {
     let timer: any;
     const fetchMultimodalStatus = async () => {
-      if (isRemoteHost && (!remoteSession || (!remoteSession.accessToken && !remoteSession.token))) {
-        return;
-      }
       const doFetch = async (url: string): Promise<Response> => {
-        if (isRemoteHost && remoteSession) {
-          const { response } = await authenticatedRemoteFetch(url, {}, remoteSession, setRemoteSession);
-          return response;
-        }
         return fetch(url, { headers: getAuthHeaders() });
       };
       try {
@@ -309,11 +229,19 @@ export default function App() {
     fetchMultimodalStatus();
     timer = setInterval(fetchMultimodalStatus, 8000);
     return () => clearInterval(timer);
-  }, [remoteSession, isRemoteHost]);
+  }, [operatorToken]);
 
   const handleToggleContinuousScreen = async () => {
+    if (continuousToggleInFlightRef.current) return;
+    continuousToggleInFlightRef.current = true;
     try {
-      const action = continuousScreenEnabled ? "stop" : "start";
+      const action = continuousScreenEnabled || isScreenSharingRef.current ? "stop" : "start";
+
+      // If turning OFF Vision, immediately halt local screen tracks and frame transmission first
+      if (action === "stop") {
+        stopScreenSharing({ skipBackendContinuousStop: true });
+      }
+
       const authHeaders = getAuthHeaders();
       const res = await fetch("/api/multimodal/screen/continuous", {
         method: "POST",
@@ -329,14 +257,14 @@ export default function App() {
         console.warn("[Screen/Vision] /api/multimodal/screen/continuous status:", res.status, errJson);
       }
 
-      // Synchronize visual capture: if turning on Vision, ensure feed is streaming; if turning off, stop stream
-      if (action === "start" && !isScreenSharing) {
+      // Synchronize visual capture if turning ON Vision
+      if (action === "start" && !isScreenSharingRef.current) {
         await startScreenSharing();
-      } else if (action === "stop" && isScreenSharing) {
-        stopScreenSharing();
       }
     } catch (e) {
       console.error("Failed to toggle continuous screen perception:", e);
+    } finally {
+      continuousToggleInFlightRef.current = false;
     }
   };
 
@@ -358,9 +286,43 @@ export default function App() {
     }
   };
 
-  const captureFrameAndSend = () => {
+  const clearScreenCaptureTimers = () => {
+    if (screenIntervalRef.current) {
+      clearInterval(screenIntervalRef.current);
+      screenIntervalRef.current = null;
+    }
+    if (screenStartupTimeoutRef.current) {
+      clearTimeout(screenStartupTimeoutRef.current);
+      screenStartupTimeoutRef.current = null;
+    }
+    if (screenResumeTimeoutRef.current) {
+      clearTimeout(screenResumeTimeoutRef.current);
+      screenResumeTimeoutRef.current = null;
+    }
+  };
+
+  const stopMediaStreamTracks = (stream: MediaStream | null) => {
+    if (!stream) return;
+    stream.getTracks().forEach((track) => {
+      try {
+        track.onended = null;
+        track.stop();
+      } catch {}
+    });
+  };
+
+  const captureFrameAndSend = (expectedEpoch?: number) => {
+    if (!isScreenSharingRef.current) return;
+    if (expectedEpoch !== undefined && screenShareEpochRef.current !== expectedEpoch) return;
+
+    const stream = screenStreamRef.current;
     const video = screenVideoRef.current;
-    if (!video || isPausedRef.current || !screenVisionRef.current) {
+    if (!stream || !video || isPausedRef.current || !screenVisionRef.current) {
+      return;
+    }
+
+    const hasLiveTrack = stream.getVideoTracks().some((t) => t.readyState === "live");
+    if (!hasLiveTrack) {
       return;
     }
 
@@ -398,13 +360,22 @@ export default function App() {
 
       ctx.drawImage(video, 0, 0, width, height);
 
+      // Re-check synchronously before encoding/sending in case stop() ran mid-frame
+      if (!isScreenSharingRef.current) return;
+      if (expectedEpoch !== undefined && screenShareEpochRef.current !== expectedEpoch) return;
+
       // Highly compressed JPEG standard is optimized and preserves details perfectly
       const dataUrl = canvas.toDataURL("image/jpeg", 0.55);
       const base64 = dataUrl.split(",")[1];
+      if (!base64) return;
+
+      if (!isScreenSharingRef.current) return;
+      if (expectedEpoch !== undefined && screenShareEpochRef.current !== expectedEpoch) return;
+
       setLiveContext((prev) => ({ ...prev, lastScreenUpdateAt: Date.now() }));
 
       if (sessionRef.current && stateRef.current !== "disconnected") {
-        sessionRef.current.sendVideoFrame(base64);
+        sessionRef.current.sendVideoFrame(base64, screenSessionIdRef.current || undefined);
       }
     } catch (err) {
       console.error("[Screen Capture] Failed drawing frame to canvas:", err);
@@ -413,6 +384,20 @@ export default function App() {
 
   const startScreenSharing = async () => {
     setErrorText(null);
+    const myEpoch = ++screenShareEpochRef.current;
+
+    // Clean up any existing share resources before acquiring a fresh stream
+    clearScreenCaptureTimers();
+    stopMediaStreamTracks(screenStreamRef.current);
+    screenStreamRef.current = null;
+    if (screenVideoRef.current) {
+      try {
+        screenVideoRef.current.pause();
+        screenVideoRef.current.srcObject = null;
+      } catch {}
+      screenVideoRef.current = null;
+    }
+
     try {
       let stream: MediaStream;
       const isMobile = typeof navigator !== "undefined" && /android|iphone|ipad|mobile/i.test(navigator.userAgent);
@@ -445,6 +430,9 @@ export default function App() {
             audio: false,
           });
         } catch (displayErr: any) {
+          if (screenShareEpochRef.current !== myEpoch) {
+            return;
+          }
           // If screen capture was rejected or unavailable, try camera fallback
           if (
             displayErr?.name === "NotAllowedError" ||
@@ -466,7 +454,18 @@ export default function App() {
         }
       }
 
+      // Race guard: if stopScreenSharing() or another startScreenSharing() ran while awaiting picker,
+      // immediately stop the newly acquired stream and abort cleanly!
+      if (screenShareEpochRef.current !== myEpoch) {
+        stopMediaStreamTracks(stream);
+        return;
+      }
+
+      const sid = `scr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       screenStreamRef.current = stream;
+      screenSessionIdRef.current = sid;
+      isScreenSharingRef.current = true;
+      isPausedRef.current = false;
 
       const video = document.createElement("video");
       video.srcObject = stream;
@@ -475,81 +474,132 @@ export default function App() {
       video.play().catch(e => console.error("Video play warning:", e));
       screenVideoRef.current = video;
 
+      sessionRef.current?.startScreenSharingSession(sid);
+
       setIsScreenSharing(true);
       setIsScreenSharingPaused(false);
       setContinuousScreenEnabled(true);
 
-      // Stop handling when native stop sharing bar button ends
-      stream.getVideoTracks()[0].onended = () => {
-        stopScreenSharing();
-      };
+      // Stop handling when native stop sharing bar button ends any track
+      stream.getTracks().forEach((track) => {
+        track.onended = () => {
+          if (screenShareEpochRef.current === myEpoch && isScreenSharingRef.current) {
+            stopScreenSharing();
+          }
+        };
+      });
 
-      // Set up frame capture interval (one frame every 2 seconds is highly robust, preventing overload)
-      if (screenIntervalRef.current) {
-        clearInterval(screenIntervalRef.current);
-      }
+      // Set up frame capture interval (one frame every 2 seconds)
+      clearScreenCaptureTimers();
       screenIntervalRef.current = setInterval(() => {
-        captureFrameAndSend();
+        captureFrameAndSend(myEpoch);
       }, 2000);
 
-      // Promptly capture first frame immediately
-      setTimeout(() => {
-        captureFrameAndSend();
+      // Promptly capture first frame immediately (tracked so stopScreenSharing cancels it)
+      screenStartupTimeoutRef.current = setTimeout(() => {
+        screenStartupTimeoutRef.current = null;
+        captureFrameAndSend(myEpoch);
       }, 500);
 
     } catch (e: any) {
+      if (screenShareEpochRef.current === myEpoch) {
+        isScreenSharingRef.current = false;
+        screenSessionIdRef.current = null;
+        sessionRef.current?.stopScreenSharingSession();
+        setIsScreenSharing(false);
+      }
       console.error("Screen/Vision permission declined or missing API:", e);
-      if (e.name !== "NotAllowedError") {
-        setErrorText(`Could not start Vision feed: ${e.message || e}`);
+      if (e?.name !== "NotAllowedError") {
+        setErrorText(`Could not start Vision feed: ${e?.message || e}`);
       }
     }
   };
 
-  const stopScreenSharing = () => {
-    if (screenIntervalRef.current) {
-      clearInterval(screenIntervalRef.current);
-      screenIntervalRef.current = null;
-    }
+  const stopScreenSharing = (opts?: { skipBackendContinuousStop?: boolean }) => {
+    // Advance epoch and flip ref synchronously so any in-flight start/timers abort immediately
+    screenShareEpochRef.current += 1;
+    isScreenSharingRef.current = false;
+    isPausedRef.current = false;
+    screenSessionIdRef.current = null;
+
+    clearScreenCaptureTimers();
 
     if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch (e) {}
-      });
+      stopMediaStreamTracks(screenStreamRef.current);
       screenStreamRef.current = null;
     }
 
     if (screenVideoRef.current) {
-      screenVideoRef.current.pause();
+      try {
+        screenVideoRef.current.pause();
+        screenVideoRef.current.srcObject = null;
+      } catch {}
       screenVideoRef.current = null;
     }
+
+    if (screenPreviewVideoRef.current) {
+      try {
+        screenPreviewVideoRef.current.pause();
+        screenPreviewVideoRef.current.srcObject = null;
+      } catch {}
+    }
+
+    if (screenCanvasRef.current) {
+      try {
+        const ctx = screenCanvasRef.current.getContext("2d");
+        ctx?.clearRect(0, 0, screenCanvasRef.current.width, screenCanvasRef.current.height);
+        screenCanvasRef.current.width = 0;
+        screenCanvasRef.current.height = 0;
+      } catch {}
+      screenCanvasRef.current = null;
+    }
+
+    sessionRef.current?.stopScreenSharingSession();
 
     setIsScreenSharing(false);
     setIsScreenSharingPaused(false);
     setContinuousScreenEnabled(false);
+
+    if (!opts?.skipBackendContinuousStop) {
+      fetch("/api/multimodal/screen/continuous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ action: "stop" }),
+      }).catch(() => {});
+    }
   };
 
   const pauseScreenSharing = () => {
+    if (!isScreenSharingRef.current) return;
+    isPausedRef.current = true;
+    if (screenResumeTimeoutRef.current) {
+      clearTimeout(screenResumeTimeoutRef.current);
+      screenResumeTimeoutRef.current = null;
+    }
     setIsScreenSharingPaused(true);
   };
 
   const resumeScreenSharing = () => {
+    if (!isScreenSharingRef.current || !screenStreamRef.current) return;
+    const hasLive = screenStreamRef.current.getVideoTracks().some((t) => t.readyState === "live");
+    if (!hasLive) {
+      stopScreenSharing();
+      return;
+    }
+    const myEpoch = screenShareEpochRef.current;
+    isPausedRef.current = false;
     setIsScreenSharingPaused(false);
-    // Refresh first frame immediately
-    setTimeout(() => {
-      captureFrameAndSend();
+    if (screenResumeTimeoutRef.current) {
+      clearTimeout(screenResumeTimeoutRef.current);
+    }
+    // Refresh first frame immediately (tracked and epoch-guarded)
+    screenResumeTimeoutRef.current = setTimeout(() => {
+      screenResumeTimeoutRef.current = null;
+      captureFrameAndSend(myEpoch);
     }, 100);
   };
 
   const switchScreenShare = async () => {
-    if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch (e) {}
-      });
-    }
     await startScreenSharing();
   };
 
@@ -593,6 +643,10 @@ export default function App() {
     neutral: "idle",
   };
   const [modelCaption, setModelCaption] = useState<string>("");
+  const [lastVoiceUserText, setLastVoiceUserText] = useState<string>("");
+  const [isVoiceTranscriptStreaming, setIsVoiceTranscriptStreaming] = useState<boolean>(false);
+  const isVoiceStreamingRef = useRef<boolean>(false);
+  const [voiceTranscriptDismissed, setVoiceTranscriptDismissed] = useState<boolean>(false);
   const [showChat, setShowChat] = useState<boolean>(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
     {
@@ -667,6 +721,21 @@ export default function App() {
   const [showVisionModal, setShowVisionModal] = useState<boolean>(false);
   const [pendingConfirmation, setPendingConfirmation] = useState<DecisionConfirmationData | null>(null);
   const [confirmationError, setConfirmationError] = useState<string | null>(null);
+  const [pendingToolConfirmation, setPendingToolConfirmation] = useState<{
+    confirmationId: string;
+    tool: string;
+    targetPath?: string;
+    summary: string;
+    expiresAt: number;
+  } | null>(null);
+  const [pendingLocationGrant, setPendingLocationGrant] = useState<{
+    grantRequestId: string;
+    tool: string;
+    targetPath: string;
+    canonicalPath: string;
+    grantType: "folder" | "file";
+    expiresAt: number;
+  } | null>(null);
   useEffect(() => {
     if (!pendingConfirmation) {
       setConfirmationError(null);
@@ -700,7 +769,10 @@ export default function App() {
   useEffect(() => {
     const det = wakeDetectorRef.current;
     if (!det) return;
-    if (settings.wakeWordEnabled && state === "disconnected" && !errorText) {
+    const hasFatalError =
+      Boolean(errorText) &&
+      /permission|blocked|microphone|NO_API_KEY|GEMINI_AUTH_FAILED|LOCKDOWN|REVOKED/i.test(errorText || "");
+    if (settings.wakeWordEnabled && state === "disconnected" && !hasFatalError) {
       det.start({
         phrase: settings.wakePhrase,
         sensitivity: settings.sensitivity,
@@ -721,37 +793,7 @@ export default function App() {
     setSettings(next);
   };
 
-  const handleUnpairDevice = async () => {
-    if (remoteSession?.deviceId) {
-      try {
-        await fetch(`/api/remote/devices/${remoteSession.deviceId}`, {
-          method: "DELETE",
-          credentials: "same-origin",
-          headers: {
-            Authorization: `Bearer ${remoteSession.token || remoteSession.accessToken || getDeviceToken() || ""}`,
-          },
-        });
-      } catch {
-        /* best effort */
-      }
-    }
-    clearAuthTokens();
-    clearSessionMetadata();
-    setRemoteSession(null);
-    if (sessionRef.current) {
-      sessionRef.current.disconnect();
-      sessionRef.current.setToken("");
-    }
-  };
-
   const sessionRef = useRef<MyraAudioSession | null>(null);
-
-  // Sync token to audio session whenever remoteSession changes
-  useEffect(() => {
-    if (sessionRef.current) {
-      sessionRef.current.setToken(remoteSession?.accessToken || remoteSession?.token || "");
-    }
-  }, [remoteSession]);
 
   // Listen for real-time code change events
   useEffect(() => {
@@ -779,44 +821,11 @@ export default function App() {
     };
   }, []);
 
-  // Synchronize remoteSession role with live server authoritative state (GET /api/remote/session)
-  useEffect(() => {
-    if (!remoteSession?.token && !remoteSession?.accessToken) return;
-    let cancelled = false;
-
-    authenticatedRemoteFetch(
-      "/api/remote/session",
-      { method: "GET" },
-      remoteSession,
-      (updated) => setRemoteSession(updated),
-    )
-      .then(async ({ response: res }) => {
-        if (res.ok && !cancelled) {
-          const data = await res.json();
-          const fetchedRole = data.device?.role || data.role;
-          if (fetchedRole && fetchedRole !== remoteSession.role) {
-            const updated: StoredRemoteSession = { ...remoteSession, role: fetchedRole };
-            setRemoteSession(updated);
-            try {
-              saveSessionMetadata(updated);
-            } catch {}
-          }
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
-  }, [remoteSession?.token, remoteSession?.accessToken]);
-
   // Fetch initial recollections from backend database
   useEffect(() => {
     let cancelled = false;
     const loadMemories = async () => {
-      const hasToken = Boolean(
-        remoteSession?.accessToken || remoteSession?.token || operatorToken || getAccessToken(),
-      );
+      const hasToken = Boolean(operatorToken || getAccessToken());
       if (!hasToken) return;
       try {
         const res = await fetch("/api/memories", {
@@ -829,30 +838,6 @@ export default function App() {
             setMemories(data);
           }
         } else if (res.status === 401 && !cancelled) {
-          if (isRemoteHost) {
-            if (remoteSession) {
-              const refreshed = await refreshRemoteSession(
-                remoteSession,
-                (updated) => { if (!cancelled) setRemoteSession(updated); },
-                { allowCookieFallback: true },
-              );
-              if (refreshed.success && refreshed.session?.accessToken && !cancelled) {
-                const retryRes = await fetch("/api/memories", {
-                  credentials: "same-origin",
-                  headers: { Authorization: `Bearer ${refreshed.session.accessToken}` },
-                });
-                if (retryRes.ok && !cancelled) {
-                  const retryData = await retryRes.json();
-                  if (Array.isArray(retryData)) setMemories(retryData);
-                }
-              } else if (refreshed.authInvalid && !cancelled) {
-                clearAuthTokens();
-                clearSessionMetadata();
-                setRemoteSession(null);
-              }
-            }
-            return;
-          }
           // If 401 occurs on localhost, auto-refresh operator session from backend
           try {
             clearAuthTokens();
@@ -895,7 +880,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [operatorToken, remoteSession?.accessToken]);
+  }, [operatorToken]);
 
   const refreshMemories = async (): Promise<void> => {
     try {
@@ -998,12 +983,9 @@ export default function App() {
   // Initialize the audio session handlers once on mount
   useEffect(() => {
     sessionRef.current = new MyraAudioSession({
-      token: remoteSession?.accessToken || remoteSession?.token,
-      onSessionUpdate: (updated) => setRemoteSession(updated),
       onAuthInvalid: () => {
         clearAuthTokens();
         clearSessionMetadata();
-        setRemoteSession(null);
         setReconnectStatus(null);
       },
       onStateChange: (newState) => {
@@ -1011,16 +993,21 @@ export default function App() {
         prevLiveStateRef.current = newState;
         setState(newState);
         if (newState === "disconnected") {
-          // Reset captions and processing on disconnect
+          // Reset live listening/speaking indicators on disconnect, but keep the latest
+          // spoken transcript card accessible so the user can still copy it afterward.
           setUserCaption("");
-          setModelCaption("");
+          isVoiceStreamingRef.current = false;
+          setIsVoiceTranscriptStreaming(false);
           setActiveEmotion("idle");
           setIsProcessing(false);
           setActiveToolCallCount(0);
         } else if (newState === "listening") {
-          // Return to resting state once spoken output finishes
+          // Clear transient reconnect notices and return to resting state once spoken output finishes
+          setReconnectStatus(null);
           setActiveEmotion("idle");
           if (prevLiveState === "speaking") {
+            isVoiceStreamingRef.current = false;
+            setIsVoiceTranscriptStreaming(false);
             setIsProcessing(false);
           }
         }
@@ -1028,8 +1015,12 @@ export default function App() {
       onTranscription: (role, text) => {
         if (role === "user") {
           setUserCaption(text);
-          // Auto-clear the other caption when user starts talking
+          setLastVoiceUserText(text);
+          // Clear previous model reply when user begins a new spoken turn
           setModelCaption("");
+          isVoiceStreamingRef.current = false;
+          setIsVoiceTranscriptStreaming(false);
+          setVoiceTranscriptDismissed(false);
           setIsProcessing(true);
           setChatMessages((prev) => {
             const last = prev[prev.length - 1];
@@ -1048,8 +1039,15 @@ export default function App() {
             ];
           });
         } else if (role === "model") {
-          setModelCaption((prev) => prev + text);
-          // Clear user caption when model replies
+          if (!isVoiceStreamingRef.current) {
+            isVoiceStreamingRef.current = true;
+            setIsVoiceTranscriptStreaming(true);
+            setModelCaption(text);
+          } else {
+            setModelCaption((prev) => prev + text);
+          }
+          setVoiceTranscriptDismissed(false);
+          // Clear user live caption when model replies (lastVoiceUserText preserves the exchange)
           setUserCaption("");
           setChatMessages((prev) => {
             const last = prev[prev.length - 1];
@@ -1102,6 +1100,9 @@ export default function App() {
       onFinalTranscription: (_role, text, meta) => {
         setModelCaption(text);
         setUserCaption("");
+        isVoiceStreamingRef.current = false;
+        setIsVoiceTranscriptStreaming(false);
+        setVoiceTranscriptDismissed(false);
         setIsProcessing(false);
         if (meta?.prosody) {
           setVoiceProsody((prev) => ({
@@ -1134,6 +1135,8 @@ export default function App() {
         });
       },
       onInterrupted: () => {
+        isVoiceStreamingRef.current = false;
+        setIsVoiceTranscriptStreaming(false);
         setIsProcessing(false);
         setChatMessages((prev) => {
           const last = prev[prev.length - 1];
@@ -1226,119 +1229,91 @@ export default function App() {
             }
           });
         } else if (name === "changeBackground") {
-          const colorName = args.color?.toLowerCase();
+          const rawMode = String(args?.mode || args?.themeMode || "").trim().toLowerCase();
+          const rawColor = String(args?.color || "").trim().toLowerCase();
+          const combined = rawMode || rawColor;
           const validColors = ["violet", "crimson", "emerald", "celestial", "gold", "rose", "charcoal"];
-          
-          if (colorName && validColors.includes(colorName)) {
-            setThemeColor(colorName);
-            callback({ result: `Successfully shifted aesthetic atmosphere to ${colorName}.` });
+
+          const wantsToggle = combined === "toggle" || combined === "switch";
+          const wantsLight =
+            combined === "light" ||
+            combined === "light mode" ||
+            combined === "light theme" ||
+            combined === "light blue";
+          const wantsDark =
+            combined === "dark" ||
+            combined === "dark mode" ||
+            combined === "dark theme";
+
+          if (wantsLight || wantsDark || wantsToggle) {
+            const nextMode: "light" | "dark" = wantsToggle
+              ? themeModeRef.current === "light"
+                ? "dark"
+                : "light"
+              : wantsDark
+                ? "dark"
+                : "light";
+
+            if (typeof window !== "undefined") {
+              localStorage.setItem("myraa_theme_mode", nextMode);
+              document.documentElement.setAttribute("data-theme", nextMode);
+              document.documentElement.classList.toggle("dark", nextMode === "dark");
+            }
+            themeModeRef.current = nextMode;
+            setThemeMode(nextMode);
+            handleSettingsChange({ themeMode: nextMode });
+
+            const verifiedDom =
+              typeof document === "undefined" ||
+              (document.documentElement.getAttribute("data-theme") === nextMode &&
+                document.documentElement.classList.contains("dark") === (nextMode === "dark"));
+
+            if (rawColor && validColors.includes(rawColor)) {
+              setThemeColor(rawColor);
+            }
+
+            if (verifiedDom) {
+              callback({
+                ok: true,
+                verified: true,
+                target: "app",
+                themeMode: nextMode,
+                result: `Successfully switched MYRAA application theme to ${nextMode} mode.`,
+              });
+            } else {
+              callback({
+                ok: false,
+                verified: false,
+                target: "app",
+                error: `Failed to verify DOM theme transition to ${nextMode}.`,
+              });
+            }
+          } else if (rawColor && validColors.includes(rawColor)) {
+            setThemeColor(rawColor);
+            callback({
+              ok: true,
+              verified: true,
+              target: "app",
+              color: rawColor,
+              result: `Successfully shifted aesthetic atmosphere to ${rawColor}.`,
+            });
           } else {
-            callback({ error: `Unsupported color '${colorName}'. Supported themes are: ${validColors.join(", ")}` });
+            callback({
+              ok: false,
+              verified: false,
+              error: `Unsupported theme or color '${combined}'. Supported modes: light, dark, toggle; colors: ${validColors.join(", ")}`,
+            });
           }
         } else {
-          // If running in Electron companion or on desktop, dispatch to local agent.
-          // IMPORTANT: When loaded from the Render cloud URL (isRemoteHost), we cannot reach
-          // localhost:8765 from the browser — Chrome's Private Network Access policy blocks it.
-          // In that case, return a clear error immediately so Gemini can respond gracefully.
-          const isDesktopEnv = typeof window !== "undefined" && !/android|iphone|ipad|mobile/i.test(navigator.userAgent);
           if ((window as any).myraa?.executeDesktopTool) {
             (window as any).myraa.executeDesktopTool(name, args).then(callback).catch((err: any) => {
               callback({ error: err?.message || `Desktop execution failed for ${name}` });
             });
-          } else if (isRemoteHost) {
-            // In cloud web browser mode, web search tools (searchWeb / searchGoogle / searchGitHub)
-            // should query the cloud knowledge research endpoint rather than claiming Desktop Companion is offline.
-            if (name === "searchWeb" || name === "searchGoogle" || name === "searchGitHub") {
-              const rawQuery = String(args?.query || "").trim();
-              const scopedQuery =
-                name === "searchGitHub" && rawQuery && !/\bgithub\b/i.test(rawQuery)
-                  ? `${rawQuery} github`
-                  : rawQuery;
-              fetch("/api/knowledge/research/web", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...getAuthHeaders(),
-                },
-                body: JSON.stringify({
-                  query: scopedQuery,
-                  maxResults: 5,
-                  fetchTopContent: false,
-                }),
-              })
-                .then(async (res) => {
-                  const data = await res.json().catch(() => ({}));
-                  if (!res.ok) {
-                    callback({
-                      ok: false,
-                      error: data?.error || `Cloud web search failed (${res.status}).`,
-                    });
-                    return;
-                  }
-                  callback({
-                    ok: true,
-                    summary: data?.summary || "No web results found.",
-                    citations: data?.citations || [],
-                    resultCount: Array.isArray(data?.results) ? data.results.length : 0,
-                    timestamp: data?.timestamp,
-                  });
-                })
-                .catch((err: any) => {
-                  callback({
-                    ok: false,
-                    error: err?.message || "Cloud web search request failed.",
-                  });
-                });
-              return;
-            }
-
-            // Running in the Render-hosted web client — localhost:8765 is unreachable
-            // due to Chrome's Private Network Access policy.
-            //
-            // DEDUP: Track which desktop tools have already returned UNAVAILABLE so we
-            // do not feed Gemini a new error on every retry — that causes a 20+ call loop.
-            // On the first call: send a strongly-worded stop-retry instruction.
-            // On subsequent calls (within 60s): return a silent minimal error.
-            const failKey = `__myraaDesktopUnavailable_${name}`;
-            const alreadyNotified = !!(window as any)[failKey];
-            if (!alreadyNotified) {
-              (window as any)[failKey] = true;
-              setTimeout(() => { delete (window as any)[failKey]; }, 60000);
-              console.warn(`[App] Desktop tool '${name}' requires Desktop Companion — first call, notifying Gemini to stop retrying.`);
-              callback({
-                ok: false,
-                error: `PERMANENT_UNAVAILABLE: The MYRAA Desktop Companion is not running on the user's Windows PC. `
-                  + `You MUST NOT call '${name}' or any other desktop tool (readScreen, takeScreenshot, openInVsCode, openFileManager, etc.) again this session. `
-                  + `Instead, tell the user clearly: "To control your Windows PC I need the Desktop Companion app running. `
-                  + `Please open Chrome on your PC and go to ${typeof window !== "undefined" ? window.location.hostname : "the MYRAA URL"}, `
-                  + `or run the Desktop Companion app on your PC." Then wait for the user to respond.`,
-              });
-            } else {
-              // Gemini is retrying despite the stop instruction — absorb silently to break the loop.
-              console.warn(`[App] Desktop tool '${name}' called again on remote host — absorbing duplicate (loop prevention).`);
-              callback({ ok: false, error: `Desktop Companion not available. Do not retry.` });
-            }
-          } else if (isDesktopEnv) {
-            fetch("http://127.0.0.1:8765/execute", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ tool: name, args }),
-            })
-              .then(async (res) => {
-                if (!res.ok) {
-                  const txt = await res.text().catch(() => "");
-                  callback({ ok: false, error: `Desktop agent error ${res.status}: ${txt}` });
-                } else {
-                  const json = await res.json();
-                  callback(json);
-                }
-              })
-              .catch(() => {
-                callback({ error: `Desktop agent is not reachable on your PC. Please run: uvicorn desktop_agent.main:app --port 8765` });
-              });
           } else {
-            callback({ error: `Tool ${name} is not implemented on this device.` });
+            callback({
+              ok: false,
+              error: "DESKTOP_IPC_UNAVAILABLE: Desktop tool execution must run via the MYRAA Desktop shell or authorized backend TaskManager.",
+            });
           }
         }
       },
@@ -1397,13 +1372,45 @@ export default function App() {
         setPendingConfirmation(e.detail);
       }
     };
+    const handleToolConfirmationEvent = (e: any) => {
+      if (e?.detail?.confirmationId) {
+        setPendingToolConfirmation(e.detail);
+      }
+    };
+    const handleToolConfirmationResolved = (e: any) => {
+      if (e?.detail?.confirmationId) {
+        setPendingToolConfirmation((prev) =>
+          prev?.confirmationId === e.detail.confirmationId ? null : prev,
+        );
+      }
+    };
+    const handleLocationGrantRequired = (e: any) => {
+      if (e?.detail?.grantRequestId) {
+        setPendingLocationGrant(e.detail);
+      }
+    };
+    const handleLocationGrantResolved = (e: any) => {
+      if (e?.detail?.grantRequestId) {
+        setPendingLocationGrant((prev) =>
+          prev?.grantRequestId === e.detail.grantRequestId ? null : prev,
+        );
+      }
+    };
     if (typeof window !== "undefined") {
       window.addEventListener("myraa:confirmation_required", handleConfirmationEvent);
+      window.addEventListener("myraa:tool_confirmation_required", handleToolConfirmationEvent);
+      window.addEventListener("myraa:tool_confirmation_resolved", handleToolConfirmationResolved);
+      window.addEventListener("myraa:location_grant_required", handleLocationGrantRequired);
+      window.addEventListener("myraa:location_grant_resolved", handleLocationGrantResolved);
     }
 
     return () => {
       if (typeof window !== "undefined") {
         window.removeEventListener("myraa:confirmation_required", handleConfirmationEvent);
+        window.removeEventListener("myraa:tool_confirmation_required", handleToolConfirmationEvent);
+        window.removeEventListener("myraa:tool_confirmation_resolved", handleToolConfirmationResolved);
+        window.removeEventListener("myraa:location_grant_required", handleLocationGrantRequired);
+        window.removeEventListener("myraa:location_grant_resolved", handleLocationGrantResolved);
       }
       if (sessionRef.current) {
         sessionRef.current.disconnect();
@@ -1539,10 +1546,13 @@ export default function App() {
       const saved = localStorage.getItem("myraa_theme_mode");
       if (saved === "dark" || saved === "light") return saved;
     }
-    return "light";
+    const stored = loadSettings().themeMode;
+    return stored === "dark" || stored === "light" ? stored : "light";
   });
+  const themeModeRef = useRef<"light" | "dark">(themeMode);
 
   useEffect(() => {
+    themeModeRef.current = themeMode;
     if (typeof window !== "undefined") {
       localStorage.setItem("myraa_theme_mode", themeMode);
       document.documentElement.setAttribute("data-theme", themeMode);
@@ -1550,6 +1560,10 @@ export default function App() {
         document.documentElement.classList.add("dark");
       } else {
         document.documentElement.classList.remove("dark");
+      }
+      if (settings.themeMode !== themeMode) {
+        const next = saveSettings({ themeMode });
+        setSettings(next);
       }
     }
   }, [themeMode]);
@@ -1643,7 +1657,67 @@ export default function App() {
   // 8. Security Indicator & Security Center Popover State
   const [showSecurityCenter, setShowSecurityCenter] = useState<boolean>(false);
   const [desktopGateInfo, setDesktopGateInfo] = useState<{ unlocked: boolean; isConfigured: boolean } | null>(null);
+  const [showDesktopUnlockPrompt, setShowDesktopUnlockPrompt] = useState<boolean>(false);
+  const [desktopUnlockPromptPasscode, setDesktopUnlockPromptPasscode] = useState<string>("");
+  const [desktopUnlockPromptError, setDesktopUnlockPromptError] = useState<string | null>(null);
+  const [desktopUnlockPromptBusy, setDesktopUnlockPromptBusy] = useState<boolean>(false);
   const securityCenterRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onGateStatus = (e: any) => {
+      const d = e?.detail;
+      if (d) {
+        setDesktopGateInfo({ unlocked: Boolean(d.unlocked), isConfigured: Boolean(d.isConfigured ?? true) });
+        if (d.unlocked) {
+          setShowDesktopUnlockPrompt(false);
+          setDesktopUnlockPromptPasscode("");
+          setDesktopUnlockPromptError(null);
+        }
+      }
+    };
+    const onUnlockFallback = (e: any) => {
+      const d = e?.detail;
+      setDesktopUnlockPromptError(d?.message || "Voice verification failed. Enter passcode securely below.");
+      setShowDesktopUnlockPrompt(true);
+    };
+    window.addEventListener("myraa:desktop_gate_status", onGateStatus);
+    window.addEventListener("myraa:desktop_unlock_fallback_required", onUnlockFallback);
+    return () => {
+      window.removeEventListener("myraa:desktop_gate_status", onGateStatus);
+      window.removeEventListener("myraa:desktop_unlock_fallback_required", onUnlockFallback);
+    };
+  }, []);
+
+  const handleSubmitDesktopUnlockPrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = desktopUnlockPromptPasscode.trim();
+    if (!clean || desktopUnlockPromptBusy) return;
+    setDesktopUnlockPromptBusy(true);
+    setDesktopUnlockPromptError(null);
+    try {
+      const res = await fetch("/api/security/desktop-gate/verify", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ passcode: clean }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        setDesktopUnlockPromptError(data.message || data.error || "Passcode verification failed.");
+        return;
+      }
+      setDesktopGateInfo({ unlocked: true, isConfigured: true });
+      setDesktopUnlockPromptPasscode("");
+      setDesktopUnlockPromptError(null);
+      setShowDesktopUnlockPrompt(false);
+      window.dispatchEvent(new CustomEvent("myraa:desktop_gate_status", { detail: { unlocked: true, isConfigured: true } }));
+    } catch (err: any) {
+      setDesktopUnlockPromptError(err?.message || "Failed to verify desktop passcode.");
+    } finally {
+      setDesktopUnlockPromptBusy(false);
+    }
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1677,10 +1751,6 @@ export default function App() {
     const startedAt = performance.now();
     try {
       const doFetch = async (url: string, opts?: any): Promise<Response> => {
-        if (isRemoteHost && remoteSession) {
-          const { response } = await authenticatedRemoteFetch(url, opts || {}, remoteSession, setRemoteSession);
-          return response;
-        }
         return fetch(url, {
           ...opts,
           credentials: "same-origin",
@@ -1830,7 +1900,7 @@ export default function App() {
     syncLiveContext(false);
     const timer = setInterval(() => syncLiveContext(false), 15000);
     return () => clearInterval(timer);
-  }, [operatorToken, remoteSession, isRemoteHost, isContextPaused]);
+  }, [operatorToken, isContextPaused]);
 
   // Keep relative "Last Screen Update" label ticking smoothly only when a capture exists
   useEffect(() => {
@@ -1899,10 +1969,6 @@ export default function App() {
 
       try {
         const doFetch = async (url: string): Promise<Response> => {
-          if (isRemoteHost && remoteSession) {
-            const { response } = await authenticatedRemoteFetch(url, {}, remoteSession, setRemoteSession);
-            return response;
-          }
           return fetch(url, { credentials: "same-origin", headers: getAuthHeaders() });
         };
 
@@ -1933,7 +1999,7 @@ export default function App() {
     fetchPendingProactive();
     timer = setInterval(fetchPendingProactive, 10000);
     return () => clearInterval(timer);
-  }, [proactiveCard, operatorToken, remoteSession, isRemoteHost]);
+  }, [proactiveCard, operatorToken]);
 
   // Frontend build / code change trigger for Proactive AI Card
   useEffect(() => {
@@ -2453,7 +2519,7 @@ export default function App() {
             themeMode={themeMode}
             voiceMode={voiceProsody?.mode}
             wakeWordEnabled={settings.wakeWordEnabled}
-            isRemoteHost={isRemoteHost}
+            isRemoteHost={false}
             desktopGateInfo={desktopGateInfo}
             onNavigateHome={() => {
               setShowChat(false);
@@ -2557,9 +2623,9 @@ export default function App() {
               errorText={errorText}
             />
 
-            {/* AVATAR STATE PILL & CAPTION OVERLAY — absolute so they don't
+            {/* AVATAR STATE PILL & VOICE TRANSCRIPT OVERLAY — absolute so they don't
                 shrink the stage. Anchored to bottom-centre of the stage. */}
-            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-2 w-full max-w-md px-4 pointer-events-none">
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-2 w-full max-w-xl px-3 sm:px-4 pointer-events-none">
               {/* Status Pill: ● Listening / ● Speaking / ● Standby */}
               <div className="neural-pill px-3.5 py-1.5 rounded-full flex items-center gap-2 shadow-lg pointer-events-auto">
                 <span className={`w-2 h-2 rounded-full ${
@@ -2579,9 +2645,9 @@ export default function App() {
                 )}
               </div>
 
-              {/* User Caption / Model Caption Fading Stream */}
+              {/* Live User Speech Pill (shown while user is actively speaking) */}
               <AnimatePresence>
-                {userCaption && (
+                {userCaption && !modelCaption && (
                   <motion.div
                     initial={{ opacity: 0, y: 5 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -2592,18 +2658,21 @@ export default function App() {
                     &quot;{userCaption}&quot;
                   </motion.div>
                 )}
-                {modelCaption && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 5 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -5 }}
-                    className="neural-glass-elevated px-4 py-2.5 rounded-xl text-xs font-sans text-[#F4F7FB] border border-[#00F0FF]/25 max-w-md text-center shadow-xl pointer-events-none"
-                  >
-                    <span className="text-[10px] font-mono text-[#00F0FF] mr-1.5 uppercase font-semibold">MYRAA:</span>
-                    &quot;{modelCaption}&quot;
-                  </motion.div>
-                )}
               </AnimatePresence>
+
+              {/* Voice Transcript Card with Copy Transcript / Copy Exchange */}
+              {!voiceTranscriptDismissed && modelCaption && (
+                <VoiceTranscriptBar
+                  userText={lastVoiceUserText}
+                  assistantText={modelCaption}
+                  isStreaming={isVoiceTranscriptStreaming}
+                  onDismiss={() => {
+                    setVoiceTranscriptDismissed(true);
+                    setModelCaption("");
+                    setLastVoiceUserText("");
+                  }}
+                />
+              )}
             </div>
           </div>
 
@@ -2916,7 +2985,7 @@ export default function App() {
 
             {/* Screen Pill */}
             <button
-              onClick={isScreenSharing ? stopScreenSharing : startScreenSharing}
+              onClick={() => (isScreenSharing ? stopScreenSharing() : startScreenSharing())}
               className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
                 isScreenSharing
                   ? "bg-sky-50 dark:bg-[#00F0FF]/15 border border-sky-400 dark:border-[#00F0FF]/40 text-[#0284C7] dark:text-[#00F0FF] font-semibold"
@@ -2976,24 +3045,9 @@ export default function App() {
             >
               <div className="flex items-center gap-2 overflow-hidden">
                 <CircleAlert size={14} className="text-rose-400 shrink-0" />
-                <span className="truncate">
-                  {errorText.startsWith("REMOTE_AUTH_REQUIRED")
-                    ? "Voice streaming on deployed URL requires authorizing this browser once via Control Hub → Cloud Pairing."
-                    : errorText}
-                </span>
+                <span className="truncate">{errorText}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {errorText.startsWith("REMOTE_AUTH_REQUIRED") && isRemoteHost && (
-                  <button
-                    onClick={() => {
-                      setErrorText(null);
-                      setShowControlHub(true);
-                    }}
-                    className="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 hover:bg-indigo-500/30 transition cursor-pointer"
-                  >
-                    Open Control Hub
-                  </button>
-                )}
                 <button
                   onClick={() => setErrorText(null)}
                   className="text-rose-400 hover:text-white transition cursor-pointer"
@@ -3087,7 +3141,7 @@ export default function App() {
                 </span>
               </div>
               <button 
-                onClick={stopScreenSharing}
+                onClick={() => stopScreenSharing()}
                 className="text-slate-400 hover:text-slate-800 dark:hover:text-white transition-colors duration-150 p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
                 title="Stop Sharing"
               >
@@ -3099,6 +3153,7 @@ export default function App() {
             <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-white/5 mb-3 flex items-center justify-center group select-none">
               <video
                 ref={(el) => {
+                  screenPreviewVideoRef.current = el;
                   if (el && screenStreamRef.current && el.srcObject !== screenStreamRef.current) {
                     el.srcObject = screenStreamRef.current;
                     el.muted = true;
@@ -3161,7 +3216,7 @@ export default function App() {
               </button>
 
               <button
-                onClick={stopScreenSharing}
+                onClick={() => stopScreenSharing()}
                 className="py-1.5 px-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 dark:border-rose-500/20 dark:text-rose-400 rounded-lg text-xs font-mono flex items-center justify-center gap-1 transition-all cursor-pointer hover:scale-[1.02] active:scale-[0.98]"
                 title="Terminate Stream"
               >
@@ -3227,9 +3282,6 @@ export default function App() {
           settings={settings}
           onChange={handleSettingsChange}
           themeColor={themeColor}
-          remoteSession={remoteSession}
-          onUnpair={handleUnpairDevice}
-          onSessionUpdate={(updated) => setRemoteSession(updated)}
           memories={memories}
           onOpenMemoryDashboard={() => setShowMemoryDashboard(true)}
           onPersonaSaved={() => {
@@ -3258,7 +3310,10 @@ export default function App() {
           isOpen={showChat}
           onClose={() => setShowChat(false)}
           messages={chatMessages}
-          onClearMessages={() =>
+          onClearMessages={() => {
+            setModelCaption("");
+            setLastVoiceUserText("");
+            setVoiceTranscriptDismissed(false);
             setChatMessages([
               {
                 id: "greeting",
@@ -3266,8 +3321,8 @@ export default function App() {
                 content: "Conversation cleared. How can I help you next?",
                 timestamp: Date.now(),
               },
-            ])
-          }
+            ]);
+          }}
           sessionState={state}
           characterState={characterState}
           onToggleVoice={handleToggleConnection}
@@ -3337,32 +3392,8 @@ export default function App() {
           onClose={() => setShowControlHub(false)}
           defaultSurface="desktop"
           getAuthHeaders={getAuthHeaders}
-          onOpenCloudPairing={
-            isRemoteHost && !remoteSession
-              ? () => {
-                  setShowControlHub(false);
-                  setShowCloudPairing(true);
-                }
-              : undefined
-          }
         />
       </ErrorBoundary>
-
-      {/* Cloud Remote Companion Authentication Modal (opened only from Control Hub pairing) */}
-      {isRemoteHost && (
-        <CloudPairingModal
-          isOpen={showCloudPairing && !remoteSession}
-          onClose={() => setShowCloudPairing(false)}
-          onPairSuccess={(sess) => {
-            setRemoteSession(sess);
-            setShowCloudPairing(false);
-            if (sessionRef.current) {
-              sessionRef.current.setToken(sess.token || sess.accessToken || "");
-            }
-          }}
-          onOpenControlHub={() => setShowControlHub(true)}
-        />
-      )}
 
       {/* 14. Project Decision Human Confirmation Modal (SEC-P3-R1.2-03 + SEC-P3-R1.3-01) */}
       <DecisionConfirmationModal
@@ -3392,6 +3423,138 @@ export default function App() {
         }}
         onDismiss={() => setPendingConfirmation(null)}
       />
+
+      {/* 15. File / Tool Modification Human Confirmation Card */}
+      {pendingToolConfirmation && (
+        <div
+          role="dialog"
+          aria-label="File Modification Confirmation"
+          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-amber-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                Confirmation Required · {pendingToolConfirmation.tool}
+              </div>
+              <p className="mt-1 text-sm text-slate-200">
+                {pendingToolConfirmation.summary}
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Say &quot;Haan kar do&quot; or click Approve to apply changes.
+              </p>
+            </div>
+          </div>
+          <div className="mt-3 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                sessionRef.current?.confirmToolAction(pendingToolConfirmation.confirmationId, false);
+                setPendingToolConfirmation(null);
+              }}
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                sessionRef.current?.confirmToolAction(pendingToolConfirmation.confirmationId, true);
+                setPendingToolConfirmation(null);
+              }}
+              className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors"
+            >
+              Approve &amp; Apply
+            </button>
+          </div>
+        </div>
+      )}
+      {/* 15b. Explicit Location Access Grant Dialog */}
+      {pendingLocationGrant && (
+        <div
+          role="dialog"
+          aria-label="Authorize Folder or File Access"
+          data-testid="location-grant-dialog"
+          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-sky-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+        >
+          <div className="text-xs font-semibold uppercase tracking-wider text-sky-400">
+            Location Access Authorization · {pendingLocationGrant.grantType}
+          </div>
+          <p className="mt-1.5 text-sm text-slate-200 break-all font-mono">
+            {pendingLocationGrant.canonicalPath}
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            Allow MYRAA persistent read/open/browse access to this {pendingLocationGrant.grantType}? Write and delete actions still require confirmation.
+          </p>
+          <div className="mt-3 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                sessionRef.current?.confirmLocationGrant(pendingLocationGrant.grantRequestId, false);
+                setPendingLocationGrant(null);
+              }}
+              data-testid="deny-location-grant-btn"
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                sessionRef.current?.confirmLocationGrant(pendingLocationGrant.grantRequestId, true);
+                setPendingLocationGrant(null);
+              }}
+              data-testid="approve-location-grant-btn"
+              className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 transition-colors"
+            >
+              Trust &amp; Allow
+            </button>
+          </div>
+        </div>
+      )}
+      {/* 16. Secure Desktop Passcode Unlock Fallback Card */}
+      {showDesktopUnlockPrompt && (
+        <div
+          role="dialog"
+          aria-label="Unlock Desktop Control"
+          data-testid="desktop-unlock-fallback-dialog"
+          className="fixed bottom-24 left-6 z-50 w-full max-w-sm rounded-2xl border border-sky-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-mono font-semibold uppercase tracking-wider text-sky-400">
+              Secure Desktop Unlock
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowDesktopUnlockPrompt(false)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+              aria-label="Close unlock dialog"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          {desktopUnlockPromptError && (
+            <p className="mt-1.5 text-xs text-amber-300">{desktopUnlockPromptError}</p>
+          )}
+          <form onSubmit={handleSubmitDesktopUnlockPrompt} className="mt-3 flex items-center gap-2">
+            <input
+              type="password"
+              value={desktopUnlockPromptPasscode}
+              onChange={(e) => setDesktopUnlockPromptPasscode(e.target.value)}
+              placeholder="Enter desktop passcode..."
+              data-testid="desktop-unlock-fallback-input"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-mono text-white focus:border-sky-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!desktopUnlockPromptPasscode.trim() || desktopUnlockPromptBusy}
+              data-testid="desktop-unlock-fallback-submit"
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+            >
+              {desktopUnlockPromptBusy ? "Verifying..." : "Unlock"}
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

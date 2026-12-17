@@ -209,7 +209,26 @@ export class SecurityEventStream extends EventEmitter {
       case "PATH_TRAVERSAL_ATTEMPT":
         return "PATH_TRAVERSAL_ATTEMPT";
       case "ARGUMENT_VIOLATION":
-        if (lowerReason.includes("traversal") || lowerReason.includes("outside the authorized workspace")) {
+        if (
+          lowerReason.includes("operational tool failure") ||
+          lowerReason.includes("browser_dependency_missing") ||
+          lowerReason.includes("browser_binary_missing") ||
+          lowerReason.includes("browser_timeout") ||
+          lowerReason.includes("browser_navigation_failed") ||
+          lowerReason.includes("browser_process_exited") ||
+          lowerReason.includes("browser_launch_failed") ||
+          lowerReason.includes("network_dns_error") ||
+          lowerReason.includes("desktop_agent_unavailable")
+        ) {
+          return "SUSPICIOUS_TOOL_CALL";
+        }
+        if (
+          !lowerReason.includes("location_not_authorized") &&
+          !lowerReason.includes("location not yet authorized") &&
+          (lowerReason.includes("traversal") ||
+            lowerReason.includes("junction escape") ||
+            lowerReason.includes("outside the authorized workspace"))
+        ) {
           return "PATH_TRAVERSAL_ATTEMPT";
         }
         if (lowerReason.includes("ssrf") || lowerReason.includes("target url is restricted") || lowerReason.includes("loopback")) {
@@ -228,6 +247,22 @@ export class SecurityEventStream extends EventEmitter {
       case "MULTIPLE_PERMISSION_FAILURES":
         return "MULTIPLE_PERMISSION_FAILURES";
       case "TOOL_BLOCKED":
+        if (
+          lowerReason.includes("operational tool failure") ||
+          lowerReason.includes("browser_dependency_missing") ||
+          lowerReason.includes("browser_binary_missing") ||
+          lowerReason.includes("browser_timeout") ||
+          lowerReason.includes("browser_navigation_failed") ||
+          lowerReason.includes("browser_process_exited") ||
+          lowerReason.includes("browser_launch_failed") ||
+          lowerReason.includes("network_dns_error") ||
+          lowerReason.includes("desktop_agent_unavailable") ||
+          lowerReason.includes("windows os permission denied") ||
+          lowerReason.includes("location_not_authorized") ||
+          lowerReason.includes("location not yet authorized")
+        ) {
+          return "SUSPICIOUS_TOOL_CALL";
+        }
         if (lowerReason.includes("permission") || lowerReason.includes("role '")) {
           return "MULTIPLE_PERMISSION_FAILURES";
         }

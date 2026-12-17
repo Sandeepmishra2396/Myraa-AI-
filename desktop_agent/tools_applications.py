@@ -443,10 +443,16 @@ def open_application(args: Dict[str, Any]) -> Dict[str, Any]:
 
     target = args.get("path") or args.get("file") or args.get("folder") or args.get("target")
     if target:
-        from .tools_files import _resolve_folder
+        from .tools_files import _ensure_safe, _resolve_file, _resolve_folder
         try:
-            resolved = _resolve_folder(str(target))
+            raw_t = str(target).strip()
+            resolved = _resolve_folder(raw_t)
+            if not resolved.exists():
+                resolved = _resolve_file(raw_t)
+            _ensure_safe(resolved, allow_drive_root=True)
             extra_args.append(str(resolved))
+        except ToolError:
+            raise
         except Exception:
             extra_args.append(str(target))
 
@@ -483,30 +489,47 @@ def open_application(args: Dict[str, Any]) -> Dict[str, Any]:
 @register("openInVsCode")
 def open_in_vscode(args: Dict[str, Any]) -> Dict[str, Any]:
     """Open a file or project folder in Visual Studio Code."""
-    path_arg = args.get("path") or args.get("folder") or args.get("file") or os.getcwd()
+    path_arg = (
+        args.get("path")
+        or args.get("folderPath")
+        or args.get("filePath")
+        or args.get("directory")
+        or args.get("folder")
+        or args.get("file")
+        or args.get("name")
+        or os.getcwd()
+    )
     from pathlib import Path
-    from .tools_files import _resolve_folder, _resolve_file
+    from .tools_files import _ensure_safe, _resolve_folder, _resolve_file
     raw = str(path_arg).strip()
     p = Path(raw)
-    if p.suffix:
+    if p.suffix and not raw.endswith(":"):
         try:
-            resolved = _resolve_file(raw)
+            resolved = _resolve_file(raw, must_exist=True)
         except Exception:
             resolved = _resolve_folder(raw)
     else:
         resolved = _resolve_folder(raw)
+    _ensure_safe(resolved, allow_drive_root=True, operation="read")
+    if not resolved.exists():
+        raise ToolError(f"File or folder does not exist: {resolved}")
     vscode_exe = _find_vscode_path()
     cmd = [vscode_exe]
     if args.get("new_window") or args.get("newWindow") or args.get("new") or args.get("new_win"):
         cmd.append("-n")
     cmd.append(str(resolved))
-    proc = subprocess.Popen(
-        cmd,
-        shell=False,
-        close_fds=True,
-        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            shell=False,
+            close_fds=True,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    except PermissionError as e:
+        raise ToolError(f"Windows OS permission denied: cannot open '{resolved}' in VS Code ({e}).") from e
+    except FileNotFoundError as e:
+        raise ToolError("VS Code executable not found on this machine.") from e
     try:
         from .tools_windows import wait_and_bring_to_foreground
         wait_and_bring_to_foreground(
@@ -534,6 +557,15 @@ def close_application(args: Dict[str, Any]) -> Dict[str, Any]:
         raise ToolError("Parameter 'name' (application name) is required.")
     spec = _resolve_app(str(name))
     image = spec["image"]
+
+    # File Explorer runs as the Windows desktop shell; close its open Explorer windows cleanly.
+    if image.lower() == "explorer.exe" and platform.system() == "Windows":
+        from .tools_windows import _close_all_explorer_windows
+        closed_count = _close_all_explorer_windows()
+        time.sleep(0.2)
+        if closed_count > 0:
+            return {"result": f"Closed {closed_count} File Explorer window(s)."}
+        return {"result": "No open File Explorer window was found."}
     # Graceful close first (WM_CLOSE via taskkill), then force if requested.
     graceful_flag = "" if force else ""
     force_flag = " /F" if force else ""

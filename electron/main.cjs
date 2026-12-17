@@ -23,7 +23,7 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const net = require('net');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createPrivilegedIpcWrapper } = require('./IpcSecurityGate.cjs');
@@ -129,17 +129,25 @@ if (!gotSingleInstanceLock) {
 // ---------------------------------------------------------------------------
 // Dynamic Local Port Selection (3000 -> 3001 -> ... -> 3019)
 // ---------------------------------------------------------------------------
-function testPortFree(port, host = '127.0.0.1') {
+function testPortFreeOnHost(port, host) {
   return new Promise((resolve) => {
     const tester = net.createServer();
-    tester.once('error', () => {
-      resolve(false);
-    });
-    tester.once('listening', () => {
-      tester.close(() => resolve(true));
-    });
-    tester.listen(port, host);
+    tester.once('error', () => resolve(false));
+    tester.once('listening', () => tester.close(() => resolve(true)));
+    tester.listen({ port, host, exclusive: true });
   });
+}
+
+async function testPortFree(port, host = '127.0.0.1') {
+  // Check both loopback and wildcard (0.0.0.0) with exclusive binding so Windows
+  // does not report a port as free when another server listens on 0.0.0.0:port.
+  const freeLocal = await testPortFreeOnHost(port, host);
+  if (!freeLocal) return false;
+  if (host !== '0.0.0.0') {
+    const freeAny = await testPortFreeOnHost(port, '0.0.0.0');
+    if (!freeAny) return false;
+  }
+  return true;
 }
 
 async function findAvailableLocalPort(startPort = 3000, endPort = 3019, host = '127.0.0.1') {
@@ -169,7 +177,7 @@ function resolveServerBundlePath() {
   return candidates[0];
 }
 
-function startLocalBackend(port) {
+function startLocalBackend(port, agentToken) {
   const serverScript = resolveServerBundlePath();
   if (!fs.existsSync(serverScript)) {
     logElectron(`Local backend bundle not found at ${serverScript}. Cannot start local backend process.`);
@@ -178,6 +186,9 @@ function startLocalBackend(port) {
 
   try {
     const dataDir = app.getPath('userData');
+    const resolvedToken = agentToken || getDesktopAgentAuthToken();
+    const launchSpec = resolveDesktopAgentLaunchSpec();
+    const resolvedAgentExe = resolveDesktopAgentPath();
     logElectron(`Starting local MYRAA Node backend on 127.0.0.1:${port} (script: "${serverScript}")...`);
 
     // In both dev and packaged desktop app, process.execPath has full Node.js runtime embedded
@@ -192,10 +203,16 @@ function startLocalBackend(port) {
         NODE_ENV: 'production',
         SORA_LAUNCHED_BY: 'electron',
         MYRAA_LOCAL_DESKTOP: 'true',
+        MYRAA_AGENT_MANAGED_BY_ELECTRON: '1',
         MYRAA_LOCAL_BACKEND_PORT: String(port),
         MYRAA_LOCAL_BACKEND_URL: `http://127.0.0.1:${port}`,
         MYRAA_DATA_DIR: dataDir,
         SORA_DATA_DIR: dataDir,
+        MYRAA_AGENT_AUTH_TOKEN: resolvedToken,
+        SORA_AGENT_AUTH_TOKEN: resolvedToken,
+        ...(launchSpec && launchSpec.kind === 'exe' && fs.existsSync(resolvedAgentExe)
+          ? { SORA_AGENT_EXE: resolvedAgentExe }
+          : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -296,8 +313,12 @@ function waitForLocalBackend(port, timeoutMs = 25000) {
 }
 
 // ---------------------------------------------------------------------------
-// Bundled Native Desktop Agent Lifecycle (myraa-agent.exe)
+// Bundled Native Desktop Agent Lifecycle (myraa-agent.exe / Python fallback)
 // ---------------------------------------------------------------------------
+let agentEnsurePromise = null;
+let cachedAgentToken = null;
+let spawnedAgentPid = null;
+
 function resolveDesktopAgentPath() {
   const candidates = [
     path.join(process.resourcesPath || '', 'agent', 'myraa-agent.exe'),
@@ -305,51 +326,222 @@ function resolveDesktopAgentPath() {
     path.join(__dirname, '..', 'agent_dist', 'myraa-agent', 'myraa-agent.exe'),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (c && fs.existsSync(c)) return c;
   }
   return candidates[0];
 }
 
+function resolveDesktopAgentLaunchSpec() {
+  const exePath = resolveDesktopAgentPath();
+  // In packaged builds, prefer the bundled PyInstaller agent exe; in dev source mode,
+  // prefer the live Python source runtime so desktop_agent edits and dependencies match.
+  if (app.isPackaged && exePath && fs.existsSync(exePath)) {
+    return { command: exePath, args: [], cwd: path.dirname(exePath), kind: 'exe' };
+  }
+
+  // Fallback to Python runtime when running from source or when bundled exe is unavailable
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const pyCandidates = [
+    process.env.SORA_PYTHON,
+    localAppData ? path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe') : '',
+    localAppData ? path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe') : '',
+    'python',
+    'python3',
+  ].filter(Boolean);
+
+  for (const py of pyCandidates) {
+    try {
+      const res = spawnSync(py, ['--version'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+      if (res.status === 0) {
+        const runAgentPy = path.join(APP_ROOT, 'run_agent.py');
+        const launchArgs = fs.existsSync(runAgentPy)
+          ? [runAgentPy]
+          : ['-m', 'uvicorn', 'desktop_agent.main:app', '--host', '127.0.0.1', '--port', '8765'];
+        return { command: py, args: launchArgs, cwd: APP_ROOT, kind: 'python' };
+      }
+    } catch {
+      /* continue */
+    }
+  }
+
+  if (exePath && fs.existsSync(exePath)) {
+    return { command: exePath, args: [], cwd: path.dirname(exePath), kind: 'exe' };
+  }
+  return null;
+}
+
 function getDesktopAgentAuthToken() {
+  if (cachedAgentToken) {
+    return cachedAgentToken;
+  }
   if (process.env.MYRAA_AGENT_AUTH_TOKEN && process.env.MYRAA_AGENT_AUTH_TOKEN.trim()) {
-    return process.env.MYRAA_AGENT_AUTH_TOKEN.trim();
+    cachedAgentToken = process.env.MYRAA_AGENT_AUTH_TOKEN.trim();
+    process.env.SORA_AGENT_AUTH_TOKEN = cachedAgentToken;
+    return cachedAgentToken;
   }
   if (process.env.SORA_AGENT_AUTH_TOKEN && process.env.SORA_AGENT_AUTH_TOKEN.trim()) {
-    return process.env.SORA_AGENT_AUTH_TOKEN.trim();
+    cachedAgentToken = process.env.SORA_AGENT_AUTH_TOKEN.trim();
+    process.env.MYRAA_AGENT_AUTH_TOKEN = cachedAgentToken;
+    return cachedAgentToken;
   }
+
+  let dataDir = '';
   try {
-    const dataDir = app.getPath('userData');
-    const keyPath = path.join(dataDir, 'remote_secret.key');
-    if (fs.existsSync(keyPath)) {
-      const k = fs.readFileSync(keyPath, 'utf8').trim();
-      if (k) {
+    dataDir = app.getPath('userData');
+  } catch {
+    dataDir = path.join(__dirname, '..', 'data');
+  }
+
+  const userKeyPath = path.join(dataDir, 'remote_secret.key');
+  try {
+    if (fs.existsSync(userKeyPath)) {
+      const k = fs.readFileSync(userKeyPath, 'utf8').trim();
+      if (k.length >= 32) {
+        cachedAgentToken = k;
         process.env.MYRAA_AGENT_AUTH_TOKEN = k;
+        process.env.SORA_AGENT_AUTH_TOKEN = k;
         return k;
       }
     }
   } catch {}
+
   try {
     const localKeyPath = path.join(__dirname, '..', 'data', 'remote_secret.key');
     if (fs.existsSync(localKeyPath)) {
       const k = fs.readFileSync(localKeyPath, 'utf8').trim();
-      if (k) {
+      if (k.length >= 32) {
+        cachedAgentToken = k;
         process.env.MYRAA_AGENT_AUTH_TOKEN = k;
+        process.env.SORA_AGENT_AUTH_TOKEN = k;
+        try {
+          fs.mkdirSync(dataDir, { recursive: true });
+          fs.writeFileSync(userKeyPath, k, { encoding: 'utf8', mode: 0o600 });
+        } catch {}
         return k;
       }
     }
   } catch {}
+
   const token = crypto.randomBytes(32).toString('hex');
+  cachedAgentToken = token;
   process.env.MYRAA_AGENT_AUTH_TOKEN = token;
+  process.env.SORA_AGENT_AUTH_TOKEN = token;
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(userKeyPath, token, { encoding: 'utf8', mode: 0o600 });
+  } catch {}
   return token;
 }
 
-function startBundledDesktopAgent() {
-  const agentExe = resolveDesktopAgentPath();
+function httpGetJson(urlStr, headers = {}, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    try {
+      const req = http.get(urlStr, { headers, timeout: timeoutMs }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(raw); } catch {}
+          resolve({ statusCode: res.statusCode || 0, json });
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        resolve({ statusCode: 0, json: null });
+      });
+      req.on('error', () => {
+        resolve({ statusCode: 0, json: null });
+      });
+    } catch {
+      resolve({ statusCode: 0, json: null });
+    }
+  });
+}
 
-  if (!fs.existsSync(agentExe)) {
-    logElectron(`Bundled desktop agent not found at ${agentExe}; skipping agent spawn.`);
+async function probeDesktopAgent(agentToken) {
+  const health = await httpGetJson('http://127.0.0.1:8765/health', {}, 2000);
+  const data = health.json;
+  const healthOk = health.statusCode === 200 && Boolean(data && (data.status === 'ok' || data.status === 'online'));
+  if (!healthOk) {
+    return { healthOk: false, authOk: false, toolCount: 0, version: '1.0.0', statusCode: health.statusCode };
+  }
+
+  const tools = await httpGetJson(
+    'http://127.0.0.1:8765/tools',
+    { Authorization: `Bearer ${agentToken || getDesktopAgentAuthToken()}` },
+    2000,
+  );
+  return {
+    healthOk: true,
+    authOk: tools.statusCode === 200,
+    toolCount: data.tool_count || (Array.isArray(data.tools) ? data.tools.length : 0),
+    version: data.version || '1.0.0',
+    statusCode: tools.statusCode,
+  };
+}
+
+function killPidSync(pid) {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 4000 });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch { /* best-effort */ }
+}
+
+function reclaimStaleDesktopAgentPortIfOwned() {
+  if (agentProcess && !agentProcess.killed) {
+    killPidSync(agentProcess.pid);
+    agentProcess = null;
+  }
+  if (spawnedAgentPid) {
+    killPidSync(spawnedAgentPid);
+    spawnedAgentPid = null;
+  }
+  if (process.platform !== 'win32') return false;
+
+  try {
+    const ps = [
+      "$conns = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue;",
+      "foreach ($c in $conns) {",
+      "  $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c.OwningProcess) -ErrorAction SilentlyContinue;",
+      "  if ($p) {",
+      "    $cmd = [string]$p.CommandLine;",
+      "    $name = [string]$p.Name;",
+      "    if ($name -match 'myraa-agent' -or ($name -match '^python' -and ($cmd -match 'desktop_agent\\.main' -or $cmd -match 'run_agent\\.py'))) {",
+      "      Write-Output $p.ProcessId;",
+      "    }",
+      "  }",
+      "}",
+    ].join(' ');
+    const out = spawnSync('powershell', ['-NoProfile', '-Command', ps], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    const pids = String(out.stdout || '')
+      .split(/\r?\n/)
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0 && n !== process.pid);
+    for (const pid of pids) {
+      logElectron(`Reclaiming stale MYRAA desktop agent listener on 127.0.0.1:8765 (PID=${pid})...`);
+      killPidSync(pid);
+    }
+    return pids.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function spawnDesktopAgentChild() {
+  const spec = resolveDesktopAgentLaunchSpec();
+  if (!spec) {
+    logElectron('No bundled myraa-agent.exe or Python runtime found; desktop agent unavailable.');
     agentStatus = 'OFFLINE';
-    return;
+    return false;
   }
 
   try {
@@ -357,21 +549,26 @@ function startBundledDesktopAgent() {
     const agentToken = getDesktopAgentAuthToken();
     agentStatus = 'STARTING';
 
-    agentProcess = spawn(agentExe, [], {
-      cwd: path.dirname(agentExe),
+    agentProcess = spawn(spec.command, spec.args, {
+      cwd: spec.cwd,
       env: {
         ...process.env,
         MYRAA_AGENT_HOST: '127.0.0.1',
         MYRAA_AGENT_PORT: '8765',
         MYRAA_DATA_DIR: dataDir,
+        SORA_DATA_DIR: dataDir,
+        MYRAA_AGENT_HOST_MANAGED: '1',
         SORA_AGENT_HOST: '127.0.0.1',
         SORA_AGENT_PORT: '8765',
-        SORA_DATA_DIR: dataDir,
+        SORA_DATA_DIR_FALLBACK: path.join(APP_ROOT, 'data'),
         MYRAA_AGENT_AUTH_TOKEN: agentToken,
+        SORA_AGENT_AUTH_TOKEN: agentToken,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+
+    spawnedAgentPid = agentProcess.pid || null;
 
     agentProcess.stdout?.on('data', (chunk) => {
       logElectron(`[agent:out] ${chunk.toString()}`);
@@ -382,87 +579,119 @@ function startBundledDesktopAgent() {
     });
 
     agentProcess.on('exit', (code, signal) => {
-      logElectron(`Bundled desktop agent exited (code=${code}, signal=${signal})`);
+      logElectron(`Desktop agent exited (code=${code}, signal=${signal})`);
+      if (agentProcess && spawnedAgentPid === agentProcess.pid) {
+        spawnedAgentPid = null;
+      }
       agentProcess = null;
+
+      // Check synchronously next tick whether port 8765 is still validly owned or truly offline
+      if (isQuitting) {
+        agentStatus = 'OFFLINE';
+        return;
+      }
+
       agentStatus = 'OFFLINE';
       broadcastSystemStatus();
 
-      // Auto-recovery with bounded retries if unexpected crash occurred
-      if (!isQuitting && agentRestartCount < MAX_CHILD_RESTARTS) {
+      if (agentRestartCount < MAX_CHILD_RESTARTS && !agentEnsurePromise) {
         agentRestartCount++;
         const backoffMs = agentRestartCount * 1200;
         logElectron(`Attempting auto-recovery of desktop agent (attempt ${agentRestartCount}/${MAX_CHILD_RESTARTS}) in ${backoffMs}ms...`);
-        setTimeout(async () => {
+        setTimeout(() => {
           if (isQuitting) return;
-          startBundledDesktopAgent();
-          try {
-            await waitForDesktopAgent(10000);
-            broadcastSystemStatus();
-          } catch (err) {
-            logElectron(`Agent recovery attempt failed: ${err.message}`);
-          }
+          ensureDesktopAgentStarted(false).catch((err) => {
+            logElectron(`Agent recovery attempt failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
         }, backoffMs);
       }
     });
 
-    logElectron(`Bundled desktop agent spawned (PID=${agentProcess.pid}, path="${agentExe}")`);
+    logElectron(`Desktop agent spawned via ${spec.kind} (PID=${agentProcess.pid}, cmd="${spec.command}")`);
+    return true;
   } catch (err) {
-    logElectron(`Failed to spawn bundled desktop agent: ${err instanceof Error ? err.message : String(err)}`);
+    logElectron(`Failed to spawn desktop agent: ${err instanceof Error ? err.message : String(err)}`);
     agentStatus = 'ERROR';
+    return false;
   }
 }
 
-function waitForDesktopAgent(timeoutMs = 15000) {
+function startBundledDesktopAgent() {
+  return spawnDesktopAgentChild();
+}
+
+async function waitForDesktopAgent(timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
-  const targetUrl = 'http://127.0.0.1:8765/health';
+  const agentToken = getDesktopAgentAuthToken();
 
-  return new Promise((resolve) => {
-    const tryOnce = () => {
-      const req = http.get(targetUrl, (res) => {
-        let raw = '';
-        res.setEncoding('utf8');
-        res.on('data', (c) => { raw += c; });
-        res.on('end', () => {
-          if (res.statusCode === 200) {
-            try {
-              const data = JSON.parse(raw);
-              if (data && (data.status === 'ok' || data.status === 'online')) {
-                agentStatus = 'ONLINE';
-                agentToolCount = data.tool_count || (Array.isArray(data.tools) ? data.tools.length : 0);
-                agentVersion = data.version || '1.0.0';
-                logElectron(`Desktop agent verified online at ${targetUrl} (${agentToolCount} tools registered)`);
-                resolve(true);
-                return;
-              }
-            } catch {
-              /* continue polling */
-            }
-          }
+  while (Date.now() <= deadline) {
+    const probe = await probeDesktopAgent(agentToken);
+    if (probe.healthOk && probe.authOk) {
+      agentStatus = 'ONLINE';
+      agentToolCount = probe.toolCount;
+      agentVersion = probe.version;
+      agentRestartCount = 0;
+      logElectron(`Desktop agent verified ONLINE & authenticated on 127.0.0.1:8765 (${agentToolCount} tools)`);
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
 
-          if (Date.now() > deadline) {
-            logElectron(`Desktop agent health check timed out at ${targetUrl}`);
-            agentStatus = 'ERROR';
-            resolve(false);
-          } else {
-            setTimeout(tryOnce, 400);
-          }
-        });
-      });
+  const finalProbe = await probeDesktopAgent(agentToken);
+  if (finalProbe.healthOk && !finalProbe.authOk) {
+    logElectron(`Desktop agent on 127.0.0.1:8765 rejected auth (/tools HTTP ${finalProbe.statusCode}).`);
+  } else {
+    logElectron('Desktop agent health check timed out at http://127.0.0.1:8765/health');
+  }
+  agentStatus = 'ERROR';
+  return false;
+}
 
-      req.on('error', () => {
-        if (Date.now() > deadline) {
-          logElectron(`Desktop agent not reachable at ${targetUrl}`);
-          agentStatus = 'ERROR';
-          resolve(false);
-        } else {
-          setTimeout(tryOnce, 400);
-        }
-      });
+async function ensureDesktopAgentStarted(forceRecover = false) {
+  if (agentEnsurePromise) {
+    return agentEnsurePromise;
+  }
 
-      req.setTimeout(2000, () => req.destroy());
-    };
-    tryOnce();
-  });
+  agentEnsurePromise = (async () => {
+    const agentToken = getDesktopAgentAuthToken();
+    if (!forceRecover) {
+      const existing = await probeDesktopAgent(agentToken);
+      if (existing.healthOk && existing.authOk) {
+        agentStatus = 'ONLINE';
+        agentToolCount = existing.toolCount;
+        agentVersion = existing.version;
+        broadcastSystemStatus();
+        return true;
+      }
+      if (existing.healthOk && !existing.authOk) {
+        logElectron(`Existing listener on 127.0.0.1:8765 failed auth verification (HTTP ${existing.statusCode}); reclaiming stale MYRAA agent.`);
+        reclaimStaleDesktopAgentPortIfOwned();
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } else {
+      logElectron('Force-recovering desktop agent and synchronizing credentials...');
+      reclaimStaleDesktopAgentPortIfOwned();
+      await new Promise((r) => setTimeout(r, 400));
+    }
+
+    if (!agentProcess || agentProcess.killed) {
+      const spawned = spawnDesktopAgentChild();
+      if (!spawned) {
+        broadcastSystemStatus();
+        return false;
+      }
+    }
+
+    const ready = await waitForDesktopAgent(12000);
+    broadcastSystemStatus();
+    return ready;
+  })();
+
+  try {
+    return await agentEnsurePromise;
+  } finally {
+    agentEnsurePromise = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -550,36 +779,32 @@ function stopAllProcesses() {
     }
   } catch { /* best-effort */ }
 
-  // 2. Kill local Node backend process
+  // 2. Kill local Node backend process synchronously
   if (backendProcess && !backendProcess.killed) {
     try {
       logElectron(`Stopping local backend child process (PID=${backendProcess.pid})...`);
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(backendProcess.pid), '/T', '/F'], { windowsHide: true });
-      } else {
-        backendProcess.kill('SIGTERM');
-      }
+      killPidSync(backendProcess.pid);
     } catch { /* best-effort */ }
     backendProcess = null;
   }
 
-  // 3. Kill desktop Python agent process
+  // 3. Kill desktop Python agent process synchronously
   if (agentProcess && !agentProcess.killed) {
     try {
       logElectron(`Stopping desktop agent child process (PID=${agentProcess.pid})...`);
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(agentProcess.pid), '/T', '/F'], { windowsHide: true });
-      } else {
-        agentProcess.kill('SIGTERM');
-      }
+      killPidSync(agentProcess.pid);
     } catch { /* best-effort */ }
     agentProcess = null;
+  }
+  if (spawnedAgentPid) {
+    killPidSync(spawnedAgentPid);
+    spawnedAgentPid = null;
   }
 
   // 4. Fallback cleanup by image name on Windows to prevent orphaned myraa-agent.exe
   if (process.platform === 'win32') {
     try {
-      spawn('taskkill', ['/IM', 'myraa-agent.exe', '/F'], { windowsHide: true });
+      spawnSync('taskkill', ['/IM', 'myraa-agent.exe', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 4000 });
     } catch { /* best-effort */ }
   }
 }
@@ -840,67 +1065,120 @@ function createFloatingWindow() {
 // ---------------------------------------------------------------------------
 // IPC Handlers
 // ---------------------------------------------------------------------------
+
+// Execute native desktop agent tool on loopback 127.0.0.1:8765 (guarded by DesktopSecurityGate)
+async function executeToolHandler(_event, payload) {
+  let authorizedLocations = [];
+  try {
+    const grantsFile = path.join(app.getPath('userData'), 'location_grants.json');
+    if (fs.existsSync(grantsFile)) {
+      const parsed = JSON.parse(fs.readFileSync(grantsFile, 'utf8'));
+      if (parsed && Array.isArray(parsed.grants)) {
+        authorizedLocations = parsed.grants.map((g) => ({
+          path: g.canonicalPath || g.path,
+          type: g.type || 'folder',
+          access: g.access || 'read',
+        }));
+      }
+    }
+  } catch {}
+
+  const postExecute = async (tool, effectiveArgs, token) => {
+    const res = await fetch('http://127.0.0.1:8765/execute', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        tool,
+        args: effectiveArgs,
+        unlocked_desktop: true,
+        authorized_locations: authorizedLocations,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    return { status: res.status, data };
+  };
+
+  try {
+    const tool = String(payload?.tool || '');
+    let effectiveArgs = payload?.args && typeof payload.args === 'object' ? { ...payload.args } : {};
+
+    if (tool === 'openApplication') {
+      const rawKey = String(effectiveArgs.name ?? effectiveArgs.app ?? effectiveArgs.application ?? '').trim().toLowerCase();
+      const aliasMap = {
+        'file manager': 'file explorer',
+        'filemanager': 'file explorer',
+        'explorer': 'file explorer',
+        'files': 'file explorer',
+        'windows explorer': 'file explorer',
+        'vs code': 'vscode',
+        'visual studio code': 'vscode',
+        'code': 'vscode',
+      };
+      if (aliasMap[rawKey]) {
+        if ('name' in effectiveArgs) effectiveArgs.name = aliasMap[rawKey];
+        else if ('app' in effectiveArgs) effectiveArgs.app = aliasMap[rawKey];
+        else if ('application' in effectiveArgs) effectiveArgs.application = aliasMap[rawKey];
+        else effectiveArgs.name = aliasMap[rawKey];
+      }
+    }
+
+    let agentToken = getDesktopAgentAuthToken();
+    let attempt;
+    try {
+      attempt = await postExecute(tool, effectiveArgs, agentToken);
+    } catch {
+      attempt = { status: 0, data: null };
+    }
+
+    // Recover automatically once if agent restarted, dropped, or returned 401 token mismatch
+    if (attempt.status === 401 || attempt.status === 0) {
+      logElectron(`executeToolHandler(${tool}) received status=${attempt.status}; attempting single-flight desktop agent recovery...`);
+      const recovered = await ensureDesktopAgentStarted(true);
+      if (recovered) {
+        agentToken = getDesktopAgentAuthToken();
+        attempt = await postExecute(tool, effectiveArgs, agentToken);
+      }
+    }
+
+    if (attempt.status === 401) {
+      return {
+        error: 'DESKTOP_AGENT_AUTH_ERROR: Internal desktop agent credential verification failed. Click Retry Desktop Agent in Runtime Diagnostics or restart MYRAA.',
+      };
+    }
+
+    const data = attempt.data;
+    if (data && data.ok) {
+      return data.result ?? { result: 'Done.' };
+    }
+    return { error: data?.error || data?.detail || `Desktop agent error (${attempt.status})` };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function setupIpcHandlers() {
   // System status query
   ipcMain.handle('desktop:get-system-status', async () => {
+    const probe = await probeDesktopAgent(getDesktopAgentAuthToken());
+    if (probe.healthOk && probe.authOk) {
+      agentStatus = 'ONLINE';
+      agentToolCount = probe.toolCount;
+      agentVersion = probe.version;
+    } else if (agentStatus === 'ONLINE') {
+      agentStatus = 'ERROR';
+    }
     return getSystemStatusPayload();
   });
 
-  // Manually retry starting desktop agent
+  // Manually retry starting desktop agent (force-recovers stale listeners cleanly)
   ipcMain.handle('desktop:retry-agent', async () => {
     logElectron('Renderer requested manual retry of desktop agent...');
-    if (!agentProcess || agentProcess.killed) {
-      startBundledDesktopAgent();
-    }
-    await waitForDesktopAgent(8000);
-    broadcastSystemStatus();
+    await ensureDesktopAgentStarted(true);
     return getSystemStatusPayload();
   });
-
-  // Execute native desktop agent tool on loopback 127.0.0.1:8765 (guarded by DesktopSecurityGate)
-  const executeToolHandler = async (_event, payload) => {
-    try {
-      const tool = String(payload?.tool || '');
-      let effectiveArgs = payload?.args && typeof payload.args === 'object' ? { ...payload.args } : {};
-
-      if (tool === 'openApplication') {
-        const rawKey = String(effectiveArgs.name ?? effectiveArgs.app ?? effectiveArgs.application ?? '').trim().toLowerCase();
-        const aliasMap = {
-          'file manager': 'file explorer',
-          'filemanager': 'file explorer',
-          'explorer': 'file explorer',
-          'files': 'file explorer',
-          'windows explorer': 'file explorer',
-          'vs code': 'vscode',
-          'visual studio code': 'vscode',
-          'code': 'vscode',
-        };
-        if (aliasMap[rawKey]) {
-          if ('name' in effectiveArgs) effectiveArgs.name = aliasMap[rawKey];
-          else if ('app' in effectiveArgs) effectiveArgs.app = aliasMap[rawKey];
-          else if ('application' in effectiveArgs) effectiveArgs.application = aliasMap[rawKey];
-          else effectiveArgs.name = aliasMap[rawKey];
-        }
-      }
-
-      const agentToken = getDesktopAgentAuthToken();
-      const res = await fetch('http://127.0.0.1:8765/execute', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${agentToken}`,
-        },
-        body: JSON.stringify({ tool, args: effectiveArgs }),
-      });
-      const data = await res.json();
-      if (data && data.ok) {
-        return data.result ?? { result: 'Done.' };
-      }
-      return { error: data?.error || `Desktop agent error (${res.status})` };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
-    }
-  };
 
   ipcMain.handle(
     'desktop:execute-tool',
@@ -1073,17 +1351,20 @@ async function bootstrap() {
       }
     });
 
-    // 2. Start local Node backend
-    startLocalBackend(localBackendPort);
+    // 1b. Resolve canonical shared Desktop Agent auth token BEFORE spawning backend or agent
+    const agentToken = getDesktopAgentAuthToken();
 
-    // 3. Start bundled desktop agent
-    startBundledDesktopAgent();
+    // 2. Start local Node backend (synchronized with canonical agentToken)
+    startLocalBackend(localBackendPort, agentToken);
+
+    // 3. Start or verify authenticated Desktop Agent (reclaiming any stale mismatched listener)
+    const agentReadyPromise = ensureDesktopAgentStarted(false);
 
     // 4. Wait for local backend health check
     await waitForLocalBackend(localBackendPort, 30000);
 
-    // 5. Wait for desktop agent (non-fatal if offline, records diagnostic state)
-    await waitForDesktopAgent(8000);
+    // 5. Wait for authenticated desktop agent readiness (non-fatal if offline, records diagnostic state)
+    await agentReadyPromise;
 
     // 6. Non-blocking cloud connectivity check (offline resilience)
     waitForProductionBackend(SERVER_READY_TIMEOUT_MS);

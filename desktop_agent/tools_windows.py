@@ -62,24 +62,146 @@ def _close_window_hwnd(hwnd) -> None:
         raise ToolError(f"Could not close window: {e}")
 
 
-def _find_window_by_title(query: str):
-    """Return the hwnd of the first window whose title contains query."""
-    if platform.system() != "Windows":
-        return None
+_WINDOW_APP_ALIASES: Dict[str, Dict[str, Any]] = {
+    "chrome": {"titles": ["google chrome", "chrome"], "exes": ["chrome.exe"]},
+    "google chrome": {"titles": ["google chrome", "chrome"], "exes": ["chrome.exe"]},
+    "edge": {"titles": ["microsoft edge", "edge"], "exes": ["msedge.exe"]},
+    "ms edge": {"titles": ["microsoft edge", "edge"], "exes": ["msedge.exe"]},
+    "microsoft edge": {"titles": ["microsoft edge", "edge"], "exes": ["msedge.exe"]},
+    "brave": {"titles": ["brave"], "exes": ["brave.exe"]},
+    "firefox": {"titles": ["mozilla firefox", "firefox"], "exes": ["firefox.exe"]},
+    "vscode": {"titles": ["visual studio code", "vscode", "code"], "exes": ["code.exe"]},
+    "vs code": {"titles": ["visual studio code", "vscode", "code"], "exes": ["code.exe"]},
+    "visual studio code": {"titles": ["visual studio code", "vscode", "code"], "exes": ["code.exe"]},
+    "cursor": {"titles": ["cursor"], "exes": ["cursor.exe"]},
+    "notepad": {"titles": ["notepad"], "exes": ["notepad.exe"]},
+    "explorer": {"titles": ["file explorer", "explorer"], "exes": ["explorer.exe"]},
+    "file explorer": {"titles": ["file explorer", "explorer"], "exes": ["explorer.exe"]},
+    "file manager": {"titles": ["file explorer", "explorer"], "exes": ["explorer.exe"]},
+    "terminal": {"titles": ["windows terminal", "terminal", "powershell", "cmd"], "exes": ["windowsterminal.exe", "powershell.exe", "cmd.exe"]},
+    "powershell": {"titles": ["powershell"], "exes": ["powershell.exe"]},
+    "cmd": {"titles": ["command prompt", "cmd"], "exes": ["cmd.exe"]},
+    "whatsapp": {"titles": ["whatsapp"], "exes": ["whatsapp.exe"]},
+    "telegram": {"titles": ["telegram"], "exes": ["telegram.exe"]},
+}
+
+
+def _get_process_image_name(pid: int) -> str:
+    if platform.system() != "Windows" or not pid:
+        return ""
     try:
+        import ctypes
+        import os
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = ctypes.c_ulong(512)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _close_all_explorer_windows() -> int:
+    """Close all open Windows File Explorer windows (CabinetWClass / ExploreWClass) without killing desktop shell."""
+    if platform.system() != "Windows":
+        return 0
+    closed = 0
+    try:
+        import win32con
         import win32gui
 
-        matches = []
-
         def cb(hwnd, _):
+            nonlocal closed
             if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd)
-                if title and query.lower() in title.lower():
-                    matches.append(hwnd)
+                cls = win32gui.GetClassName(hwnd)
+                if cls in ("CabinetWClass", "ExploreWClass"):
+                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                    closed += 1
             return True
 
         win32gui.EnumWindows(cb, None)
-        return matches[0] if matches else None
+    except Exception:
+        pass
+    if closed == 0:
+        try:
+            import win32com.client
+
+            shell = win32com.client.Dispatch("Shell.Application")
+            for w in list(shell.Windows()):
+                try:
+                    w.Quit()
+                    closed += 1
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return closed
+
+
+def _find_window_by_title(query: str):
+    """Return the hwnd of the first visible window matching title query or known app process exe."""
+    if platform.system() != "Windows":
+        return None
+    clean_q = (query or "").strip().lower()
+    if not clean_q:
+        return None
+    alias_info = _WINDOW_APP_ALIASES.get(clean_q)
+    title_queries = list(alias_info["titles"]) if alias_info else [clean_q]
+    if clean_q not in title_queries:
+        title_queries.append(clean_q)
+    exe_queries = set(alias_info["exes"]) if alias_info else set()
+    is_explorer_query = clean_q in {"explorer", "file explorer", "file manager", "filemanager", "files", "windows explorer"}
+
+    try:
+        import win32gui
+        import win32process
+
+        title_matches = []
+        class_matches = []
+        exe_matches = []
+
+        def cb(hwnd, _):
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if is_explorer_query:
+                cls = win32gui.GetClassName(hwnd)
+                if cls in ("CabinetWClass", "ExploreWClass"):
+                    class_matches.append(hwnd)
+                    return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title:
+                return True
+            t_lower = title.lower()
+            if any(q in t_lower for q in title_queries):
+                title_matches.append(hwnd)
+                return True
+            if exe_queries and not is_explorer_query:
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    img = _get_process_image_name(pid)
+                    if img and img in exe_queries:
+                        exe_matches.append(hwnd)
+                except Exception:
+                    pass
+            return True
+
+        win32gui.EnumWindows(cb, None)
+        if class_matches:
+            return class_matches[0]
+        if title_matches:
+            return title_matches[0]
+        if exe_matches:
+            return exe_matches[0]
+        return None
     except Exception:
         return None
 
@@ -339,6 +461,38 @@ def maximize_window(args: Dict[str, Any]) -> Dict[str, Any]:
 
 @register("closeWindow")
 def close_window(args: Dict[str, Any]) -> Dict[str, Any]:
+    raw_title: Optional[str] = args.get("title") or args.get("application")
+    if raw_title:
+        clean_q = str(raw_title).strip()
+        if clean_q.lower() in {"explorer", "file explorer", "file manager", "filemanager", "files", "windows explorer"}:
+            closed_count = _close_all_explorer_windows()
+            if closed_count > 0:
+                return {"result": f"Closed {closed_count} File Explorer window(s)."}
+            return {"result": "No open File Explorer window was found to close."}
+
+        hwnd = _find_window_by_title(clean_q)
+        if hwnd:
+            actual_title = _window_title(hwnd) or clean_q
+            _close_window_hwnd(hwnd)
+            return {"result": f"Closed window: {actual_title}."}
+
+        # Fallback: if title refers to a known application (e.g. Chrome), try closing the app gracefully
+        alias_info = _WINDOW_APP_ALIASES.get(clean_q.lower())
+        if alias_info and alias_info.get("exes") and platform.system() == "Windows":
+            closed_any = False
+            for img in alias_info["exes"]:
+                res = subprocess.run(
+                    ["taskkill", "/IM", img],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    closed_any = True
+            if closed_any:
+                return {"result": f"Closed {clean_q} window."}
+            return {"result": f"No open {clean_q} window was found to close."}
+
     hwnd, title = _resolve_target(args)
     _close_window_hwnd(hwnd)
     return {"result": f"Closed window: {title or 'active window'}."}

@@ -43,6 +43,7 @@ export class ScreenContextManager {
   private _recentSnapshots: ScreenSnapshot[] = []; // Volatile memory buffer only
   private _lastHash: string = "";
   private _privacyShieldTriggered = false;
+  private _captureEpoch = 0;
   private _listeners = new Set<ScreenUpdateListener>();
 
   constructor() {
@@ -64,6 +65,7 @@ export class ScreenContextManager {
     this._config.enabled = true;
     this._isPaused = false;
     this._privacyShieldTriggered = false;
+    this._captureEpoch += 1;
 
     if (this._timer) {
       clearInterval(this._timer);
@@ -80,11 +82,14 @@ export class ScreenContextManager {
     }, this._config.intervalMs);
   }
 
-  /** Stop continuous screen context perception. */
+  /** Stop continuous screen context perception and purge volatile snapshots. */
   stop(): void {
     this._config.enabled = false;
     this._isPaused = false;
     this._privacyShieldTriggered = false;
+    this._captureEpoch += 1;
+    this._recentSnapshots = [];
+    this._lastHash = "";
 
     if (this._timer) {
       clearInterval(this._timer);
@@ -96,6 +101,7 @@ export class ScreenContextManager {
   /** Pause continuous capture temporarily. */
   pause(): void {
     this._isPaused = true;
+    this._captureEpoch += 1;
     console.log("[ScreenContextManager] Screen perception paused.");
   }
 
@@ -166,6 +172,7 @@ export class ScreenContextManager {
     if (!this._config.enabled || this._isPaused) {
       return null;
     }
+    const tickEpoch = this._captureEpoch;
 
     // 2. Active Window Inspection & Privacy Shield Check
     let windowInfo: ActiveWindowInfo;
@@ -180,6 +187,10 @@ export class ScreenContextManager {
         isUncertain: true,
         timestamp: Date.now(),
       };
+    }
+
+    if (!this._config.enabled || this._isPaused || this._captureEpoch !== tickEpoch) {
+      return null;
     }
 
     // 3. FAIL CLOSED RULE: Sensitive app OR uncertain window detection -> block capture
@@ -202,6 +213,11 @@ export class ScreenContextManager {
         max_dim: 960,
       });
     } catch {
+      return null;
+    }
+
+    // Re-verify after async desktop-agent call so stopped/paused sessions never retain or emit late frames
+    if (!this._config.enabled || this._isPaused || this._captureEpoch !== tickEpoch) {
       return null;
     }
 
@@ -294,9 +310,9 @@ export class ScreenContextManager {
     };
   }
 
-  /** Get the most recent in-memory snapshot (if available). */
+  /** Get the most recent in-memory snapshot (only when continuous perception is active). */
   getLatestSnapshot(): ScreenSnapshot | null {
-    if (this._recentSnapshots.length === 0) return null;
+    if (!this._config.enabled || this._isPaused || this._recentSnapshots.length === 0) return null;
     return this._recentSnapshots[this._recentSnapshots.length - 1];
   }
 

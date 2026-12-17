@@ -23,6 +23,7 @@ export * from "./RemoteSecurityCoordinator.ts";
 export * from "./AndroidSecurityTypes.ts";
 export * from "./AndroidSecurityManager.ts";
 export * from "./DesktopSecurityGate.ts";
+export * from "./PendingToolConfirmationStore.ts";
 export * from "./LlmToolRateLimiter.ts";
 export * from "./separation/index.ts";
 

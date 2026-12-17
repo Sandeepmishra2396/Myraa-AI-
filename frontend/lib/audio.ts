@@ -10,15 +10,6 @@
  */
 
 import {
-  getValidRemoteWsToken,
-  getAccessTokenExpiryInfo,
-  StoredRemoteSession,
-} from "./remoteAuth";
-import {
-  getAccessToken,
-  getDeviceToken,
-} from "./secureTokenStore";
-import {
   CanonicalConnectionState,
   SafeDiagnosticMetadata,
   RemoteReconnectController,
@@ -137,15 +128,19 @@ export class MyraAudioSession {
   private readonly RECONNECT_BASE_DELAY_MS = 1000;
   /** Keepalive ping interval — prevents Render's proxy from timing out idle WebSocket connections after 30 min. */
   private readonly KEEPALIVE_INTERVAL_MS = 25000;
-  /** Active keepalive timer handle. Cleared in _closeWsOnly(). */
-  private _keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  /** Active audio health watchdog timer for post-idle AudioContext/mic recovery. */
+  private _audioHealthTimer: ReturnType<typeof setInterval> | null = null;
+  /** Single-flight guard for microphone recovery. */
+  private _micRecoveryPromise: Promise<void> | null = null;
+  /** Single-flight guard for connect(). */
+  private _connectInFlightPromise: Promise<void> | null = null;
   /** Canonical Reconnect Controller & State Machine */
   private reconnectController: RemoteReconnectController;
   /** Last observed WebSocket close code (e.g. 1006 after Render sleep/restart) */
   private lastCloseCode: number | null = null;
 
   private onNotification?: (notification: any) => void;
-  private onSessionUpdate?: (updated: StoredRemoteSession) => void;
+  private onSessionUpdate?: (updated: any) => void;
   private onAuthInvalid?: (reason: string) => void;
   private onConnectionStateChange?: (state: CanonicalConnectionState) => void;
   private onProsodyChange?: (prosody: any) => void;
@@ -169,6 +164,8 @@ export class MyraAudioSession {
   private onTurnComplete?: () => void;
   private currentProsody: any = null;
   private token?: string;
+  private screenSharingActive = false;
+  private activeScreenSessionId: string | null = null;
 
   constructor(handlers: {
     onStateChange: (state: LiveState) => void;
@@ -177,7 +174,7 @@ export class MyraAudioSession {
     onError: (error: string) => void;
     onMemorySync?: (memories: any[]) => void;
     onNotification?: (notification: any) => void;
-    onSessionUpdate?: (updated: StoredRemoteSession) => void;
+    onSessionUpdate?: (updated: any) => void;
     onAuthInvalid?: (reason: string) => void;
     onConnectionStateChange?: (state: CanonicalConnectionState) => void;
     onProsodyChange?: (prosody: any) => void;
@@ -266,18 +263,70 @@ export class MyraAudioSession {
   }
 
   /**
-   * Pushes a compressed JPEG base64 screenshot frame directly to the live WebSocket server.
+   * Marks live screen sharing active for a specific session ID and notifies the server.
    */
-  public sendVideoFrame(base64Data: string) {
+  public startScreenSharingSession(screenSessionId: string): void {
+    this.screenSharingActive = true;
+    this.activeScreenSessionId = screenSessionId;
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.currentState !== "disconnected") {
-      this.ws.send(JSON.stringify({ type: "video", video: base64Data }));
+      this.ws.send(JSON.stringify({ type: "video_start", screenSessionId }));
     }
   }
 
+  /**
+   * Immediately halts live video frame transmission and notifies the server to reject stale/late frames.
+   */
+  public stopScreenSharingSession(): void {
+    const prevId = this.activeScreenSessionId;
+    this.screenSharingActive = false;
+    this.activeScreenSessionId = null;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: "video_stop", ...(prevId ? { screenSessionId: prevId } : {}) }));
+      } catch {
+        /* ignore socket send failures during teardown */
+      }
+    }
+  }
+
+  /**
+   * Pushes a compressed JPEG base64 screenshot frame directly to the live WebSocket server.
+   * Rejects immediately if screen sharing is stopped or if the session ID is stale.
+   */
+  public sendVideoFrame(base64Data: string, screenSessionId?: string): boolean {
+    if (!this.screenSharingActive) {
+      return false;
+    }
+    if (screenSessionId && this.activeScreenSessionId && screenSessionId !== this.activeScreenSessionId) {
+      return false;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.currentState !== "disconnected") {
+      this.ws.send(
+        JSON.stringify({
+          type: "video",
+          video: base64Data,
+          ...(this.activeScreenSessionId ? { screenSessionId: this.activeScreenSessionId } : {}),
+        }),
+      );
+      return true;
+    }
+    return false;
+  }
+
   // Requests microphone and creates connections.
-  // Safe to call multiple times — single-flight guarded so duplicate sockets cannot spawn.
+  // Safe to call multiple times — single-flight guarded so duplicate sockets/streams cannot spawn.
   public async connect() {
+    if (this._connectInFlightPromise) {
+      return this._connectInFlightPromise;
+    }
     if (this.isActivated || this.reconnectController.hasAttemptInFlight()) return;
+    this._connectInFlightPromise = this._connectInternal().finally(() => {
+      this._connectInFlightPromise = null;
+    });
+    return this._connectInFlightPromise;
+  }
+
+  private async _connectInternal() {
     this.isActivated = true;
     this.isIntentionalClose = false;
     this.lastCloseCode = null;
@@ -462,6 +511,9 @@ export class MyraAudioSession {
       this.micSourceNode.connect(this.micWorkletNode);
       this.micWorkletNode.connect(this.inputAudioCtx.destination);
 
+      // Start audio health watchdog so suspended AudioContexts or dropped mic tracks after 30-60s idle recover seamlessly
+      this._startAudioHealthWatchdog();
+
       // 3. Establish custom WebSocket server bridge now that audio hardware is ready
       await this._openWebSocketBridge(false);
 
@@ -495,61 +547,13 @@ export class MyraAudioSession {
         window.location.hostname === "127.0.0.1" ||
         window.location.hostname === "::1");
 
-    if (!isLocalHost) {
-      try {
-        const expiryInfo = getAccessTokenExpiryInfo();
-        if (expiryInfo.isExpiringSoon || expiryInfo.isExpired) {
-          this.reconnectController.setAuthMetadata(
-            expiryInfo.isExpired ? "expired" : "expiring_soon",
-            expiryInfo.expiresInSec
-          );
-          this.reconnectController.transitionTo("AUTH_EXPIRED", "CLOSED");
-          this.reconnectController.setAuthMetadata("refreshing", expiryInfo.expiresInSec);
-          this.reconnectController.transitionTo("REFRESHING_AUTH", "CLOSED");
-        }
-        // If the previous close was 1006 (e.g. Render wake-up or proxy rejection),
-        // force a token refresh / fallback check so we don't reuse a stale session token.
-        const forceRefresh = isReconnect && this.lastCloseCode === 1006;
-        const validToken = await getValidRemoteWsToken(this.onSessionUpdate, {
-          forceRefresh,
-        });
-        if (validToken) {
-          this.token = validToken;
-        } else if (forceRefresh || getAccessTokenExpiryInfo(this.token).isExpired) {
-          // Do not reuse a rejected or expired token in an infinite 1006/401 reconnect loop.
-          this.token = "";
-        }
-        const updatedExpiry = getAccessTokenExpiryInfo(this.token);
-        this.reconnectController.setAuthMetadata(
-          this.token?.startsWith("sora_dev_") ? "fallback_device_token" : this.token ? "valid" : "unauthenticated",
-          updatedExpiry.expiresInSec
-        );
-      } catch {
-        /* ignore and check safe fallback below */
-      }
-    }
-
-    // Abort if disconnect() or a newer attempt occurred while awaiting token refresh
+    // Abort if disconnect() or a newer attempt occurred
     if (this.isIntentionalClose || !this.reconnectController.isCurrentGeneration(attemptGen)) {
       return;
     }
 
-    if (!isLocalHost && !this.token) {
-      const memAccess = getAccessToken();
-      const memDevice = getDeviceToken();
-      if (memAccess) {
-        const expiryInfo = getAccessTokenExpiryInfo(memAccess);
-        if (!expiryInfo.isExpired) {
-          this.token = memAccess;
-        }
-      }
-      if (!this.token && memDevice) {
-        this.token = memDevice;
-      }
-    }
-
-    if (!isLocalHost && !this.token) {
-      const err = "REMOTE_AUTH_REQUIRED: Non-localhost connections must authenticate via /remote-live with a paired device token.";
+    if (!isLocalHost) {
+      const err = "REMOTE_FEATURE_RETIRED: Remote companion WebSocket access has been retired in desktop-only mode.";
       console.warn(`[Myraa Audio] ${err}`);
       this.reconnectController.setAuthMetadata("unauthenticated", null);
       this.reconnectController.triggerTerminalSecurityStop("AUTH_EXPIRED", err);
@@ -562,9 +566,9 @@ export class MyraAudioSession {
     }
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const endpoint = isLocalHost && !this.token ? "/live" : "/remote-live";
+    const endpoint = "/live";
     const wsUrl = `${protocol}//${window.location.host}${endpoint}`;
-    const wsProtocols = this.token ? ["myraa-auth", this.token] : undefined;
+    const wsProtocols = undefined;
 
     this.reconnectController.transitionTo("AUTHENTICATING", "CONNECTING");
 
@@ -586,21 +590,18 @@ export class MyraAudioSession {
         console.log("[Myraa WS] Connected to server-side WS bridge (awaiting Gemini READY)");
         this.reconnectController.onSocketOpen();
 
-        // Start keepalive ping — prevents Render's proxy from dropping idle WS after 30 min.
-        if (this._keepaliveTimer !== null) {
-          clearInterval(this._keepaliveTimer);
-        }
-        this._keepaliveTimer = setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: "ping" }));
-          }
-        }, this.KEEPALIVE_INTERVAL_MS);
-
         this.reconnectController.startHeartbeat(() => {
           if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type: "ping" }));
           }
         });
+
+        if (this.inputAudioCtx?.state === "suspended") {
+          this.inputAudioCtx.resume().catch(() => {});
+        }
+        if (this.outputAudioCtx?.state === "suspended") {
+          this.outputAudioCtx.resume().catch(() => {});
+        }
 
         if (!isReconnect) {
           this.setState("listening");
@@ -835,6 +836,7 @@ export class MyraAudioSession {
     this.isIntentionalClose = true;
     this.isActivated = false;
     this.reconnectAttempts = 0;
+    this.stopScreenSharingSession();
 
     this.reconnectController.markIntentionalDisconnect();
     this._closeWsOnly();
@@ -850,11 +852,6 @@ export class MyraAudioSession {
    */
   private _closeWsOnly(): void {
     this.reconnectController.stopHeartbeat();
-    // Stop keepalive ping — must be cleared before the WS is nulled.
-    if (this._keepaliveTimer !== null) {
-      clearInterval(this._keepaliveTimer);
-      this._keepaliveTimer = null;
-    }
     if (this.ws) {
       try {
         // Null out handlers first so the onclose callback isn't invoked recursively.
@@ -868,11 +865,97 @@ export class MyraAudioSession {
     }
   }
 
+  private _startAudioHealthWatchdog(): void {
+    if (this._audioHealthTimer !== null) {
+      clearInterval(this._audioHealthTimer);
+    }
+    this._audioHealthTimer = setInterval(() => {
+      if (!this.isActivated || this.isIntentionalClose) return;
+      if (this.inputAudioCtx?.state === "suspended") {
+        this.inputAudioCtx.resume().catch(() => {});
+      }
+      if (this.outputAudioCtx?.state === "suspended") {
+        this.outputAudioCtx.resume().catch(() => {});
+      }
+      if (
+        this.currentState === "speaking" &&
+        this.activeSources.length === 0 &&
+        !this.isModelTurnActive
+      ) {
+        this.nextStartTime = 0;
+        this.setState("listening");
+      }
+      const hasLiveMic = Boolean(
+        this.micStream &&
+          this.micStream.getAudioTracks().some((t) => t.readyState === "live"),
+      );
+      if (!hasLiveMic && !this._micRecoveryPromise) {
+        void this._recoverMicrophoneInput();
+      }
+    }, 5000);
+  }
+
+  private async _recoverMicrophoneInput(): Promise<void> {
+    if (this._micRecoveryPromise || !this.isActivated || this.isIntentionalClose) return;
+    if (!navigator?.mediaDevices?.getUserMedia || !this.inputAudioCtx) return;
+
+    this._micRecoveryPromise = (async () => {
+      try {
+        const freshStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (!this.isActivated || this.isIntentionalClose || !this.inputAudioCtx) {
+          freshStream.getTracks().forEach((t) => {
+            try { t.stop(); } catch {}
+          });
+          return;
+        }
+        if (this.micStream) {
+          this.micStream.getTracks().forEach((t) => {
+            try { t.stop(); } catch {}
+          });
+        }
+        if (this.micSourceNode) {
+          try { this.micSourceNode.disconnect(); } catch {}
+        }
+        this.micStream = freshStream;
+        this.micSourceNode = this.inputAudioCtx.createMediaStreamSource(freshStream);
+        if (this.inputAnalyser) {
+          this.micSourceNode.connect(this.inputAnalyser);
+        }
+        if (this.micWorkletNode) {
+          this.micSourceNode.connect(this.micWorkletNode);
+        }
+        if (this.inputAudioCtx.state === "suspended") {
+          await this.inputAudioCtx.resume().catch(() => {});
+        }
+      } catch {
+        /* best-effort mic recovery */
+      }
+    })().finally(() => {
+      this._micRecoveryPromise = null;
+    });
+
+    return this._micRecoveryPromise;
+  }
+
   /**
    * Releases microphone streams and AudioContext resources.
    * Called on intentional disconnect or after all reconnect attempts fail.
    */
   private _cleanupAudio(): void {
+    if (this._audioHealthTimer !== null) {
+      clearInterval(this._audioHealthTimer);
+      this._audioHealthTimer = null;
+    }
+    if (this._speechEndTimer !== null) {
+      clearTimeout(this._speechEndTimer);
+      this._speechEndTimer = null;
+    }
     // Stop and release user microphone streams
     if (this.micStream) {
       this.micStream.getTracks().forEach((track) => {
@@ -991,15 +1074,17 @@ export class MyraAudioSession {
           } else {
             console.log("[Myraa WS] Gemini session closed cleanly:", safeReason);
           }
-          // If the server exhausted its recreate retries, pause cleanly instead of looping infinitely.
+          // DECOUPLED ARCHITECTURE:
+          // Keep the authenticated MYRAA WebSocket and mic pipeline alive!
+          // If retries were temporarily exhausted after idle, transition cleanly to listening
+          // so the next spoken voice input ("Hello MYRAA") triggers immediate recovery without restarting the app.
           if (data.bufferCleared || data.promptRepeat) {
-            this.onError(safeReason || "Gemini Live session could not be restored. Tap Talk to MYRAA to retry.");
-            this.disconnect();
+            this.reconnectController.setGeminiState("CLOSED");
+            if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isIntentionalClose) {
+              this.setState("listening");
+            }
             return;
           }
-          // DECOUPLED ARCHITECTURE:
-          // If the MYRAA /remote-live WebSocket is still OPEN, do NOT tear down the
-          // authenticated WebSocket session! Request in-place Gemini Live recreation.
           if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isIntentionalClose) {
             this.reconnectController.setGeminiState("RECREATING");
             this.ws.send(JSON.stringify({ type: "recreate_gemini" }));
@@ -1125,6 +1210,42 @@ export class MyraAudioSession {
         }
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("myraa:confirmation_required", { detail: data }));
+        }
+      }
+
+      if (data.type === "tool_confirmation_required") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:tool_confirmation_required", { detail: data }));
+        }
+      }
+
+      if (data.type === "tool_confirmation_resolved") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:tool_confirmation_resolved", { detail: data }));
+        }
+      }
+
+      if (data.type === "location_grant_required") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:location_grant_required", { detail: data }));
+        }
+      }
+
+      if (data.type === "location_grant_resolved") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:location_grant_resolved", { detail: data }));
+        }
+      }
+
+      if (data.type === "desktop_gate_status") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:desktop_gate_status", { detail: data }));
+        }
+      }
+
+      if (data.type === "desktop_unlock_fallback_required") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("myraa:desktop_unlock_fallback_required", { detail: data }));
         }
       }
 
@@ -1272,6 +1393,36 @@ export class MyraAudioSession {
         payload.confirmationToken = confirmationToken;
       }
       this.ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Submits a user confirmation/rejection for a pending file/tool modification.
+   */
+  public confirmToolAction(confirmationId: string, approved: boolean): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: "confirm_tool_action",
+        confirmationId,
+        approved,
+      }));
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Submits a user approval/denial for a pending folder or file location grant.
+   */
+  public confirmLocationGrant(grantRequestId: string, approved: boolean): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: "confirm_location_grant",
+        grantRequestId,
+        approved,
+      }));
       return true;
     }
     return false;

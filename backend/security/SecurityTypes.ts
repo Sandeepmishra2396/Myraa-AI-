@@ -185,6 +185,9 @@ export interface PolicyDecision {
   risk: RiskEvaluation;
   confirmationToken?: string;
   reason?: string;
+  code?: string;
+  requiresLocationGrant?: boolean;
+  targetPath?: string;
   auditId: string;
 }
 

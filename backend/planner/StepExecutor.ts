@@ -34,7 +34,14 @@ import { engineeringRunner } from "../coding/EngineeringRunner.ts";
 import type { EngineeringRunnerKind } from "../coding/CodingEngineerTypes.ts";
 import { emergencyStopCoordinator } from "../remote/EmergencyStopCoordinator.ts";
 import { securityPolicyEngine } from "../security/SecurityPolicyEngine.ts";
-import { isPathWithinWorkspace, isPathWithinSafeRoots, sanitizeError } from "../security/PermissionManager.ts";
+import {
+  isPathWithinWorkspace,
+  isPathWithinSafeRoots,
+  isPathSafeForUnlockedDesktop,
+  isPathAuthorizedByGrant,
+  explainPathSafetyDenialDetailed,
+  sanitizeError,
+} from "../security/PermissionManager.ts";
 import { desktopSecurityGate } from "../security/DesktopSecurityGate.ts";
 
 const WORKSPACE = process.env.SORA_WORKSPACE_DIR || process.cwd();
@@ -46,14 +53,26 @@ const PATH_KEYS = [
   "file",
   "source",
   "dest",
+  "destination",
   "outputFile",
   "directory",
+  "folderPath",
   "folder",
+  "under",
   "filename",
   "cwd",
   "workingDirectory",
   "workdir",
 ];
+
+const DRIVE_ROOT_ALLOWED_PLANNER_TOOLS = new Set([
+  "openFolder",
+  "openFile",
+  "listFiles",
+  "searchFiles",
+  "openInVsCode",
+  "openApplication",
+]);
 
 export function extractPathArgs(args: Record<string, unknown>): string[] {
   const paths: string[] = [];
@@ -255,16 +274,43 @@ async function dispatchTool(
 
   // ── Desktop agent tools (including file operations) ────────────────────
   if (DESKTOP_TOOLS.has(toolName)) {
+    const unlockedDesktop = desktopSecurityGate.isUnlocked();
+    const isReadOnlyNavTool = DRIVE_ROOT_ALLOWED_PLANNER_TOOLS.has(toolName) || toolName === "readFile";
     // Extra workspace boundary check for file-path arguments
-    const candidatePaths = extractPathArgs(toolArgs);
-    for (const p of candidatePaths) {
-      if (!isPathWithinWorkspace(p, WORKSPACE) && !isPathWithinSafeRoots(p, WORKSPACE)) {
+    for (const key of PATH_KEYS) {
+      const rawVal = toolArgs[key];
+      if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+      const p = rawVal.trim();
+      const allowDriveRoot =
+        DRIVE_ROOT_ALLOWED_PLANNER_TOOLS.has(toolName) ||
+        (toolName === "moveFile" && (key === "destination" || key === "dest"));
+      const allowed = unlockedDesktop
+        ? isPathSafeForUnlockedDesktop(p, { allowDriveRoot })
+        : isPathWithinWorkspace(p, WORKSPACE) ||
+          isPathWithinSafeRoots(p, WORKSPACE, { includeReadGrants: isReadOnlyNavTool });
+      if (!allowed) {
+        const detail = explainPathSafetyDenialDetailed(p, {
+          allowDriveRoot: unlockedDesktop && allowDriveRoot,
+          workspaceRoot: WORKSPACE,
+          checkSafeRoots: true,
+        });
+        if (!isReadOnlyNavTool && isPathAuthorizedByGrant(p, { access: "read" })) {
+          throw new Error(
+            `READ_ONLY_GRANT: Read access grant for '${sanitizeError(p)}' does not authorize '${toolName}' (outside the active workspace boundary).`,
+          );
+        }
         throw new Error(
-          `Access denied: path '${sanitizeError(p)}' is outside the active workspace boundary.`,
+          detail
+            ? `${detail.code}: ${detail.message} (outside active workspace boundary).`
+            : `Access denied: path '${sanitizeError(p)}' is outside the active workspace boundary.`,
         );
       }
     }
-    const result = await callDesktopAgent(toolName, toolArgs, { signal, timeoutMs });
+    const result = await callDesktopAgent(toolName, toolArgs, {
+      signal,
+      timeoutMs,
+      unlockedDesktop,
+    });
     if (!result.ok) throw new Error(result.error || `Desktop agent error for ${toolName}.`);
     return result.result ?? { result: "Done." };
   }
@@ -364,15 +410,9 @@ async function dispatchTool(
   }
 
   if (toolName === "mobileProactive") {
-    const { mobileProactiveManager } = await import("../companion/mobile/MobileProactiveManager.ts");
-    const secContext = args.secContext || {
-      identityId: (args.deviceId as string) || "local_operator",
-      role: "admin",
-      ipAddress: "127.0.0.1",
-      deviceId: (args.deviceId as string) || "local_operator",
-      isLocal: !args.deviceId,
-    };
-    return mobileProactiveManager.dispatchProactiveEvent(args as any, secContext);
+    throw new Error(
+      "REMOTE_FEATURE_RETIRED: 'mobileProactive' has been retired in desktop-only mode.",
+    );
   }
 
   const MOBILE_CAPABILITIES = new Set([
@@ -398,38 +438,9 @@ async function dispatchTool(
   ]);
 
   if (MOBILE_CAPABILITIES.has(toolName)) {
-    const { remoteCapabilityDispatcher } = await import("../remote/RemoteCapabilityDispatcher.ts");
-    const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
-
-    let deviceId = (args.deviceId as string) || "";
-    if (!deviceId) {
-      const active = remoteSessionManager.getActiveSessions();
-      if (active.length > 0) {
-        deviceId = active[0].deviceId;
-      } else {
-        deviceId = "companion_default";
-      }
-    }
-
-    const secContext = args.secContext || {
-      identityId: deviceId,
-      role: "standard",
-      ipAddress: "127.0.0.1",
-      deviceId,
-      isLocal: false,
-    };
-
-    const res = await remoteCapabilityDispatcher.dispatchCapability(
-      deviceId,
-      toolName,
-      toolArgs,
-      secContext,
-      args.confirmationToken as string | undefined,
+    throw new Error(
+      `REMOTE_FEATURE_RETIRED: Mobile/remote capability '${toolName}' has been retired in desktop-only mode.`,
     );
-    if (!res.ok) {
-      throw new Error(res.error || `Execution failed for capability '${toolName}'.`);
-    }
-    return res.result ?? { success: true };
   }
 
   throw new Error(`Unknown tool: '${toolName}'. Cannot dispatch.`);
@@ -525,12 +536,37 @@ export class StepExecutor {
 
     // ── 1. DIRECT PATH & WORKSPACE VALIDATION (INDEPENDENT OF ARGSHASH) ──────────
     // MANDATORY SECURITY INVARIANT: A valid hash must NEVER authorize an unsafe path.
-    const candidatePaths = extractPathArgs(step.toolArgs);
-    for (const p of candidatePaths) {
-      if (!isPathWithinWorkspace(p, WORKSPACE) && !isPathWithinSafeRoots(p, WORKSPACE)) {
+    const unlockedDesktop = desktopSecurityGate.isUnlocked();
+    const isReadOnlyNavStep =
+      DRIVE_ROOT_ALLOWED_PLANNER_TOOLS.has(step.toolName) || step.toolName === "readFile";
+    for (const key of PATH_KEYS) {
+      const rawVal = step.toolArgs[key];
+      if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+      const p = rawVal.trim();
+      const allowDriveRoot =
+        DRIVE_ROOT_ALLOWED_PLANNER_TOOLS.has(step.toolName) ||
+        (step.toolName === "moveFile" && (key === "destination" || key === "dest"));
+      const allowed = unlockedDesktop
+        ? isPathSafeForUnlockedDesktop(p, { allowDriveRoot })
+        : isPathWithinWorkspace(p, WORKSPACE) ||
+          isPathWithinSafeRoots(p, WORKSPACE, { includeReadGrants: isReadOnlyNavStep });
+      if (!allowed) {
+        if (!isReadOnlyNavStep && isPathAuthorizedByGrant(p, { access: "read" })) {
+          return this._blockedResult(
+            step,
+            `READ_ONLY_GRANT: Read access grant for '${sanitizeError(p)}' does not silently authorize destructive/modifying tool '${step.toolName}' (outside the active workspace boundary).`,
+          );
+        }
+        const detail = explainPathSafetyDenialDetailed(p, {
+          allowDriveRoot: unlockedDesktop && allowDriveRoot,
+          workspaceRoot: WORKSPACE,
+          checkSafeRoots: true,
+        });
         return this._blockedResult(
           step,
-          `Security violation: path '${sanitizeError(p)}' is outside the active workspace boundary. Direct workspace validation failed independent of hash authorization.`,
+          detail
+            ? `Security violation (${detail.code}): ${detail.message} (outside the active workspace boundary).`
+            : `Security violation: path '${sanitizeError(p)}' is outside the active workspace boundary. Direct workspace validation failed independent of hash authorization.`,
         );
       }
     }

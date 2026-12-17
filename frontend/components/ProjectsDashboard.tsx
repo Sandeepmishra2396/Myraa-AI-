@@ -241,23 +241,48 @@ export function ProjectsDashboard({
         setNewProjectName("");
         setNewProjectPath("");
         setNewProjectSummary("");
+        setErrorMsg(null);
         await fetchDashboardData();
       } else {
-        // Fallback local create
-        const newProj: ProjectContext = {
-          id: `proj-${Date.now()}`,
-          name: newProjectName || "New Workspace",
-          rootPath: newProjectPath || "d:/projects/workspace",
-          type: newProjectType,
-          primaryLanguage: newProjectType.includes("python") ? "Python" : "TypeScript",
-          frameworks: ["Node.js"],
-          summary: newProjectSummary || "Custom project workspace",
-          status: "active",
-          tasks: [],
-        };
-        setProjectsList((prev) => [newProj, ...prev]);
-        setCurrentProject(newProj);
-        setIsCreatingProject(false);
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 403 && errData?.requiresLocationGrant && newProjectPath.trim()) {
+          const approve = window.confirm(
+            `Location not yet authorized:\n\n${newProjectPath.trim()}\n\nTrust and grant read/analyze access to this folder?`,
+          );
+          if (approve) {
+            const grantRes = await projectAuthFetch("/api/security/location-grants", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: newProjectPath.trim(), type: "folder" }),
+            });
+            if (grantRes.ok) {
+              const retryRes = await projectAuthFetch("/api/projects/analyze", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  path: newProjectPath.trim() || undefined,
+                  name: newProjectName.trim() || undefined,
+                  type: newProjectType,
+                  summary: newProjectSummary.trim() || undefined,
+                }),
+              });
+              if (retryRes.ok) {
+                const analyzed = await retryRes.json();
+                setCurrentProject(analyzed);
+                setIsCreatingProject(false);
+                setNewProjectName("");
+                setNewProjectPath("");
+                setNewProjectSummary("");
+                setErrorMsg(null);
+                await fetchDashboardData();
+                return;
+              }
+            }
+          }
+          setErrorMsg(errData.error || "Location authorization required.");
+          return;
+        }
+        setErrorMsg(errData?.error || `Unable to analyze project (HTTP ${res.status}).`);
       }
     } catch (err: any) {
       console.error("[ProjectsDashboard] Error analyzing project:", err);

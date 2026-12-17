@@ -27,6 +27,8 @@ import { remoteSessionManager } from "../remote/RemoteSessionManager.ts";
 import { remoteStore } from "../remote/RemoteStore.ts";
 import type { GeminiSessionState } from "../../frontend/lib/connectionStateMachine.ts";
 import { desktopSecurityGate } from "../security/DesktopSecurityGate.ts";
+import { pendingToolConfirmationStore } from "../security/PendingToolConfirmationStore.ts";
+import { callDesktopAgent, setWindowsSystemTheme } from "../tasks/TaskManager.ts";
 import { personalityEngine } from "../personality/PersonalityEngine.ts";
 import type { IdentityRole } from "../security/SecurityTypes.ts";
 
@@ -58,6 +60,27 @@ export type AudioFrameValidationResult =
   | { valid: false; reason: AudioValidationErrorReason };
 
 const CANONICAL_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Lightweight amplitude detector on canonical 16kHz Int16 PCM Base64 frames.
+ * Used to distinguish active human speech from continuous background silence
+ * when recovering an idle-expired or exhausted Gemini Live session.
+ */
+export function isNonSilentPcmBase64Frame(base64Data: string, threshold = 350): boolean {
+  try {
+    const buf = Buffer.from(base64Data, "base64");
+    const sampleCount = Math.floor(buf.length / 2);
+    for (let i = 0; i < sampleCount; i += 8) {
+      const sample = buf.readInt16LE(i * 2);
+      if (Math.abs(sample) >= threshold) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Validates a Base64-encoded 16 kHz mono 16-bit PCM audio frame.
@@ -344,6 +367,11 @@ export class ConversationManager {
     let activeDrainWorker: ActiveDrainWorker | null = null;
     let drainWorkerSeq = 0;
     let sessionGenSeq = 0;
+    let isClientScreenSharing = false;
+    let activeVideoSessionId: string | null = null;
+    let hasSeenVideoLifecycleSignal = false;
+    let videoStoppedAt = 0;
+    let lastAudioRecoveryAttemptAt = 0;
 
     const invalidateActiveDrainWorker = () => {
       if (activeDrainWorker) {
@@ -619,6 +647,9 @@ export class ConversationManager {
         if (nextState === "RECREATING") {
           invalidateActiveDrainWorker();
         }
+        if (nextState === "CLOSED" || nextState === "FAILED") {
+          session = null;
+        }
         currentGeminiState = nextState;
         persistContextSnapshot();
       },
@@ -784,15 +815,57 @@ export class ConversationManager {
             audioBuffer.size === 0 &&
             !activeDrainWorker
           ) {
-            session.sendRealtimeInput?.({
-              audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
-            });
-          } else {
-            // If CLOSED (and not exhausted after repeated upstream failures), trigger automatic recreation while buffering
-            if (!session && currentGeminiState === "CLOSED" && !inFlightCreatePromise && !flags.isRecreateExhausted) {
+            let directDispatchFailed = false;
+            try {
+              const maybePromise = session.sendRealtimeInput?.({
+                audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
+              });
+              if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === "function") {
+                (maybePromise as Promise<unknown>).catch(() => {
+                  if (!flags.isClientClosed && currentGeminiState === "READY") {
+                    session = null;
+                    currentGeminiState = "RECREATING";
+                    persistContextSnapshot();
+                    createOrRotateGeminiSession(true).catch(() => {});
+                  }
+                });
+              }
+            } catch {
+              directDispatchFailed = true;
+            }
+
+            if (directDispatchFailed && !flags.isClientClosed) {
+              session = null;
               currentGeminiState = "RECREATING";
               persistContextSnapshot();
+              audioBuffer.enqueue(msg.audio, sessionEpoch);
               createOrRotateGeminiSession(true).catch(() => {});
+            }
+          } else {
+            // If CLOSED/FAILED (or session cleared after idle), trigger automatic recreation while buffering.
+            // If retries were previously exhausted, allow bounded cooldown recovery on active human speech.
+            const needsSessionRecovery =
+              (!session || currentGeminiState === "CLOSED" || currentGeminiState === "FAILED") &&
+              !inFlightCreatePromise &&
+              !flags.isClientClosed;
+
+            if (needsSessionRecovery) {
+              const nowMs = Date.now();
+              const canRecoverExhaustedOnSpeech =
+                flags.isRecreateExhausted &&
+                nowMs - lastAudioRecoveryAttemptAt >= 4000 &&
+                isNonSilentPcmBase64Frame(msg.audio);
+
+              if (!flags.isRecreateExhausted || canRecoverExhaustedOnSpeech) {
+                if (canRecoverExhaustedOnSpeech) {
+                  lastAudioRecoveryAttemptAt = nowMs;
+                  flags.isRecreateExhausted = false;
+                  flags.geminiRecreateAttempts = 0;
+                }
+                currentGeminiState = "RECREATING";
+                persistContextSnapshot();
+                createOrRotateGeminiSession(true).catch(() => {});
+              }
             }
 
             // RECREATING / DRAINING / STARTING_GEMINI: append to bounded FIFO queue tail
@@ -816,25 +889,146 @@ export class ConversationManager {
               });
             }
           }
+        } else if (msg.type === "video_start" || (msg.type === "screen_sharing_state" && msg.active === true)) {
+          hasSeenVideoLifecycleSignal = true;
+          isClientScreenSharing = true;
+          activeVideoSessionId =
+            typeof msg.screenSessionId === "string" && msg.screenSessionId.trim()
+              ? msg.screenSessionId.trim()
+              : null;
+          return;
+        } else if (msg.type === "video_stop" || (msg.type === "screen_sharing_state" && msg.active === false)) {
+          const wasSharing = isClientScreenSharing;
+          hasSeenVideoLifecycleSignal = true;
+          isClientScreenSharing = false;
+          activeVideoSessionId = null;
+          videoStoppedAt = Date.now();
+          import("../multimodal/ScreenContextManager.ts")
+            .then(({ screenContextManager }) => {
+              if (screenContextManager.getStatus().enabled) {
+                screenContextManager.stop();
+              }
+            })
+            .catch(() => {});
+          import("../multimodal/MultimodalFusionEngine.ts")
+            .then(({ multimodalFusionEngine }) => {
+              multimodalFusionEngine.clearSnapshot();
+            })
+            .catch(() => {});
+          if (
+            wasSharing &&
+            currentGeminiState === "READY" &&
+            !flags.isClientClosed &&
+            typeof session?.sendClientContent === "function"
+          ) {
+            try {
+              session.sendClientContent({
+                turns: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: "[System Notice: Screen sharing has been STOPPED by the user. Live visual capture is OFF; do not claim to see the user's current screen.]",
+                      },
+                    ],
+                  },
+                ],
+                turnComplete: false,
+              });
+            } catch {
+              /* best-effort stop notification */
+            }
+          }
+          this._send(clientWs, {
+            type: "status",
+            status: "screen_sharing_stopped",
+            stoppedAt: videoStoppedAt,
+          });
+          return;
         } else if (msg.type === "video" && msg.video) {
+          if (flags.isClientClosed || currentGeminiState !== "READY" || !session) {
+            return;
+          }
+          const incomingVideoSid =
+            typeof msg.screenSessionId === "string" && msg.screenSessionId.trim()
+              ? msg.screenSessionId.trim()
+              : null;
+          if (
+            (hasSeenVideoLifecycleSignal && !isClientScreenSharing) ||
+            (!isClientScreenSharing && videoStoppedAt > 0) ||
+            (activeVideoSessionId && incomingVideoSid && incomingVideoSid !== activeVideoSessionId) ||
+            (activeVideoSessionId && !incomingVideoSid)
+          ) {
+            this._send(clientWs, {
+              type: "video_rejected",
+              reason: "SCREEN_SHARING_STOPPED_OR_STALE",
+            });
+            return;
+          }
           const blob = { data: msg.video, mimeType: "image/jpeg" };
           session?.sendRealtimeInput?.({
             video: blob,
           });
         } else if (msg.type === "text" && msg.text) {
           const userText = String(msg.text);
-          dialogueHistory.push({ role: "user", text: userText });
-          persistContextSnapshot();
+          const gateState = desktopSecurityGate.getStatus();
+          const isPasscodeSensitiveTurn =
+            gateState.status === "AWAITING_CODE" || desktopSecurityGate.isAwaitingNewPasscode();
+
+          if (!isPasscodeSensitiveTurn) {
+            dialogueHistory.push({ role: "user", text: userText });
+            persistContextSnapshot();
+          }
+
+          const textSid = (clientWs as any)?.remoteSession?.sessionId || (clientWs as any)?.remoteSessionId || clientSessionId;
+          const textIsLocal = Boolean((clientWs as any)?.remoteSession?.isLocal) && !remoteDevice;
+          const textRole = ((clientWs as any)?.remoteSession?.role || (clientWs as any)?.remoteDevice?.role || "standard") as IdentityRole;
+          const textIdentity = (clientWs as any)?.remoteSession?.deviceId || (clientWs as any)?.remoteDevice?.id || "local_desktop";
+          const humanConf = pendingToolConfirmationStore.processHumanUtterance(textSid, userText, {
+            identityId: textIdentity,
+            role: textRole,
+            isLocal: textIsLocal,
+            sessionId: textSid,
+            ipAddress: (clientWs as any)?.remoteSession?.ipAddress || "127.0.0.1",
+          });
+          if (humanConf.action === "approved_pending" && humanConf.pending) {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId: humanConf.pending.confirmationId,
+              approved: true,
+            });
+          } else if (humanConf.action === "rejected" && humanConf.pending) {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId: humanConf.pending.confirmationId,
+              approved: false,
+            });
+          } else if (humanConf.action === "approved_location_grant" && humanConf.pendingLocationGrant) {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId: humanConf.pendingLocationGrant.grantRequestId,
+              approved: true,
+              grant: humanConf.locationGrant,
+            });
+          } else if (humanConf.action === "rejected_location_grant" && humanConf.pendingLocationGrant) {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId: humanConf.pendingLocationGrant.grantRequestId,
+              approved: false,
+            });
+          }
 
           const sendTextToSession = async (targetSession: any) => {
-            await processCompletedLiveUserTurn({
-              userText,
-              clientWs,
-              sessionId: clientSessionId || activeSessionId || undefined,
-              liveSession: targetSession,
-              state: textTurnBrainState,
-              injectIntoLiveSession: true,
-            }).catch(() => {});
+            if (!isPasscodeSensitiveTurn) {
+              await processCompletedLiveUserTurn({
+                userText,
+                clientWs,
+                sessionId: clientSessionId || activeSessionId || undefined,
+                liveSession: targetSession,
+                state: textTurnBrainState,
+                injectIntoLiveSession: true,
+              }).catch(() => {});
+            }
 
             if (typeof targetSession?.sendClientContent === "function") {
               targetSession.sendClientContent({
@@ -1353,6 +1547,252 @@ export class ConversationManager {
             });
           } else if (typeof session?.sendRealtimeInput === "function") {
             session.sendRealtimeInput({ text: rejectionText });
+          }
+        } else if (msg.type === "confirm_tool_action") {
+          const confirmationId = typeof msg.confirmationId === "string" ? msg.confirmationId.trim() : "";
+          const approved = msg.approved === true;
+          const socketSessionId: string | undefined =
+            !flags.isClientClosed && clientWs.readyState === 1
+              ? (clientWs as any)?.remoteSession?.sessionId || (clientWs as any)?.remoteSessionId
+              : undefined;
+
+          if (!socketSessionId || !confirmationId) {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId,
+              approved: false,
+              error: !socketSessionId ? "MISSING_SESSION_CONTEXT" : "confirmationId is required",
+            });
+            return;
+          }
+
+          const actorRole = (
+            (clientWs as any)?.remoteSession?.role ||
+            (clientWs as any)?.remoteDevice?.role ||
+            "standard"
+          ) as IdentityRole;
+          const actorIdentityId: string =
+            (clientWs as any)?.remoteSession?.deviceId ||
+            (clientWs as any)?.remoteDevice?.id ||
+            "local_desktop";
+          const isLocalClient = Boolean((clientWs as any)?.remoteSession?.isLocal) && !remoteDevice;
+
+          const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
+          const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+
+          if (!isLocalClient || actorRole === "guest" || actorRole === "read_only") {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId,
+              approved: false,
+              error: "PERMISSION_DENIED",
+            });
+            return;
+          }
+          if (emergencyStopCoordinator.isActive() || securityPolicyEngine.getMode() === "LOCKDOWN") {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId,
+              approved: false,
+              error: "SYSTEM_HALTED",
+            });
+            return;
+          }
+
+          const resolved = pendingToolConfirmationStore.resolveFromUi({
+            sessionId: socketSessionId,
+            confirmationId,
+            approved,
+            identityId: actorIdentityId,
+          });
+
+          if (!resolved.ok || !resolved.pending) {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId,
+              approved: false,
+              error: resolved.error || "Confirmation unavailable",
+            });
+            return;
+          }
+
+          const pending = resolved.pending;
+          if (!approved) {
+            this._send(clientWs, {
+              type: "tool_confirmation_resolved",
+              confirmationId,
+              approved: false,
+            });
+            const cancelNote = `[System Action: Sandeep rejected the pending action (${pending.summary}). Do not execute it.]`;
+            if (typeof session?.sendClientContent === "function") {
+              session.sendClientContent({
+                turns: [{ role: "user", parts: [{ text: cancelNote }] }],
+                turnComplete: true,
+              });
+            }
+            return;
+          }
+
+          let agentRes: { ok: boolean; result?: any; error?: string };
+          if (pending.toolName === "changeBackground") {
+            const rawMode = String(pending.args?.mode || pending.args?.themeMode || pending.args?.color || "").toLowerCase();
+            const winMode: "light" | "dark" | "toggle" | "status" =
+              rawMode.includes("light") ? "light" : rawMode.includes("toggle") ? "toggle" : "dark";
+            agentRes = await setWindowsSystemTheme(winMode, {
+              unlockedDesktop: desktopSecurityGate.isUnlocked(),
+            });
+          } else {
+            agentRes = await callDesktopAgent(pending.toolName, pending.args, {
+              unlockedDesktop: desktopSecurityGate.isUnlocked(),
+            });
+          }
+          this._send(clientWs, {
+            type: "tool_confirmation_resolved",
+            confirmationId,
+            approved: true,
+            ok: agentRes.ok,
+            result: agentRes.result,
+            error: agentRes.error,
+          });
+          if (
+            agentRes.ok &&
+            (pending.toolName === "modifyFile" ||
+              pending.toolName === "writeCodeFile" ||
+              pending.toolName === "createFile")
+          ) {
+            const filePath = String(pending.args?.path || pending.args?.file || "unknown");
+            const content = String(pending.args?.content || "");
+            const linesChanged = content ? content.split("\n").length : 0;
+            this._send(clientWs, {
+              type: "code_change",
+              tool: pending.toolName,
+              filePath,
+              mode: String(pending.args?.mode || "overwrite"),
+              linesChanged,
+              previewSnippet: content ? content.split("\n").slice(0, 5).join("\n") : "",
+              timestamp: new Date().toISOString(),
+              summary: `${pending.toolName === "createFile" ? "📄 Created" : "✏️ Modified"}: ${filePath.split(/[\\/]/).pop() || filePath} (${linesChanged} lines)`,
+            });
+          }
+          const doneNote = agentRes.ok
+            ? `[System Action: Sandeep approved and executed ${pending.summary} successfully. Tell Sandeep warmly that the change has been applied.]`
+            : `[System Action: Sandeep approved ${pending.summary}, but execution returned an error: ${agentRes.error || "unknown error"}. Inform Sandeep.]`;
+          if (typeof session?.sendClientContent === "function") {
+            session.sendClientContent({
+              turns: [{ role: "user", parts: [{ text: doneNote }] }],
+              turnComplete: true,
+            });
+          }
+        } else if (msg.type === "confirm_location_grant") {
+          const grantRequestId = typeof msg.grantRequestId === "string" ? msg.grantRequestId.trim() : "";
+          const approved = msg.approved === true;
+          const socketSessionId: string | undefined =
+            !flags.isClientClosed && clientWs.readyState === 1
+              ? (clientWs as any)?.remoteSession?.sessionId || (clientWs as any)?.remoteSessionId
+              : undefined;
+
+          if (!socketSessionId || !grantRequestId) {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId,
+              approved: false,
+              error: !socketSessionId ? "MISSING_SESSION_CONTEXT" : "grantRequestId is required",
+            });
+            return;
+          }
+
+          const actorRole = (
+            (clientWs as any)?.remoteSession?.role ||
+            (clientWs as any)?.remoteDevice?.role ||
+            "standard"
+          ) as IdentityRole;
+          const actorIdentityId: string =
+            (clientWs as any)?.remoteSession?.deviceId ||
+            (clientWs as any)?.remoteDevice?.id ||
+            "local_desktop";
+          const isLocalClient = Boolean((clientWs as any)?.remoteSession?.isLocal) && !remoteDevice;
+
+          const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
+          const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+
+          if (!isLocalClient || actorRole === "guest" || actorRole === "read_only") {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId,
+              approved: false,
+              error: "PERMISSION_DENIED",
+            });
+            return;
+          }
+          if (emergencyStopCoordinator.isActive() || securityPolicyEngine.getMode() === "LOCKDOWN") {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId,
+              approved: false,
+              error: "SYSTEM_HALTED",
+            });
+            return;
+          }
+
+          const resolved = pendingToolConfirmationStore.resolveLocationGrantFromUi({
+            sessionId: socketSessionId,
+            grantRequestId,
+            approved,
+            identityId: actorIdentityId,
+          });
+          if (!resolved.ok || !resolved.request) {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId,
+              approved: false,
+              error: resolved.error || "Location authorization request unavailable.",
+            });
+            return;
+          }
+
+          if (!approved) {
+            this._send(clientWs, {
+              type: "location_grant_resolved",
+              grantRequestId,
+              approved: false,
+            });
+            const denyNote = `[System Action: Sandeep declined location access grant for "${resolved.request.canonicalPath}". Do not access it.]`;
+            if (typeof session?.sendClientContent === "function") {
+              session.sendClientContent({
+                turns: [{ role: "user", parts: [{ text: denyNote }] }],
+                turnComplete: true,
+              });
+            }
+            return;
+          }
+
+          let agentRes: { ok: boolean; result?: any; error?: string } | undefined;
+          if (desktopSecurityGate.isUnlocked()) {
+            agentRes = await callDesktopAgent(resolved.request.toolName, resolved.request.args, {
+              unlockedDesktop: true,
+            });
+          }
+
+          this._send(clientWs, {
+            type: "location_grant_resolved",
+            grantRequestId,
+            approved: true,
+            grant: resolved.grant,
+            ...(agentRes ? { ok: agentRes.ok, result: agentRes.result, error: agentRes.error } : {}),
+          });
+
+          const grantNote = agentRes?.ok
+            ? `[System Action: Sandeep approved location access grant for "${resolved.request.canonicalPath}" and ${resolved.request.toolName} succeeded. Confirm clearly to Sandeep.]`
+            : `[System Action: Sandeep approved and saved location access grant for "${resolved.request.canonicalPath}". ${
+                desktopSecurityGate.isUnlocked()
+                  ? `Execution status: ${agentRes?.error || "ready"}`
+                  : "Desktop Control gate is still locked; ask Sandeep for the desktop control passcode if OS execution is needed."
+              }]`;
+          if (typeof session?.sendClientContent === "function") {
+            session.sendClientContent({
+              turns: [{ role: "user", parts: [{ text: grantNote }] }],
+              turnComplete: true,
+            });
           }
         }
       } catch (e) {

@@ -27,8 +27,10 @@ import { projectStore } from "../projects/ProjectStore.ts";
 import { ToolOrchestrator } from "../tools/ToolOrchestrator.ts";
 import {
   contentSanitizer,
+  desktopSecurityGate,
   outputDataFirewall,
   securityPolicyEngine,
+  pendingToolConfirmationStore,
   type SecurityContext,
 } from "../security/index.ts";
 import { speechProsodyEngine, languageManager } from "../voice/index.ts";
@@ -993,17 +995,26 @@ export const LIVE_TOOLS = [
       {
         name: "changeBackground",
         description:
-          "Changes the visual theme or atmospheric glow color of Myraa's interface.",
+          "Changes MYRAA's application theme (Light/Dark mode or atmospheric glow color) OR Windows OS Light/Dark theme as separate operations. Use target='app' for MYRAA's UI theme (mode='light'|'dark'|'toggle', or glow color violet/crimson/emerald/celestial/gold/rose/charcoal). Use target='windows' with mode='light'|'dark'|'toggle' ONLY when the user specifically asks to change Windows OS / system theme (requires unlocked Desktop Control and explicit confirmation).",
         parameters: {
           type: Type.OBJECT,
           properties: {
             color: {
               type: Type.STRING,
               description:
-                "The theme color name (violet, crimson, emerald, celestial, gold, rose, charcoal)",
+                "Theme mode ('light', 'dark', 'toggle') or glow color name (violet, crimson, emerald, celestial, gold, rose, charcoal).",
+            },
+            mode: {
+              type: Type.STRING,
+              description: "Explicit theme mode: 'light', 'dark', 'toggle', or 'status'.",
+            },
+            target: {
+              type: Type.STRING,
+              enum: ["app", "windows"],
+              description: "Use 'app' (default) for MYRAA's application theme, or 'windows' for Windows OS system Light/Dark theme.",
             },
           },
-          required: ["color"],
+          required: [],
         },
       },
       {
@@ -1697,11 +1708,23 @@ export const LIVE_TOOLS = [
       {
         name: "desktopBrowserOpen",
         description:
-          "Open a URL in the desktop Playwright automation browser (real Chromium, separate from holographic UI).",
+          "Open a URL in the desktop Playwright automation browser (real Chromium, separate from holographic UI). Returns verified URL, page title, HTTP status, content snippet, and optional screenshot.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             url: { type: Type.STRING, description: "URL to open." },
+            extractDom: {
+              type: Type.BOOLEAN,
+              description: "Include full DOM HTML and visible text snapshot.",
+            },
+            screenshot: {
+              type: Type.BOOLEAN,
+              description: "Capture a PNG screenshot of the loaded page.",
+            },
+            timeoutMs: {
+              type: Type.INTEGER,
+              description: "Navigation timeout in milliseconds (default 20000).",
+            },
           },
           required: ["url"],
         },
@@ -1709,13 +1732,25 @@ export const LIVE_TOOLS = [
       {
         name: "desktopBrowserNavigate",
         description:
-          "Navigate the active tab in the desktop automation browser to a new URL.",
+          "Navigate the active tab in the desktop automation browser to a new URL. Returns verified URL, page title, HTTP status, content snippet, and optional screenshot.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             url: {
               type: Type.STRING,
               description: "New URL to navigate to.",
+            },
+            extractDom: {
+              type: Type.BOOLEAN,
+              description: "Include full DOM HTML and visible text snapshot.",
+            },
+            screenshot: {
+              type: Type.BOOLEAN,
+              description: "Capture a PNG screenshot of the loaded page.",
+            },
+            timeoutMs: {
+              type: Type.INTEGER,
+              description: "Navigation timeout in milliseconds (default 20000).",
             },
           },
           required: ["url"],
@@ -3188,6 +3223,19 @@ export const LIVE_TOOLS = [
   },
 ];
 
+export const RETIRED_REMOTE_TOOLS: ReadonlySet<string> = new Set([
+  "generateDevicePairCode",
+  "listRemoteDevices",
+  "revokeRemoteDevice",
+]);
+
+export const ACTIVE_LIVE_TOOLS = LIVE_TOOLS.map((group) => ({
+  ...group,
+  functionDeclarations: group.functionDeclarations.filter(
+    (decl) => !RETIRED_REMOTE_TOOLS.has(decl.name),
+  ),
+}));
+
 
 // ---------------------------------------------------------------------------
 // Session factory types
@@ -3413,10 +3461,38 @@ export class GeminiSessionFactory {
       const completedUtterance = turnState.pendingUserUtterance.trim();
       if (completedUtterance) {
         turnState.pendingUserUtterance = "";
+        const sid = callerScope.sessionId || sessionId;
+        const humanConf = pendingToolConfirmationStore.processHumanUtterance(
+          sid,
+          completedUtterance,
+          {
+            identityId:
+              (clientWs as any)?.remoteSession?.deviceId ||
+              callerScope.ownerId ||
+              "local_desktop",
+            role: (callerScope.role as any) || "standard",
+            isLocal: callerScope.isLocal,
+            sessionId: sid,
+            ipAddress: (clientWs as any)?.remoteSession?.ipAddress || "127.0.0.1",
+          },
+        );
+        if (humanConf.action === "approved_pending" && humanConf.pending) {
+          sendToClient({
+            type: "tool_confirmation_resolved",
+            confirmationId: humanConf.pending.confirmationId,
+            approved: true,
+          });
+        } else if (humanConf.action === "rejected" && humanConf.pending) {
+          sendToClient({
+            type: "tool_confirmation_resolved",
+            confirmationId: humanConf.pending.confirmationId,
+            approved: false,
+          });
+        }
         void processCompletedLiveUserTurn({
           userText: completedUtterance,
           clientWs,
-          sessionId: callerScope.sessionId || sessionId,
+          sessionId: sid,
           liveSession: getSession(),
           state: turnState,
           injectIntoLiveSession,
@@ -3471,7 +3547,7 @@ export class GeminiSessionFactory {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         systemInstruction: instructions,
-        tools: LIVE_TOOLS,
+        tools: ACTIVE_LIVE_TOOLS,
       },
       callbacks: {
         onmessage: (message: LiveServerMessage) => {
@@ -3590,6 +3666,10 @@ export class GeminiSessionFactory {
                 canonicalText,
                 liveModelCtxIdForProsody(),
               );
+              pendingToolConfirmationStore.recordModelResponse(
+                callerScope.sessionId || sessionId,
+                canonicalText,
+              );
               currentModelResponseRef.text = "";
             }
 
@@ -3691,32 +3771,43 @@ export class GeminiSessionFactory {
           // User input transcription from Gemini Live API (transcribed user speech)
           const inputTrans = (message.serverContent as any)?.inputTranscription?.text;
           if (inputTrans) {
-            sendToClient({
-              type: "transcription",
-              role: "user",
-              text: inputTrans,
-            });
-            const now = Date.now();
-            const lastEntry = dialogueHistory[dialogueHistory.length - 1];
-            const isStreamingChunk =
-              userTurnActive &&
-              lastEntry &&
-              lastEntry.role === "user" &&
-              now - lastUserChunkTime < 2000;
-
-            if (isStreamingChunk) {
-              lastEntry.text = (lastEntry.text + " " + inputTrans).replace(/\s+/g, " ").trim();
+            const isPasscodeSensitiveVoiceTurn =
+              desktopSecurityGate.getStatus().status === "AWAITING_CODE" ||
+              desktopSecurityGate.isAwaitingNewPasscode();
+            if (isPasscodeSensitiveVoiceTurn) {
+              sendToClient({
+                type: "transcription",
+                role: "user",
+                text: "[PASSCODE_REDACTED]",
+              });
             } else {
-              if (turnState.pendingUserUtterance.trim()) {
-                finalizePendingVoiceUserTurn(false);
+              sendToClient({
+                type: "transcription",
+                role: "user",
+                text: inputTrans,
+              });
+              const now = Date.now();
+              const lastEntry = dialogueHistory[dialogueHistory.length - 1];
+              const isStreamingChunk =
+                userTurnActive &&
+                lastEntry &&
+                lastEntry.role === "user" &&
+                now - lastUserChunkTime < 2000;
+
+              if (isStreamingChunk) {
+                lastEntry.text = (lastEntry.text + " " + inputTrans).replace(/\s+/g, " ").trim();
+              } else {
+                if (turnState.pendingUserUtterance.trim()) {
+                  finalizePendingVoiceUserTurn(false);
+                }
+                dialogueHistory.push({ role: "user", text: inputTrans });
+                userTurnActive = true;
               }
-              dialogueHistory.push({ role: "user", text: inputTrans });
-              userTurnActive = true;
+              lastUserChunkTime = now;
+              const currentUtterance = dialogueHistory[dialogueHistory.length - 1]?.text || inputTrans;
+              turnState.pendingUserUtterance = currentUtterance;
+              actionContextManager.recordUserUtterance("default", currentUtterance);
             }
-            lastUserChunkTime = now;
-            const currentUtterance = dialogueHistory[dialogueHistory.length - 1]?.text || inputTrans;
-            turnState.pendingUserUtterance = currentUtterance;
-            actionContextManager.recordUserUtterance("default", currentUtterance);
           }
 
           // Fallback text part transcription (skip internal thinking parts)
@@ -3739,32 +3830,43 @@ export class GeminiSessionFactory {
           const userTextOutput = (message.serverContent as any)?.userTurn
             ?.parts?.[0]?.text;
           if (userTextOutput && !inputTrans) {
-            sendToClient({
-              type: "transcription",
-              role: "user",
-              text: userTextOutput,
-            });
-            const now = Date.now();
-            const lastEntry = dialogueHistory[dialogueHistory.length - 1];
-            const isStreamingChunk =
-              userTurnActive &&
-              lastEntry &&
-              lastEntry.role === "user" &&
-              now - lastUserChunkTime < 2000;
-
-            if (isStreamingChunk) {
-              lastEntry.text = (lastEntry.text + " " + userTextOutput).replace(/\s+/g, " ").trim();
+            const isPasscodeSensitiveVoiceTurn =
+              desktopSecurityGate.getStatus().status === "AWAITING_CODE" ||
+              desktopSecurityGate.isAwaitingNewPasscode();
+            if (isPasscodeSensitiveVoiceTurn) {
+              sendToClient({
+                type: "transcription",
+                role: "user",
+                text: "[PASSCODE_REDACTED]",
+              });
             } else {
-              if (turnState.pendingUserUtterance.trim()) {
-                finalizePendingVoiceUserTurn(false);
+              sendToClient({
+                type: "transcription",
+                role: "user",
+                text: userTextOutput,
+              });
+              const now = Date.now();
+              const lastEntry = dialogueHistory[dialogueHistory.length - 1];
+              const isStreamingChunk =
+                userTurnActive &&
+                lastEntry &&
+                lastEntry.role === "user" &&
+                now - lastUserChunkTime < 2000;
+
+              if (isStreamingChunk) {
+                lastEntry.text = (lastEntry.text + " " + userTextOutput).replace(/\s+/g, " ").trim();
+              } else {
+                if (turnState.pendingUserUtterance.trim()) {
+                  finalizePendingVoiceUserTurn(false);
+                }
+                dialogueHistory.push({ role: "user", text: userTextOutput });
+                userTurnActive = true;
               }
-              dialogueHistory.push({ role: "user", text: userTextOutput });
-              userTurnActive = true;
+              lastUserChunkTime = now;
+              const currentUtterance = dialogueHistory[dialogueHistory.length - 1]?.text || userTextOutput;
+              turnState.pendingUserUtterance = currentUtterance;
+              actionContextManager.recordUserUtterance("default", currentUtterance);
             }
-            lastUserChunkTime = now;
-            const currentUtterance = dialogueHistory[dialogueHistory.length - 1]?.text || userTextOutput;
-            turnState.pendingUserUtterance = currentUtterance;
-            actionContextManager.recordUserUtterance("default", currentUtterance);
           }
 
           // Function Calls
@@ -3947,10 +4049,14 @@ export class GeminiSessionFactory {
           const isDurationLimit =
             flags.isRotating ||
             /GoAway|session duration|duration limit/i.test(sanitizedReason);
+          // Treat unexpected server-side idle/normal closures (including code 1000 when client WS is still active)
+          // as recreatable unless explicitly aborted/client-closed.
+          const isExplicitClientOrAbortClose =
+            Boolean(flags.isClientClosed) ||
+            /operation was aborted|aborted|client closed|intentional/i.test(sanitizedReason);
           const isTransientGeminiClose =
             isDurationLimit ||
-            (code !== 1000 &&
-              !/operation was aborted|aborted|client closed|intentional/i.test(sanitizedReason));
+            (!isExplicitClientOrAbortClose && clientWs.readyState === 1);
 
           const maxRecreate = flags.maxGeminiRecreateAttempts ?? 3;
           const currentAttempt = flags.geminiRecreateAttempts ?? 0;

@@ -12,6 +12,11 @@ back/forward, scroll. Lazy-initialized; robust to closed pages.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import base64
+import glob
+import inspect
+import os
 import threading
 from typing import Any, Dict, Optional
 from urllib.parse import quote_plus
@@ -25,6 +30,8 @@ from .registry import STATE, ToolError, register
 _LOOP: Optional[asyncio.AbstractEventLoop] = None
 _LOOP_THREAD: Optional[threading.Thread] = None
 _LOOP_LOCK = threading.Lock()
+_BROWSER_ASYNC_LOCK: Optional[asyncio.Lock] = None
+_BROWSER_ASYNC_LOCK_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 
 def _get_loop() -> "asyncio.AbstractEventLoop":
@@ -35,6 +42,15 @@ def _get_loop() -> "asyncio.AbstractEventLoop":
             _LOOP_THREAD = threading.Thread(target=_run_loop, daemon=True)
             _LOOP_THREAD.start()
         return _LOOP
+
+
+def _get_browser_lock() -> asyncio.Lock:
+    global _BROWSER_ASYNC_LOCK, _BROWSER_ASYNC_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _BROWSER_ASYNC_LOCK is None or _BROWSER_ASYNC_LOCK_LOOP is not loop:
+        _BROWSER_ASYNC_LOCK = asyncio.Lock()
+        _BROWSER_ASYNC_LOCK_LOOP = loop
+    return _BROWSER_ASYNC_LOCK
 
 
 def _run_loop() -> None:
@@ -63,6 +79,41 @@ def _run(coro):
 import ipaddress
 import socket
 import urllib.parse
+
+
+_NAT64_WKP = ipaddress.IPv6Network("64:ff9b::/96")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _check_restricted_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> tuple[bool, str]:
+    """Validate IPv4/IPv6 object against loopback, private, metadata, CGNAT, and NAT64 rules."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _check_restricted_ip_obj(ip.ipv4_mapped)
+        # RFC 6052 Well-Known NAT64 prefix (64:ff9b::/96): validate embedded IPv4 target.
+        # Python marks this prefix is_reserved=True, which would falsely block public IPv4 sites
+        # on DNS64/NAT64 networks while still needing protection against NAT64->private/metadata.
+        if ip in _NAT64_WKP:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            restricted, reason = _check_restricted_ip_obj(embedded_v4)
+            if restricted:
+                return True, f"NAT64-embedded {reason} ({ip})"
+            return False, f"Safe public NAT64 IP ({ip} -> {embedded_v4})"
+
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return True, f"Restricted IP range: {ip}"
+    if str(ip) in ("169.254.169.254", "169.254.169.253"):
+        return True, f"Restricted cloud metadata IP: {ip}"
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True, f"Restricted Carrier-Grade NAT IP: {ip}"
+    return False, f"Safe public IP: {ip}"
 
 
 def is_restricted_destination(url_or_host: str) -> tuple[bool, str]:
@@ -104,19 +155,7 @@ def is_restricted_destination(url_or_host: str) -> tuple[bool, str]:
     # Check if host is already an IP address literal
     try:
         ip = ipaddress.ip_address(host_lower)
-        if (
-            ip.is_loopback
-            or ip.is_private
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            return True, f"Restricted IP range: {ip}"
-        # Cloud metadata IP literal check
-        if str(ip) == "169.254.169.254":
-            return True, "Restricted cloud metadata IP"
-        return False, f"Safe public IP literal: {ip}"
+        return _check_restricted_ip_obj(ip)
     except ValueError:
         pass
 
@@ -129,17 +168,9 @@ def is_restricted_destination(url_or_host: str) -> tuple[bool, str]:
         for family, socktype, proto, canonname, sockaddr in addrinfo:
             ip_str = sockaddr[0]
             ip = ipaddress.ip_address(ip_str)
-            if (
-                ip.is_loopback
-                or ip.is_private
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_multicast
-                or ip.is_unspecified
-            ):
-                return True, f"DNS resolves to restricted IP: {ip}"
-            if str(ip) == "169.254.169.254":
-                return True, "DNS resolves to cloud metadata IP: 169.254.169.254"
+            restricted, reason = _check_restricted_ip_obj(ip)
+            if restricted:
+                return True, f"DNS resolves to restricted IP: {ip} ({reason})"
         return False, "Safe public host"
     except Exception as err:
         return True, f"Connection-time DNS resolution failed for '{host_lower}': {err}"
@@ -150,7 +181,8 @@ async def _guard_browser_route(route: Any) -> None:
     try:
         req = route.request
         target_url = req.url
-        restricted, reason = is_restricted_destination(target_url)
+        loop = asyncio.get_running_loop()
+        restricted, reason = await loop.run_in_executor(None, is_restricted_destination, target_url)
         if restricted:
             # Abort request immediately at browser connection time
             await route.abort("accessdenied")
@@ -164,55 +196,142 @@ async def _guard_browser_route(route: Any) -> None:
             pass
 
 
-async def _ensure_browser_async() -> Any:
-    # 1. Recover if browser is missing or disconnected
-    if STATE.browser is None or not STATE.browser.is_connected():
-        STATE.reset_playwright()
-
-    if STATE.playwright is None:
-        from playwright.async_api import async_playwright
-
-        STATE.playwright = await async_playwright().start()
-
-    if STATE.browser is None or not STATE.browser.is_connected():
-        proxy_port = await get_or_start_egress_proxy()
-        STATE.browser = await STATE.playwright.chromium.launch(
-            headless=False,
-            args=[
-                "--start-maximized",
-                "--no-sandbox",
-                f"--proxy-server=http://127.0.0.1:{proxy_port}",
-                "--proxy-bypass-list=<-loopback>",
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+def _discover_chromium_executable(playwright_obj: Any) -> str:
+    """Locate the Playwright Chromium binary or raise a clear BROWSER_BINARY_MISSING ToolError."""
+    override = (os.environ.get("MYRAA_CHROMIUM_PATH") or "").strip()
+    if override:
+        if os.path.exists(override):
+            return override
+        raise ToolError(
+            f"BROWSER_BINARY_MISSING: Configured Chromium binary was not found at '{override}'. "
+            "Run 'python -m playwright install chromium' or clear MYRAA_CHROMIUM_PATH."
         )
-        STATE.context = await STATE.browser.new_context(viewport=None)
-        await STATE.context.route("**/*", _guard_browser_route)
-        STATE.page = await STATE.context.new_page()
+
+    expected = ""
+    try:
+        expected = str(playwright_obj.chromium.executable_path or "")
+    except Exception:
+        expected = ""
+
+    if expected and os.path.exists(expected):
+        return expected
+
+    # Search Playwright browser cache locations (e.g. %LOCALAPPDATA%\ms-playwright or PLAYWRIGHT_BROWSERS_PATH)
+    cache_roots = [
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright") if os.environ.get("LOCALAPPDATA") else "",
+    ]
+    for root in cache_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for pat in (
+            os.path.join(root, "chromium-*", "chrome-win*", "chrome.exe"),
+            os.path.join(root, "chromium_headless_shell-*", "chrome-headless-shell-win*", "chrome-headless-shell.exe"),
+        ):
+            matches = sorted(glob.glob(pat), reverse=True)
+            if matches and os.path.exists(matches[0]):
+                return matches[0]
+
+    raise ToolError(
+        f"BROWSER_BINARY_MISSING: Chromium browser executable not found"
+        f"{f' at {expected}' if expected else ''}. "
+        "Run 'python -m playwright install chromium' to install the required browser runtime."
+    )
+
+
+def _is_headless_mode(explicit_headless: Optional[bool] = None) -> bool:
+    if explicit_headless is not None:
+        return bool(explicit_headless)
+    env_val = (os.environ.get("MYRAA_BROWSER_HEADLESS") or "").strip().lower()
+    return env_val in ("1", "true", "yes")
+
+
+async def _ensure_browser_async(*, headless: Optional[bool] = None) -> Any:
+    lock = _get_browser_lock()
+    async with lock:
+        # 1. Recover if browser is missing or disconnected
+        if STATE.browser is not None and not STATE.browser.is_connected():
+            STATE.reset_playwright()
+
+        if STATE.playwright is None:
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as exc:
+                raise ToolError(
+                    "BROWSER_DEPENDENCY_MISSING: Playwright is not installed in the Desktop Agent runtime. "
+                    "Run 'npm run setup:browser' (python -m pip install -r desktop_agent/requirements.txt && "
+                    "python -m playwright install chromium)."
+                ) from exc
+
+            STATE.playwright = await async_playwright().start()
+
+        if STATE.browser is None or not STATE.browser.is_connected():
+            try:
+                exe_path = _discover_chromium_executable(STATE.playwright)
+                proxy_port = await get_or_start_egress_proxy()
+                use_headless = _is_headless_mode(headless)
+                launch_args = [
+                    "--no-sandbox",
+                    f"--proxy-server=http://127.0.0.1:{proxy_port}",
+                    "--proxy-bypass-list=<-loopback>",
+                    "--disable-quic",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                ]
+                if not use_headless:
+                    launch_args.insert(0, "--start-maximized")
+                STATE.browser = await STATE.playwright.chromium.launch(
+                    executable_path=exe_path,
+                    headless=use_headless,
+                    args=launch_args,
+                )
+                STATE.context = await STATE.browser.new_context(viewport=None)
+                await STATE.context.route("**/*", _guard_browser_route)
+                STATE.page = await STATE.context.new_page()
+                return STATE.page
+            except ToolError:
+                await _safe_stop_playwright_only()
+                raise
+            except Exception as exc:
+                await _safe_stop_playwright_only()
+                raise ToolError(
+                    f"BROWSER_LAUNCH_FAILED: Could not launch Chromium automation browser: {exc}"
+                ) from exc
+
+        # 2. Re-create context if missing
+        if STATE.context is None:
+            STATE.context = await STATE.browser.new_context(viewport=None)
+            await STATE.context.route("**/*", _guard_browser_route)
+
+        # 3. Check if active page is still alive and open
+        if STATE.page is not None and not STATE.page.is_closed():
+            return STATE.page
+
+        # 4. Fallback: inspect context pages for a living tab or create a fresh one
+        open_pages = [p for p in (STATE.context.pages if STATE.context else []) if not p.is_closed()]
+        if open_pages:
+            STATE.page = open_pages[-1]
+        else:
+            STATE.page = await STATE.context.new_page()
+
         return STATE.page
 
-    # 2. Re-create context if missing
-    if STATE.context is None:
-        STATE.context = await STATE.browser.new_context(viewport=None)
-        await STATE.context.route("**/*", _guard_browser_route)
 
-    # 3. Check if active page is still alive and open
-    if STATE.page is not None and not STATE.page.is_closed():
-        return STATE.page
-
-    # 4. Fallback: inspect context pages for a living tab or create a fresh one
-    open_pages = [p for p in (STATE.context.pages if STATE.context else []) if not p.is_closed()]
-    if open_pages:
-        STATE.page = open_pages[-1]
-    else:
-        STATE.page = await STATE.context.new_page()
-
-    return STATE.page
+async def _safe_stop_playwright_only() -> None:
+    try:
+        if STATE.browser is not None:
+            await STATE.browser.close()
+    except Exception:
+        pass
+    try:
+        if STATE.playwright is not None:
+            await STATE.playwright.stop()
+    except Exception:
+        pass
+    STATE.reset_playwright()
 
 
-async def _page() -> Any:
-    return await _ensure_browser_async()
+async def _page(*, headless: Optional[bool] = None) -> Any:
+    return await _ensure_browser_async(headless=headless)
 
 
 def _normalize_url(raw: str) -> str:
@@ -331,16 +450,104 @@ def extract_active_page_dom_sync(args: Optional[Dict[str, Any]] = None) -> Dict[
 # --- Handlers ---------------------------------------------------------------
 
 
+def _is_target_closed_error(err_msg: str) -> bool:
+    low = err_msg.lower()
+    return any(
+        tok in low
+        for tok in (
+            "closed",
+            "disconnected",
+            "crashed",
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "broken pipe",
+        )
+    )
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "timeout" in name or "timeout" in msg or "timed out" in msg
+
+
+async def _collect_page_outcome(
+    page: Any,
+    response: Any,
+    *,
+    extract_dom: bool = False,
+    take_screenshot: bool = False,
+) -> Dict[str, Any]:
+    final_url = str(getattr(page, "url", "") or "").strip()
+    if final_url and final_url != "about:blank":
+        _assert_safe_browser_url(final_url)
+
+    http_status: Optional[int] = None
+    if response is not None:
+        try:
+            raw_status = getattr(response, "status", None)
+            if isinstance(raw_status, int):
+                http_status = raw_status
+        except Exception:
+            http_status = None
+
+    title = ""
+    try:
+        title = str(await page.title() or "").strip()
+    except Exception:
+        title = ""
+
+    content_text = ""
+    try:
+        content_text = str(await page.inner_text("body") or "").strip()
+    except Exception:
+        try:
+            content_text = str(await page.evaluate("() => document.body ? document.body.innerText : ''") or "").strip()
+        except Exception:
+            content_text = ""
+
+    out: Dict[str, Any] = {
+        "url": final_url,
+        "title": title[:200],
+        "httpStatus": http_status,
+        "content": content_text[:4000],
+        "opened": True,
+        "verified": True,
+    }
+    if extract_dom:
+        out["dom"] = await _extract_page_snapshot(page)
+    if take_screenshot:
+        png_bytes = await page.screenshot(type="png")
+        out["screenshotBase64"] = base64.b64encode(png_bytes).decode("ascii")
+        out["screenshotMimeType"] = "image/png"
+        out["screenshotBytes"] = len(png_bytes)
+    return out
+
+
 @register("desktopBrowserOpen")
 async def browser_open(args: Dict[str, Any]) -> Dict[str, Any]:
     url = _normalize_url(args.get("url") or "https://www.google.com")
     _assert_safe_browser_url(url)
-    page = await _page()
+    raw_timeout = args.get("timeoutMs", args.get("timeout", 20000))
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        timeout_ms = max(1000, min(60000, int(raw_timeout)))
+    except (TypeError, ValueError):
+        timeout_ms = 20000
+    headless_arg = args.get("headless") if "headless" in args else None
+    page = await _page(headless=headless_arg) if headless_arg is not None else await _page()
+    response = None
+    try:
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if hasattr(page, "wait_for_load_state"):
+            try:
+                await page.wait_for_load_state("load", timeout=min(5000, timeout_ms))
+            except Exception:
+                pass
     except Exception as e:  # noqa: BLE001
         err_msg = str(e)
-        if "closed" in err_msg.lower():
+        if _is_timeout_error(e):
+            raise ToolError(f"BROWSER_TIMEOUT: Timed out loading {url} after {timeout_ms}ms: {err_msg}")
+        if _is_target_closed_error(err_msg):
             # State cleanup: discard dead page/browser references
             if STATE.page is not None and STATE.page.is_closed():
                 STATE.page = None
@@ -348,16 +555,24 @@ async def browser_open(args: Dict[str, Any]) -> Dict[str, Any]:
                 STATE.reset_playwright()
             # Bounded one-time recovery attempt
             try:
-                page = await _page()
-                await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                page = await _page(headless=headless_arg) if headless_arg is not None else await _page()
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             except Exception as retry_err:
-                raise ToolError(f"Could not open {url} after target recovery attempt: {retry_err}")
+                if _is_timeout_error(retry_err):
+                    raise ToolError(f"BROWSER_TIMEOUT: Timed out loading {url} after recovery: {retry_err}")
+                raise ToolError(f"BROWSER_PROCESS_EXITED: Could not open {url} after target recovery attempt: {retry_err}")
         else:
-            raise ToolError(f"Could not open {url}: {e}")
-    out: Dict[str, Any] = {"result": f"Opened {url} in the automation browser.", "url": page.url}
-    if bool(args.get("extractDom", False)):
-        out["dom"] = await _extract_page_snapshot(page)
-    return out
+            raise ToolError(f"BROWSER_NAVIGATION_FAILED: Could not open {url}: {e}")
+
+    outcome = await _collect_page_outcome(
+        page,
+        response,
+        extract_dom=bool(args.get("extractDom", False)),
+        take_screenshot=bool(args.get("screenshot", False)),
+    )
+    title_label = f' ("{outcome["title"]}")' if outcome.get("title") else ""
+    outcome["result"] = f"Opened {outcome['url'] or url}{title_label} in the automation browser."
+    return outcome
 
 
 @register("desktopBrowserNavigate")
@@ -583,32 +798,92 @@ for _name in [
     "desktopBrowserScroll",
 ]:
     _orig = TOOLS[_name]
-    if asyncio.iscoroutinefunction(_orig):
+    if inspect.iscoroutinefunction(_orig):
         TOOLS[_name] = _sync_wrap(_orig)
 
 
+def get_browser_status() -> Dict[str, Any]:
+    """Return runtime status of Playwright & active browser session without spawning Chromium."""
+    playwright_installed = False
+    playwright_version = None
+    executable_path = None
+    executable_exists = False
+    diagnostic = None
+    try:
+        import playwright as _pw  # type: ignore
+        playwright_installed = True
+        playwright_version = getattr(_pw, "__version__", None)
+    except ImportError:
+        diagnostic = "Playwright package is not installed in this Python runtime."
+
+    if playwright_installed:
+        override = (os.environ.get("MYRAA_CHROMIUM_PATH") or "").strip()
+        if override:
+            executable_path = override
+            executable_exists = os.path.exists(override)
+        else:
+            cache_roots = [
+                os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright") if os.environ.get("LOCALAPPDATA") else "",
+            ]
+            for root in cache_roots:
+                if not root or not os.path.isdir(root):
+                    continue
+                matches = sorted(
+                    glob.glob(os.path.join(root, "chromium-*", "chrome-win*", "chrome.exe")),
+                    reverse=True,
+                )
+                if matches:
+                    executable_path = matches[0]
+                    executable_exists = os.path.exists(matches[0])
+                    break
+
+    browser_connected = bool(STATE.browser is not None and STATE.browser.is_connected())
+    open_pages = 0
+    active_url = None
+    if STATE.context is not None:
+        try:
+            open_pages = len([p for p in STATE.context.pages if not p.is_closed()])
+        except Exception:
+            open_pages = 0
+    if STATE.page is not None:
+        try:
+            if not STATE.page.is_closed():
+                active_url = str(STATE.page.url or "")
+        except Exception:
+            active_url = None
+
+    return {
+        "playwrightInstalled": playwright_installed,
+        "playwrightVersion": playwright_version,
+        "executablePath": executable_path,
+        "executableExists": executable_exists,
+        "browserConnected": browser_connected,
+        "openTabCount": open_pages,
+        "activeUrl": active_url,
+        "diagnostic": diagnostic,
+    }
+
+
 def shutdown_browser() -> None:
-    """Cleanly stop the Playwright browser (called on app shutdown)."""
-    if STATE.browser is None:
+    """Cleanly stop the Playwright browser and egress proxy (called on app shutdown)."""
+    if STATE.browser is None and STATE.playwright is None:
         return
 
     async def _stop():
+        await _safe_stop_playwright_only()
         try:
-            if STATE.browser:
-                await STATE.browser.close()
+            await stop_egress_proxy()
         except Exception:
             pass
-        try:
-            if STATE.playwright:
-                await STATE.playwright.stop()
-        except Exception:
-            pass
-        STATE.reset_playwright()
 
     try:
         _run(_stop())
     except Exception:
         STATE.reset_playwright()
+
+
+atexit.register(shutdown_browser)
 
 
 __all__ = [

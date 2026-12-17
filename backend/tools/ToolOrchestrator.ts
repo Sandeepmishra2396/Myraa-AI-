@@ -17,15 +17,25 @@
  */
 
 import type { Memory, MemoryCategory } from "../memory/MemoryTypes.ts";
-import { DESKTOP_TOOLS, callDesktopAgent } from "../tasks/TaskManager.ts";
+import { DESKTOP_TOOLS, callDesktopAgent, setWindowsSystemTheme } from "../tasks/TaskManager.ts";
 import { loadMemories, saveMemories } from "../server_memory.ts";
 import { projectManager } from "../projects/ProjectManager.ts";
 import { projectStore } from "../projects/ProjectStore.ts";
 import { projectContinuityResolver } from "../projects/ProjectContinuityResolver.ts";
 import { contentSanitizer } from "../security/ContentSanitizer.ts";
 import { knowledgeManager } from "../knowledge/KnowledgeManager.ts";
-import { isPathWithinWorkspace, isPathWithinSafeRoots, sanitizeError } from "../security/PermissionManager.ts";
+import {
+  isPathWithinWorkspace,
+  isPathWithinSafeRoots,
+  isPathSafeForUnlockedDesktop,
+  explainPathSafetyDenialDetailed,
+  sanitizeError,
+} from "../security/PermissionManager.ts";
 import { desktopSecurityGate, DESKTOP_CHALLENGE_PROMPT } from "../security/DesktopSecurityGate.ts";
+import {
+  pendingToolConfirmationStore,
+  CONFIRMABLE_DESKTOP_TOOLS,
+} from "../security/PendingToolConfirmationStore.ts";
 
 import { plannerCoordinator, resolveCanonicalProjectId } from "../planner/PlannerCoordinator.ts";
 import { checkpointManager } from "../planner/CheckpointManager.ts";
@@ -259,6 +269,7 @@ export class ToolOrchestrator {
    * arbitrary project ordering, and never overridden by model-supplied tool args.
    */
   private _explicitSessionProjects = new Map<string, string>();
+  private _browserFailureTracker = new Map<string, { code: string; count: number; lastAt: number }>();
 
   /**
    * Bind an explicitly selected canonical project ID to a trusted server-side session.
@@ -481,6 +492,50 @@ export class ToolOrchestrator {
     trustedSecContext?: SecurityContext,
   ): Promise<void> {
 
+    if (fc.args && typeof fc.args === "object") {
+      delete (fc.args as Record<string, unknown>).allow_anywhere;
+      delete (fc.args as Record<string, unknown>)._allowAnywhere;
+      delete (fc.args as Record<string, unknown>)._unlockedDesktop;
+    }
+
+    // Fail closed on retired remote companion & pairing tools before policy confirmation or execution
+    if (
+      fc.name === "generateDevicePairCode" ||
+      fc.name === "listRemoteDevices" ||
+      fc.name === "revokeRemoteDevice"
+    ) {
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: secContext.identityId,
+          role: secContext.role,
+          sessionId: secContext.sessionId,
+          deviceId: secContext.deviceId,
+          ipAddress: secContext.ipAddress,
+          isLocal: secContext.isLocal,
+        },
+        target: { toolName: fc.name },
+        decision: "BLOCK",
+        reason: "REMOTE_FEATURE_RETIRED: Remote device pairing and management have been retired in desktop-only mode.",
+        riskLevel: "LOW",
+      });
+      const { sanitized } = outputDataFirewall.sanitizeResult(
+        {
+          ok: false,
+          retired: true,
+          blocked: true,
+          errorCode: "REMOTE_FEATURE_RETIRED",
+          error:
+            "REMOTE_FEATURE_RETIRED: Remote device pairing and management have been retired in desktop-only mode.",
+        },
+        { toolName: fc.name, sessionId: secContext.sessionId, ipAddress: secContext.ipAddress },
+      );
+      session.sendToolResponse({
+        functionResponses: [{ name: fc.name, response: { output: sanitized }, id: fc.id }],
+      });
+      return;
+    }
+
     const providedConfirmation =
       (fc.args?.confirmationToken as string) ||
       (fc.args?.checkpointId as string) ||
@@ -542,7 +597,7 @@ export class ToolOrchestrator {
         });
         return;
       }
-      const argVal = await securityPolicyEngine.validateArguments(fc.name, fc.args || {});
+      const argVal = await securityPolicyEngine.validateArguments(fc.name, fc.args || {}, secContext);
       if (!argVal.valid) {
         const errMsg = securityAuditLogger.sanitizeData(argVal.reason || "Invalid arguments.");
         console.warn(`[SecurityPolicyEngine] Blocked tool execution '${fc.name}': ${errMsg}`);
@@ -564,63 +619,225 @@ export class ToolOrchestrator {
       );
 
       if (!policyDecision.allowed) {
-        const isMissingCtxBlock =
-          !hasTrustedContext &&
-          policyDecision.decision === "BLOCK" &&
-          !policyDecision.reason.startsWith("SECURITY_LOCKDOWN") &&
-          !policyDecision.reason.startsWith("CRITICAL_SECURITY_BLOCK") &&
-          !policyDecision.reason.startsWith("TOOL_DISABLED");
-        const errorOut = isMissingCtxBlock
-          ? "MISSING_SECURITY_CONTEXT"
-          : securityAuditLogger.sanitizeData(policyDecision.reason);
+        const canUseLocalInteractiveConfirmation =
+          policyDecision.decision === "REQUIRE_CONFIRMATION" &&
+          Boolean(policyDecision.confirmationToken) &&
+          CONFIRMABLE_DESKTOP_TOOLS.has(fc.name) &&
+          secContext.isLocal &&
+          Boolean(secContext.sessionId) &&
+          (secContext.role === "admin" || secContext.role === "standard") &&
+          desktopSecurityGate.isUnlocked();
 
-        // AUD-P0-02 (C1): NEVER expose confirmationToken in model tool output or errors.
-        // If evaluateRequest minted a generic token that cannot be delivered over a dedicated
-        // authenticated UI channel, immediately revoke it when bound to a session so no unused
-        // capability lingers, and fail closed.
-        if (policyDecision.confirmationToken && secContext.sessionId) {
-          try {
-            securityPolicyEngine.revokeConfirmationToken(
+        if (canUseLocalInteractiveConfirmation && policyDecision.confirmationToken && secContext.sessionId) {
+          const grantMatched = pendingToolConfirmationStore.consumeMatchingGrant(
+            secContext.sessionId,
+            fc.name,
+            fc.args || {},
+            secContext,
+          );
+          if (grantMatched) {
+            const consumed = securityPolicyEngine.verifyAndConsumeConfirmation(
               policyDecision.confirmationToken,
               fc.name,
               fc.args || {},
               secContext.sessionId,
+              { expectedIdentityId: secContext.identityId },
             );
-          } catch {
-            // Best-effort revocation; token is never exposed regardless
+            if (consumed.valid) {
+              // Proceed cleanly to execution since human explicitly confirmed this change
+              console.log(`[ToolOrchestrator] Consumed single-use human confirmation grant for '${fc.name}'.`);
+            } else {
+              // Fall back to requesting confirmation if token verification failed
+              pendingToolConfirmationStore.clearPending(secContext.sessionId);
+            }
           }
-        }
 
-        console.warn(`[SecurityPolicyEngine] Blocked tool execution '${fc.name}': ${errorOut}`);
-        const blockedPayload = {
-          error: errorOut,
-          ...(isMissingCtxBlock
-            ? { reason: "Missing or invalid trusted server-side security context." }
-            : {}),
-          blocked: true,
-          requiresConfirmation: policyDecision.decision === "REQUIRE_CONFIRMATION",
-          ...(policyDecision.decision === "REQUIRE_CONFIRMATION"
-            ? { status: "confirmation_required" }
-            : {}),
-          riskLevel: policyDecision.risk.level,
-        };
-        const { sanitized } = outputDataFirewall.sanitizeResult(blockedPayload, {
-          toolName: fc.name,
-          sessionId: secContext.sessionId,
-          ipAddress: secContext.ipAddress,
-        });
-        session.sendToolResponse({
-          functionResponses: [
-            {
-              name: fc.name,
-              response: {
-                output: sanitized,
+          if (!grantMatched) {
+            const pending = pendingToolConfirmationStore.registerPending({
+              sessionId: secContext.sessionId,
+              identityId: secContext.identityId,
+              toolName: fc.name,
+              args: fc.args || {},
+              argsHash: securityPolicyEngine.hashToolArgs(fc.args || {}),
+              confirmationToken: policyDecision.confirmationToken,
+            });
+            if (sendToClient) {
+              sendToClient({
+                type: "tool_confirmation_required",
+                confirmationId: pending.confirmationId,
+                tool: fc.name,
+                targetPath: pending.targetPath,
+                summary: pending.summary,
+                expiresAt: pending.expiresAt,
+              });
+            }
+            const confirmPromptPayload = {
+              error: `CONFIRMATION_REQUIRED: Ask Sandeep once before executing '${fc.name}'.`,
+              blocked: true,
+              requiresConfirmation: true,
+              status: "confirmation_required",
+              pendingActionSummary: pending.summary,
+              directive: `Sandeep se ek baar poochho: 'Kya main ${pending.summary} kar doon?' Unke 'haan' ya confirm karne ke baad hi '${fc.name}' dubara call karo. Confirm hone se pehle khud dubara mat call kariye aur confirmCheckpoint mat call kariye.`,
+              riskLevel: policyDecision.risk.level,
+            };
+            const { sanitized } = outputDataFirewall.sanitizeResult(confirmPromptPayload, {
+              toolName: fc.name,
+              sessionId: secContext.sessionId,
+              ipAddress: secContext.ipAddress,
+            });
+            session.sendToolResponse({
+              functionResponses: [{ name: fc.name, response: { output: sanitized }, id: fc.id }],
+            });
+            return;
+          }
+        } else {
+          const isMissingCtxBlock =
+            !hasTrustedContext &&
+            policyDecision.decision === "BLOCK" &&
+            !policyDecision.reason.startsWith("SECURITY_LOCKDOWN") &&
+            !policyDecision.reason.startsWith("CRITICAL_SECURITY_BLOCK") &&
+            !policyDecision.reason.startsWith("TOOL_DISABLED");
+          const errorOut = isMissingCtxBlock
+            ? "MISSING_SECURITY_CONTEXT"
+            : securityAuditLogger.sanitizeData(policyDecision.reason);
+
+          // AUD-P0-02 (C1): NEVER expose confirmationToken in model tool output or errors.
+          // If evaluateRequest minted a generic token that cannot be delivered over a dedicated
+          // authenticated UI channel, immediately revoke it when bound to a session so no unused
+          // capability lingers, and fail closed.
+          if (policyDecision.confirmationToken && secContext.sessionId) {
+            try {
+              securityPolicyEngine.revokeConfirmationToken(
+                policyDecision.confirmationToken,
+                fc.name,
+                fc.args || {},
+                secContext.sessionId,
+              );
+            } catch {
+              // Best-effort revocation; token is never exposed regardless
+            }
+          }
+
+          const isWindowsThemeTarget =
+            fc.name === "changeBackground" &&
+            ["windows", "system", "os"].includes(
+              String(fc.args?.target || fc.args?.scope || "").trim().toLowerCase(),
+            );
+          if (
+            isWindowsThemeTarget &&
+            policyDecision.decision === "REQUIRE_CONFIRMATION" &&
+            secContext.isLocal &&
+            (secContext.role === "admin" || secContext.role === "standard") &&
+            !desktopSecurityGate.isUnlocked()
+          ) {
+            const req = desktopSecurityGate.requestDesktopControl();
+            session.sendToolResponse({
+              functionResponses: [
+                {
+                  name: fc.name,
+                  response: {
+                    output: {
+                      ok: false,
+                      verified: false,
+                      blocked: true,
+                      requiresPasscode: true,
+                      challenge: req.prompt,
+                      error: `DESKTOP_CONTROL_LOCKED: Desktop control passcode verification is required to change Windows OS theme. ${req.prompt}`,
+                      directive: `Sandeep ko out-loud boliye: '${req.prompt}'`,
+                    },
+                  },
+                  id: fc.id,
+                },
+              ],
+            });
+            return;
+          }
+
+          if (
+            policyDecision.code === "LOCATION_NOT_AUTHORIZED" &&
+            policyDecision.requiresLocationGrant &&
+            policyDecision.targetPath &&
+            secContext.isLocal &&
+            secContext.sessionId &&
+            (secContext.role === "admin" || secContext.role === "standard")
+          ) {
+            const grantReq = pendingToolConfirmationStore.registerPendingLocationGrant({
+              sessionId: secContext.sessionId,
+              identityId: secContext.identityId,
+              toolName: fc.name,
+              args: fc.args || {},
+              targetPath: policyDecision.targetPath,
+            });
+            if (grantReq.ok) {
+              if (sendToClient) {
+                sendToClient({
+                  type: "location_grant_required",
+                  grantRequestId: grantReq.request.grantRequestId,
+                  tool: fc.name,
+                  targetPath: grantReq.request.targetPath,
+                  canonicalPath: grantReq.request.canonicalPath,
+                  grantType: grantReq.request.grantType,
+                  expiresAt: grantReq.request.expiresAt,
+                });
+              }
+              const locPromptPayload = {
+                ok: false,
+                blocked: true,
+                code: "LOCATION_NOT_AUTHORIZED",
+                requiresLocationGrant: true,
+                grantRequestId: grantReq.request.grantRequestId,
+                targetPath: grantReq.request.canonicalPath,
+                grantType: grantReq.request.grantType,
+                error: `LOCATION_NOT_AUTHORIZED: Location '${grantReq.request.canonicalPath}' is not yet authorized. Access grant required.`,
+                directive: `Sandeep se explicit permission maango: "Kya aap '${grantReq.request.canonicalPath}' ${grantReq.request.grantType} ko trust aur access karne ki permission dete hain? Aap screen par Allow click kar sakte hain ya 'haan allow karo' bol sakte hain." Generic security error mat bolo.`,
+                riskLevel: policyDecision.risk.level,
+              };
+              const { sanitized } = outputDataFirewall.sanitizeResult(locPromptPayload, {
+                toolName: fc.name,
+                sessionId: secContext.sessionId,
+                ipAddress: secContext.ipAddress,
+              });
+              session.sendToolResponse({
+                functionResponses: [{ name: fc.name, response: { output: sanitized }, id: fc.id }],
+              });
+              return;
+            }
+          }
+
+          console.warn(`[SecurityPolicyEngine] Blocked tool execution '${fc.name}': ${errorOut}`);
+          const blockedPayload = {
+            error: errorOut,
+            ...(policyDecision.code ? { code: policyDecision.code } : {}),
+            ...(policyDecision.requiresLocationGrant ? { requiresLocationGrant: true } : {}),
+            ...(policyDecision.targetPath ? { targetPath: policyDecision.targetPath } : {}),
+            ...(isMissingCtxBlock
+              ? { reason: "Missing or invalid trusted server-side security context." }
+              : {}),
+            blocked: true,
+            requiresConfirmation: policyDecision.decision === "REQUIRE_CONFIRMATION",
+            ...(policyDecision.decision === "REQUIRE_CONFIRMATION"
+              ? { status: "confirmation_required" }
+              : {}),
+            riskLevel: policyDecision.risk.level,
+          };
+          const { sanitized } = outputDataFirewall.sanitizeResult(blockedPayload, {
+            toolName: fc.name,
+            sessionId: secContext.sessionId,
+            ipAddress: secContext.ipAddress,
+          });
+          session.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: sanitized,
+                },
+                id: fc.id,
               },
-              id: fc.id,
-            },
-          ],
-        });
-        return;
+            ],
+          });
+          return;
+        }
       }
     }
 
@@ -886,7 +1103,34 @@ export class ToolOrchestrator {
       return;
     }
 
-    // ── 6. Remote Companion tools — handled in-process (Phase 7) ─────────
+    // ── 6. Retired Remote Companion tools — fail closed (desktop-only mode) ──
+    if (
+      fc.name === "generateDevicePairCode" ||
+      fc.name === "listRemoteDevices" ||
+      fc.name === "revokeRemoteDevice"
+    ) {
+      guardedSession.sendToolResponse({
+        functionResponses: [
+          {
+            name: fc.name,
+            response: {
+              output: {
+                ok: false,
+                retired: true,
+                blocked: true,
+                errorCode: "REMOTE_FEATURE_RETIRED",
+                error:
+                  "REMOTE_FEATURE_RETIRED: Remote device pairing and management have been retired in desktop-only mode.",
+              },
+            },
+            id: fc.id,
+          },
+        ],
+      });
+      return;
+    }
+
+    // ── 6b. Preserved Emergency Stop in-process tool ─────────────────────
     if (REMOTE_TOOLS.has(fc.name)) {
       try {
         await this._handleRemoteTool(fc, guardedSession, sendToClient);
@@ -1030,7 +1274,13 @@ export class ToolOrchestrator {
       const passcode = String(fc.args?.passcode || fc.args?.code || "");
       const mode = String(fc.args?.mode || "verify").toLowerCase();
 
-      if (mode === "set" || desktopSecurityGate.isAwaitingNewPasscode()) {
+      // Only allow saving/updating passcode when explicitly requested (mode === "set")
+      // OR when no passcode is configured yet and setup is active. Never overwrite an
+      // already-configured passcode during a verification attempt.
+      const shouldSetPasscode =
+        mode === "set" || (!desktopSecurityGate.isConfigured() && desktopSecurityGate.isAwaitingNewPasscode());
+
+      if (shouldSetPasscode) {
         if (!secContext.isLocal || secContext.role === "guest" || secContext.role === "read_only") {
           guardedSession.sendToolResponse({
             functionResponses: [
@@ -1122,7 +1372,34 @@ export class ToolOrchestrator {
         }
       }
 
+      // Clear stale awaitingNewPasscode state when verifying against a configured passcode
+      if (desktopSecurityGate.isAwaitingNewPasscode()) {
+        desktopSecurityGate.clearAwaitingNewPasscode();
+      }
+
       const result = desktopSecurityGate.verifyPasscode(passcode, secContext.identityId);
+      if (sendToClient) {
+        if (result.success) {
+          sendToClient({
+            type: "desktop_gate_status",
+            unlocked: true,
+            status: result.status,
+            isConfigured: true,
+          });
+        } else {
+          sendToClient({
+            type: "desktop_unlock_fallback_required",
+            unlocked: false,
+            status: result.status,
+            failedAttempts: result.failedAttempts,
+            lockedOut: Boolean(result.lockedOut),
+            retryAfterSeconds: result.retryAfterSeconds ?? 0,
+            message: result.lockedOut
+              ? result.message
+              : "Voice passcode verification failed. Use the secure UI unlock prompt if voice transcription was uncertain.",
+          });
+        }
+      }
       guardedSession.sendToolResponse({
         functionResponses: [
           {
@@ -1133,9 +1410,12 @@ export class ToolOrchestrator {
                 message: result.message,
                 status: result.status,
                 failedAttempts: result.failedAttempts,
+                ...(result.lockedOut ? { lockedOut: true, retryAfterSeconds: result.retryAfterSeconds } : {}),
                 directive: result.success
                   ? "Code is valid. Warmly confirm: 'Code verified! Desktop control mode activate ho gaya hai. Ab aap jo bhi bolenge—main perform karungi!'"
-                  : "Code is INVALID. You MUST inform Sandeep: 'Galat code hai. Desktop control access denied. Kripya sahi code batayein: Code bolo taaki mai desktop ko control kar saku.' Agar Sandeep naya code set karna chahein, toh requestDesktopControl(mode='set_passcode') call karke unse naya code puchiye. NEVER claim code is verified when success is false!",
+                  : result.lockedOut
+                    ? `Security lockout active for ${result.retryAfterSeconds}s due to repeated invalid attempts. Inform Sandeep clearly and do NOT ask to set a new passcode.`
+                    : "Code did not match. Inform Sandeep clearly: 'Galat code hai ya voice unclear thi. Kripya sahi code dobara bolein, ya screen par Secure Unlock option mein type karke unlock karein.' Do NOT suggest resetting or setting a new passcode.",
               },
             },
             id: fc.id,
@@ -1257,7 +1537,9 @@ export class ToolOrchestrator {
 
         // Also launch desktop browser if local agent is present
         if (secContext.isLocal) {
-          callDesktopAgent(fc.name, (fc.args || {}) as Record<string, unknown>).catch(() => {});
+          callDesktopAgent(fc.name, (fc.args || {}) as Record<string, unknown>, {
+            unlockedDesktop: desktopSecurityGate.isUnlocked(),
+          }).catch(() => {});
         }
 
         actionContextManager.recordWebsiteOpened(contextId, "https://www.youtube.com", "BROWSER");
@@ -1296,98 +1578,11 @@ export class ToolOrchestrator {
         });
       }
 
-      // If this is a remote companion session and the tool maps to a mobile capability, forward to client
-      if (!secContext.isLocal) {
-        const appName = String(fc.args?.app_name || fc.args?.appName || fc.args?.name || "").toLowerCase().trim();
-        const isDesktopAppTarget =
-          fc.name === "openApplication" &&
-          ([
-            "vscode", "vs code", "code", "visual studio code",
-            "cursor", "cursor editor", "cursor ai",
-            "notepad", "wordpad", "calc", "calculator",
-            "file explorer", "explorer", "file manager", "files",
-            "task manager", "taskmgr", "command prompt", "cmd", "powershell",
-            "terminal", "paint", "snipping tool", "chrome", "edge"
-          ].includes(appName) || /code|explorer|terminal|notepad|studio|taskmgr|cmd/i.test(appName));
-
-        const mobileMapped = !isDesktopAppTarget && [
-          "openApplication",
-          "openWebsite",
-          "setVolume",
-          "volumeUp",
-          "volumeDown",
-          "muteToggle",
-          "systemInfo",
-          "copySelected",
-          "pasteClipboard",
-          "getClipboard",
-          "clearClipboard",
-          // Phase 20 Browser Assistant tools
-          "searchWeb",
-          "searchGoogle",
-          "desktopBrowserOpen",
-          "desktopBrowserNavigate",
-          "desktopBrowserSearch",
-          "desktopBrowserGoBack",
-          "desktopBrowserGoForward",
-          // Phase 21 Mobile App Interaction Layer
-          "interactApp",
-          "appInteraction",
-          "interactWithApp",
-          "mobileAppAction",
-          // Phase 22 Mobile Context Intelligence
-          "mobileContext",
-          "getContextSnapshot",
-          "getMobileContext",
-          "deviceContext",
-          "activeMobileContext",
-          "screenContext",
-          // Phase 23 Mobile Screen Understanding
-          "mobileScreen",
-          "screenUnderstanding",
-          "captureMobileScreen",
-          "readMobileScreen",
-          "understandScreen",
-          "screenCapture",
-          // Phase 24 Shared MYRAA Memory
-          "sharedMemory",
-          "memorySync",
-          "syncMemory",
-          "getSharedMemory",
-          "saveSharedMemory",
-          // Phase 25 Cross-Device Handoff
-          "handoff",
-          "crossDeviceHandoff",
-          "deviceHandoff",
-          "resumeHandoff",
-          "createHandoff",
-          // Phase 26 Mobile Proactive Companion
-          "mobileProactive",
-          "proactiveNotification",
-          "notifyMobile",
-          "dispatchProactiveNotification",
-          // Phase 27 Mobile Autonomous Workflow
-          "mobileWorkflow",
-          "autonomousWorkflow",
-          "executeWorkflow",
-        ].includes(fc.name);
-
-        if (mobileMapped) {
-          sendToClient({
-            type: "toolCall",
-            callId: fc.id,
-            name: fc.name,
-            args: fc.args,
-          });
-          return;
-        }
-      }
-
-
-
-
       try {
-        await this._handleDesktopTool(fc, guardedSession, contextId, sendToClient, true);
+        if (CONFIRMABLE_DESKTOP_TOOLS.has(fc.name) && secContext.sessionId) {
+          pendingToolConfirmationStore.clearSessionGrants(secContext.sessionId);
+        }
+        await this._handleDesktopTool(fc, guardedSession, contextId, sendToClient, true, secContext);
       } catch (err) {
         console.error(`[Desktop Agent] Unhandled error for ${fc.name}:`, err);
       }
@@ -1413,6 +1608,113 @@ export class ToolOrchestrator {
       }
     } else if (fc.name === "browserOpen" && fc.args?.url) {
       actionContextManager.recordWebsiteOpened(contextId, String(fc.args.url), "BROWSER");
+    }
+
+    if (fc.name === "changeBackground") {
+      const rawTarget = String(fc.args?.target || fc.args?.scope || "").trim().toLowerCase();
+      const rawModeOrColor = String(fc.args?.mode || fc.args?.themeMode || fc.args?.color || "").trim().toLowerCase();
+      const targetsWindows =
+        rawTarget === "windows" ||
+        rawTarget === "system" ||
+        rawTarget === "os" ||
+        /\b(windows|system|os)\s+(light|dark|theme|mode)\b/i.test(rawModeOrColor);
+
+      if (targetsWindows) {
+        if (!secContext.isLocal || secContext.role === "guest" || secContext.role === "read_only") {
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    ok: false,
+                    verified: false,
+                    blocked: true,
+                    error: "PERMISSION_DENIED: Windows system theme can only be modified from an authorized local desktop session.",
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+        if (!desktopSecurityGate.isUnlocked()) {
+          const req = desktopSecurityGate.requestDesktopControl();
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    ok: false,
+                    verified: false,
+                    blocked: true,
+                    requiresPasscode: true,
+                    challenge: req.prompt,
+                    error: `DESKTOP_CONTROL_LOCKED: Desktop control passcode verification is required to change Windows OS theme. ${req.prompt}`,
+                    directive: `Sandeep ko out-loud boliye: '${req.prompt}'`,
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+          return;
+        }
+
+        const winMode: "light" | "dark" | "toggle" | "status" =
+          rawModeOrColor.includes("dark")
+            ? "dark"
+            : rawModeOrColor.includes("light")
+              ? "light"
+              : rawModeOrColor.includes("toggle")
+                ? "toggle"
+                : rawModeOrColor.includes("status")
+                  ? "status"
+                  : "dark";
+
+        const winRes = await setWindowsSystemTheme(winMode, { unlockedDesktop: true });
+        if (winRes.ok) {
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    ok: true,
+                    verified: Boolean(winRes.result?.verified),
+                    target: "windows",
+                    mode: winRes.result?.mode || winMode,
+                    appsUseLightTheme: winRes.result?.appsUseLightTheme,
+                    systemUsesLightTheme: winRes.result?.systemUsesLightTheme,
+                    result: winRes.result?.result || `Windows OS theme switched to ${winMode} mode.`,
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+        } else {
+          guardedSession.sendToolResponse({
+            functionResponses: [
+              {
+                name: fc.name,
+                response: {
+                  output: {
+                    ok: false,
+                    verified: false,
+                    target: "windows",
+                    error: winRes.error || "Failed to update Windows OS theme.",
+                  },
+                },
+                id: fc.id,
+              },
+            ],
+          });
+        }
+        return;
+      }
     }
 
     sendToClient({
@@ -2187,14 +2489,38 @@ export class ToolOrchestrator {
     contextId = "default",
     sendToClient?: SendToClientFn,
     policyAuthorized = false,
+    secContext?: SecurityContext,
   ): Promise<void> {
+    const isUnlockedLocalDesktop =
+      desktopSecurityGate.isUnlocked() &&
+      Boolean(secContext?.isLocal) &&
+      (secContext?.role === "admin" || secContext?.role === "standard");
+
     // ── FINAL DISPATCH-LAYER SAFETY GATE: modifying / destructive tools ───
     if (MODIFYING_TOOLS.has(fc.name) || fc.name === "runShellCommand") {
       // 1. Direct workspace boundary & path traversal check independent of hash
       const candidatePaths = extractPathArgs(fc.args || {});
+      const destVal =
+        typeof fc.args?.destination === "string"
+          ? fc.args.destination.trim()
+          : typeof fc.args?.dest === "string"
+            ? fc.args.dest.trim()
+            : undefined;
       for (const p of candidatePaths) {
-        if (!isPathWithinWorkspace(p, WORKSPACE) && !isPathWithinSafeRoots(p, WORKSPACE)) {
-          const err = `Security violation: path '${sanitizeError(p)}' is outside the active workspace boundary. Direct workspace validation failed at dispatch layer.`;
+        const isMoveDest = fc.name === "moveFile" && destVal !== undefined && p === destVal;
+        const pathAllowed = isUnlockedLocalDesktop
+          ? isPathSafeForUnlockedDesktop(p, { allowDriveRoot: isMoveDest })
+          : isPathWithinWorkspace(p, WORKSPACE) ||
+            isPathWithinSafeRoots(p, WORKSPACE, { includeReadGrants: false });
+        if (!pathAllowed) {
+          const detail = explainPathSafetyDenialDetailed(p, {
+            allowDriveRoot: isMoveDest,
+            workspaceRoot: WORKSPACE,
+            checkSafeRoots: true,
+          });
+          const err = detail
+            ? `Security violation (${detail.code}): ${detail.message} (outside the active workspace boundary).`
+            : `Security violation: path '${sanitizeError(p)}' is outside the active workspace boundary. Direct workspace validation failed at dispatch layer.`;
 
           console.warn(`[Dispatch Safety Gate] Blocked ${fc.name}: ${err}`);
           session.sendToolResponse({
@@ -2277,6 +2603,7 @@ export class ToolOrchestrator {
     const agentResult = await callDesktopAgent(
       fc.name,
       fc.args as Record<string, unknown>,
+      { unlockedDesktop: isUnlockedLocalDesktop },
     );
 
     if (agentResult.ok) {
@@ -2284,6 +2611,10 @@ export class ToolOrchestrator {
         agentResult.result && typeof agentResult.result === "object"
           ? (agentResult.result as Record<string, unknown>)
           : { result: agentResult.result ?? "Done." };
+
+      if (fc.name.startsWith("desktopBrowser")) {
+        this._browserFailureTracker.delete(`${contextId}:browser`);
+      }
 
       let enrichedOutput: Record<string, unknown> = { ...baseOutput, verified: true };
 
@@ -2299,13 +2630,30 @@ export class ToolOrchestrator {
         actionContextManager.recordApplicationOpened(contextId, appName, "DESKTOP", targetPath);
         enrichedOutput = { ...baseOutput, ...verifiedApp };
       } else if (fc.name === "openInVsCode" || fc.name === "openFile") {
-        const filePath = String(fc.args?.path || fc.args?.name || WORKSPACE);
+        const rawTargetPath = String(
+          baseOutput.path ||
+            fc.args?.path ||
+            fc.args?.filePath ||
+            fc.args?.folderPath ||
+            fc.args?.directory ||
+            fc.args?.folder ||
+            fc.args?.name ||
+            WORKSPACE,
+        );
         const editor = fc.name === "openInVsCode" ? "vscode" : "default";
-        const verifiedFile = actionVerifier.verifyOpenFile(filePath, editor, agentResult, "DESKTOP");
-        actionContextManager.recordFileOpened(contextId, filePath, editor);
+        const verifiedFile = actionVerifier.verifyOpenFile(rawTargetPath, editor, agentResult, "DESKTOP");
+        actionContextManager.recordFileOpened(contextId, rawTargetPath, editor);
         enrichedOutput = { ...baseOutput, ...verifiedFile };
       } else if (fc.name === "openFolder") {
-        const folderPath = String(fc.args?.path || fc.args?.name || WORKSPACE);
+        const folderPath = String(
+          baseOutput.path ||
+            fc.args?.path ||
+            fc.args?.folderPath ||
+            fc.args?.directory ||
+            fc.args?.folder ||
+            fc.args?.name ||
+            WORKSPACE,
+        );
         actionContextManager.recordFileOpened(contextId, folderPath, "explorer", folderPath);
         enrichedOutput = { ...baseOutput, opened: true, folderPath, verified: true };
       } else if (fc.name === "openWebsite") {
@@ -2313,6 +2661,21 @@ export class ToolOrchestrator {
         const verifiedUrl = actionVerifier.verifyBrowserOpenUrl(url, agentResult, "BROWSER");
         actionContextManager.recordWebsiteOpened(contextId, verifiedUrl.url, "BROWSER");
         enrichedOutput = { ...baseOutput, ...verifiedUrl };
+      } else if (
+        fc.name === "desktopBrowserOpen" ||
+        fc.name === "desktopBrowserNavigate" ||
+        fc.name === "desktopBrowserOpenTab" ||
+        fc.name === "desktopBrowserSearch"
+      ) {
+        const finalUrl = String(baseOutput.url || fc.args?.url || "");
+        if (finalUrl) {
+          actionContextManager.recordWebsiteOpened(contextId, finalUrl, "BROWSER");
+        }
+        enrichedOutput = {
+          ...baseOutput,
+          opened: baseOutput.opened !== false,
+          verified: true,
+        };
       } else if (fc.name === "searchYouTube") {
         const query = String(fc.args?.query || "");
         const ctx = actionContextManager.getContext(contextId);
@@ -2355,6 +2718,56 @@ export class ToolOrchestrator {
       }
     } else {
       const errMsg = agentResult.error || "Desktop agent error.";
+      const isInternalAuthErr = errMsg.startsWith("DESKTOP_AGENT_AUTH_ERROR");
+      const isLocationAuthErr =
+        /LOCATION_NOT_AUTHORIZED|Location not yet authorized|Access grant required/i.test(errMsg);
+      const isPermissionErr =
+        isLocationAuthErr ||
+        /Windows OS permission denied|Protected system location|Protected secret path|Path traversal or junction escape blocked|Access denied|READ_ONLY_GRANT/i.test(
+          errMsg,
+        );
+
+      let browserErrorCode: string | undefined;
+      let stopRetrying = false;
+      let browserDirective: string | undefined;
+      if (fc.name.startsWith("desktopBrowser")) {
+        if (/BROWSER_DEPENDENCY_MISSING|No module named 'playwright'/i.test(errMsg)) {
+          browserErrorCode = "BROWSER_DEPENDENCY_MISSING";
+        } else if (/BROWSER_BINARY_MISSING|Executable doesn't exist/i.test(errMsg)) {
+          browserErrorCode = "BROWSER_BINARY_MISSING";
+        } else if (/BROWSER_TIMEOUT|timed out/i.test(errMsg)) {
+          browserErrorCode = "BROWSER_TIMEOUT";
+        } else if (/BROWSER_PROCESS_EXITED/i.test(errMsg)) {
+          browserErrorCode = "BROWSER_PROCESS_EXITED";
+        } else if (/BROWSER_LAUNCH_FAILED/i.test(errMsg)) {
+          browserErrorCode = "BROWSER_LAUNCH_FAILED";
+        } else if (/Navigation blocked/i.test(errMsg)) {
+          browserErrorCode = "SSRF_BLOCKED";
+        } else if (/DESKTOP_AGENT_UNAVAILABLE/i.test(errMsg)) {
+          browserErrorCode = "DESKTOP_AGENT_UNAVAILABLE";
+        } else {
+          browserErrorCode = "BROWSER_NAVIGATION_FAILED";
+        }
+
+        const trackKey = `${contextId}:browser`;
+        const now = Date.now();
+        const prev = this._browserFailureTracker.get(trackKey);
+        const nextCount =
+          prev && prev.code === browserErrorCode && now - prev.lastAt < 60_000 ? prev.count + 1 : 1;
+        this._browserFailureTracker.set(trackKey, { code: browserErrorCode, count: nextCount, lastAt: now });
+
+        const nonRecoverable =
+          browserErrorCode === "BROWSER_DEPENDENCY_MISSING" ||
+          browserErrorCode === "BROWSER_BINARY_MISSING" ||
+          browserErrorCode === "SSRF_BLOCKED" ||
+          browserErrorCode === "DESKTOP_AGENT_UNAVAILABLE";
+        if (nonRecoverable || nextCount >= 2) {
+          stopRetrying = true;
+          browserDirective =
+            "Browser automation failed. NEVER claim the website opened, NEVER retry in an automatic loop, and NEVER run shell install commands automatically. Report the exact diagnostic and next step clearly.";
+        }
+      }
+
       console.error(`[Desktop Agent] Error for ${fc.name}:`, errMsg);
       session.sendToolResponse({
         functionResponses: [
@@ -2362,10 +2775,16 @@ export class ToolOrchestrator {
             name: fc.name,
             response: {
               output: {
-                result: `Desktop control error: ${errMsg}`,
+                result: isInternalAuthErr
+                  ? "Desktop agent internal authorization sync failed. Tell the user gently to click Retry Desktop Agent in Runtime Diagnostics or restart MYRAA. NEVER ask the user for an authorization token, Bearer token, or secret."
+                  : errMsg,
                 error: errMsg,
+                ...(browserErrorCode ? { errorCode: browserErrorCode, opened: false } : {}),
+                ...(stopRetrying ? { stopRetrying: true, directive: browserDirective } : {}),
                 verified: false,
-                isPermissionDenied: false,
+                isPermissionDenied: isPermissionErr,
+                ...(isLocationAuthErr ? { requiresLocationGrant: true, code: "LOCATION_NOT_AUTHORIZED" } : {}),
+                ...(isInternalAuthErr ? { requiresUserToken: false } : {}),
               },
             },
             id: fc.id,
@@ -2998,44 +3417,19 @@ export class ToolOrchestrator {
       const args = fc.args || {};
       let output: unknown = { result: "Done." };
 
-      if (fc.name === "generateDevicePairCode") {
-        const info = pairingManager.generatePairCode();
+      if (
+        fc.name === "generateDevicePairCode" ||
+        fc.name === "listRemoteDevices" ||
+        fc.name === "revokeRemoteDevice"
+      ) {
         output = {
-          code: info.code,
-          expiresAt: info.expiresAt,
-          ttlSeconds: info.ttlSeconds,
-          message: `Pairing PIN generated: ${info.code}. Valid for 5 minutes. Enter this code on your mobile device to pair.`,
+          ok: false,
+          retired: true,
+          blocked: true,
+          errorCode: "REMOTE_FEATURE_RETIRED",
+          error:
+            "REMOTE_FEATURE_RETIRED: Remote device pairing and management have been retired in desktop-only mode.",
         };
-        sendToClient({ type: "remote_event", event: "pair_code_generated", data: output });
-
-      } else if (fc.name === "listRemoteDevices") {
-        const devices = await remoteStore.listDevices();
-        output = {
-          devices: devices.map((d) => ({
-            id: d.id,
-            name: d.name,
-            deviceType: d.deviceType,
-            role: d.role,
-            pairedAt: d.pairedAt,
-            lastSeenAt: d.lastSeenAt,
-            revoked: d.revoked,
-          })),
-          count: devices.length,
-        };
-
-      } else if (fc.name === "revokeRemoteDevice") {
-        const deviceId = (args.deviceId as string) || "";
-        const reason = (args.reason as string) || "Revoked via tool";
-        const success = await remoteSessionManager.revokeDevice(deviceId, reason);
-        output = {
-          deviceId,
-          success,
-          message: success
-            ? `Remote device '${deviceId}' has been revoked and all active sessions terminated.`
-            : `Remote device '${deviceId}' not found.`,
-        };
-        sendToClient({ type: "remote_event", event: "device_revoked", data: output });
-
       } else if (fc.name === "triggerEmergencyStop") {
         const reason = (args.reason as string) || "Emergency stop triggered via voice/tool command";
         const state = await emergencyStopCoordinator.trigger({

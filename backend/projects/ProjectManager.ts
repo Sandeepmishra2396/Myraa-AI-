@@ -11,7 +11,13 @@
  */
 
 import path from "path";
-import { assertWithinWorkspace } from "../security/PermissionManager.ts";
+import {
+  assertWithinWorkspace,
+  isPathWithinWorkspace,
+  isPathAuthorizedByGrant,
+  explainPathSafetyDenialDetailed,
+  sanitizeError,
+} from "../security/PermissionManager.ts";
 import { ProjectScanner } from "./ProjectScanner.ts";
 import { ProjectDetector } from "./ProjectDetector.ts";
 import { ProjectGit } from "./ProjectGit.ts";
@@ -78,11 +84,35 @@ export class ProjectManager {
   }
 
   /**
-   * Sets the active workspace root after validating workspace containment.
+   * Ensures targetPath is either within the base workspace or covered by an explicit read grant.
+   */
+  private _assertWorkspaceOrGranted(targetPath: string): string {
+    const resolved = path.resolve(this.baseWorkspace, targetPath);
+    if (isPathWithinWorkspace(resolved, this.baseWorkspace)) {
+      return resolved;
+    }
+    if (isPathAuthorizedByGrant(resolved, { access: "read" })) {
+      return resolved;
+    }
+    const detail = explainPathSafetyDenialDetailed(resolved, {
+      allowDriveRoot: false,
+      workspaceRoot: this.baseWorkspace,
+      checkSafeRoots: true,
+    });
+    if (detail?.code === "LOCATION_NOT_AUTHORIZED") {
+      throw new Error(
+        `LOCATION_NOT_AUTHORIZED: Location '${sanitizeError(resolved)}' is not yet authorized. Access grant required (outside active workspace boundary).`,
+      );
+    }
+    assertWithinWorkspace(resolved, this.baseWorkspace);
+    return resolved;
+  }
+
+  /**
+   * Sets the active workspace root after validating workspace containment or explicit grant.
    */
   setActiveWorkspace(workspacePath: string): string {
-    const resolved = path.resolve(this.baseWorkspace, workspacePath);
-    assertWithinWorkspace(resolved, this.baseWorkspace);
+    const resolved = this._assertWorkspaceOrGranted(workspacePath);
     this.currentWorkspace = resolved;
     return resolved;
   }
@@ -92,9 +122,8 @@ export class ProjectManager {
    */
   async analyzeProject(workspacePath?: string): Promise<ProjectContext> {
     const root = workspacePath
-      ? path.resolve(this.baseWorkspace, workspacePath)
-      : this.currentWorkspace;
-    assertWithinWorkspace(root, this.baseWorkspace);
+      ? this._assertWorkspaceOrGranted(workspacePath)
+      : this._assertWorkspaceOrGranted(this.currentWorkspace);
     this.currentWorkspace = root;
 
     // 1. Scan filesystem tree
@@ -158,9 +187,8 @@ export class ProjectManager {
    */
   getCodeIndex(options: { refresh?: boolean; workspacePath?: string } = {}): WorkspaceCodeIndex {
     const root = options.workspacePath
-      ? path.resolve(this.baseWorkspace, options.workspacePath)
-      : this.currentWorkspace;
-    assertWithinWorkspace(root, this.baseWorkspace);
+      ? this._assertWorkspaceOrGranted(options.workspacePath)
+      : this._assertWorkspaceOrGranted(this.currentWorkspace);
     return projectAstIndexer.buildOrRefreshIndex(root, { refresh: options.refresh });
   }
 
@@ -168,7 +196,7 @@ export class ProjectManager {
    * Searches indexed AST symbols across the active workspace.
    */
   searchSymbols(options: SymbolSearchOptions = {}): AstSymbolInfo[] {
-    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    this._assertWorkspaceOrGranted(this.currentWorkspace);
     return projectAstIndexer.searchSymbols(this.currentWorkspace, options);
   }
 
@@ -179,7 +207,7 @@ export class ProjectManager {
     symbolName: string,
     options: { filePattern?: string; limit?: number; refresh?: boolean } = {},
   ): ReferenceLookupResult {
-    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    this._assertWorkspaceOrGranted(this.currentWorkspace);
     return projectAstIndexer.findReferences(this.currentWorkspace, symbolName, options);
   }
 
@@ -193,7 +221,7 @@ export class ProjectManager {
     focusedDependencies?: string[];
     focusedDependents?: string[];
   } {
-    assertWithinWorkspace(this.currentWorkspace, this.baseWorkspace);
+    this._assertWorkspaceOrGranted(this.currentWorkspace);
     return projectAstIndexer.getDependencyGraph(this.currentWorkspace, options);
   }
 

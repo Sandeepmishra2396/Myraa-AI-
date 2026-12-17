@@ -28,9 +28,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { MyraaSettings, SupportedLanguageSetting, DEFAULT_SETTINGS, loadSettings, saveSettings } from "../lib/settingsStore";
-import { getAccessToken, saveSessionMetadata, setAuthTokens } from "../lib/secureTokenStore";
-import { StoredRemoteSession, STORAGE_KEY } from "./remote/CloudPairingModal";
-import { authenticatedRemoteFetch } from "../lib/remoteAuth";
+import { getAccessToken, setAuthTokens } from "../lib/secureTokenStore";
 import { PersonalityStudio } from "./PersonalityStudio";
 
 export type SettingsTab = "general" | "personality" | "voice" | "system" | "security" | "memory" | "about";
@@ -47,9 +45,6 @@ interface SettingsPanelProps {
   /** Persist a settings patch (also notifies App of changes). */
   onChange: (patch: Partial<MyraaSettings>) => void;
   themeColor: string;
-  remoteSession?: StoredRemoteSession | null;
-  onUnpair?: () => void;
-  onSessionUpdate?: (session: StoredRemoteSession) => void;
   memories?: any[];
   onOpenMemoryDashboard?: () => void;
   onPersonaSaved?: (savedPersona: any) => void;
@@ -102,9 +97,6 @@ export function SettingsPanel({
   settings,
   onChange,
   themeColor,
-  remoteSession,
-  onUnpair,
-  onSessionUpdate,
   memories,
   onOpenMemoryDashboard,
   onPersonaSaved,
@@ -130,107 +122,6 @@ export function SettingsPanel({
       window.location.hostname === "127.0.0.1" ||
       window.location.hostname === "::1");
 
-  // Cloud Companion Live Role & Secondary Pairing State
-  const [liveRole, setLiveRole] = useState<string | null>(remoteSession?.role || null);
-  const [isGeneratingPairCode, setIsGeneratingPairCode] = useState(false);
-  const [generatedPairCode, setGeneratedPairCode] = useState<{
-    code: string;
-    expiresAt: string;
-    ttlSeconds: number;
-  } | null>(null);
-  const [countdownSeconds, setCountdownSeconds] = useState(300);
-  const [pairCodeError, setPairCodeError] = useState<string | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
-
-  // Synchronize remote session role with live server endpoint (GET /api/remote/session)
-  useEffect(() => {
-    if (!remoteSession?.token && !remoteSession?.accessToken) {
-      setLiveRole(null);
-      return;
-    }
-    let cancelled = false;
-
-    const syncSession = async () => {
-      try {
-        const { response: res } = await authenticatedRemoteFetch(
-          "/api/remote/session",
-          { method: "GET" },
-          remoteSession,
-          (updated) => onSessionUpdate?.(updated),
-        );
-        if (res.ok && !cancelled) {
-          const data = await res.json();
-          const fetchedRole = data.device?.role || data.role;
-          if (fetchedRole) {
-            setLiveRole(fetchedRole);
-            if (fetchedRole !== remoteSession.role) {
-              const updated: StoredRemoteSession = { ...remoteSession, role: fetchedRole };
-              try {
-                saveSessionMetadata(updated);
-              } catch {}
-              onSessionUpdate?.(updated);
-            }
-          }
-        }
-      } catch {
-        /* best effort */
-      }
-    };
-
-    syncSession();
-    return () => {
-      cancelled = true;
-    };
-  }, [remoteSession?.token, remoteSession?.accessToken, isOpen]);
-
-  // Countdown timer for active pairing PIN
-  useEffect(() => {
-    if (!generatedPairCode) return;
-    const interval = setInterval(() => {
-      setCountdownSeconds((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          setGeneratedPairCode(null);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [generatedPairCode]);
-
-  const handleGeneratePairCode = async () => {
-    if (!remoteSession) return;
-    setIsGeneratingPairCode(true);
-    setPairCodeError(null);
-    setCopiedCode(false);
-    try {
-      const { response: res } = await authenticatedRemoteFetch(
-        "/api/remote/pair-code",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        },
-        remoteSession,
-        (updated) => {
-          onSessionUpdate?.(updated);
-        },
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setGeneratedPairCode(data);
-        setCountdownSeconds(data.ttlSeconds || 300);
-      } else {
-        const err = await res.json().catch(() => ({}));
-        setPairCodeError(err.error || `Failed to generate pairing PIN (HTTP ${res.status})`);
-      }
-    } catch (e: any) {
-      setPairCodeError(e.message || "Network error generating pairing PIN.");
-    } finally {
-      setIsGeneratingPairCode(false);
-    }
-  };
-
   const [apiKeyMeta, setApiKeyMeta] = useState<{
     hasApiKey: boolean;
     source?: string;
@@ -249,11 +140,32 @@ export function SettingsPanel({
     status: string;
     isConfigured: boolean;
     failedAttempts?: number;
+    lockedOut?: boolean;
+    retryAfterSeconds?: number;
   } | null>(null);
+  const [desktopUnlockInput, setDesktopUnlockInput] = useState("");
+  const [showDesktopUnlockPasscode, setShowDesktopUnlockPasscode] = useState(false);
+  const [verifyingDesktopPasscode, setVerifyingDesktopPasscode] = useState(false);
   const [desktopPasscodeInput, setDesktopPasscodeInput] = useState("");
   const [showDesktopPasscode, setShowDesktopPasscode] = useState(false);
   const [savingDesktopPasscode, setSavingDesktopPasscode] = useState(false);
   const [desktopPasscodeMsg, setDesktopPasscodeMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // Authorized Folders & Files (Persistent Location Grants) state
+  const [locationGrants, setLocationGrants] = useState<Array<{
+    id: string;
+    path: string;
+    canonicalPath: string;
+    type: "folder" | "file";
+    access: "read";
+    grantedAt: string;
+    grantedBy: string;
+    label?: string;
+  }>>([]);
+  const [grantPathInput, setGrantPathInput] = useState("");
+  const [grantTypeInput, setGrantTypeInput] = useState<"folder" | "file">("folder");
+  const [savingGrant, setSavingGrant] = useState(false);
+  const [grantMsg, setGrantMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const ensureOperatorAccessToken = async (): Promise<string | null> => {
     const existing = getAccessToken();
@@ -292,6 +204,51 @@ export function SettingsPanel({
       }
     } catch {
       /* ignore */
+    }
+  };
+
+  const handleVerifyDesktopPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = desktopUnlockInput.trim();
+    if (!clean || verifyingDesktopPasscode) return;
+    setVerifyingDesktopPasscode(true);
+    setDesktopPasscodeMsg(null);
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch("/api/security/desktop-gate/verify", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ passcode: clean }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        setDesktopPasscodeMsg({
+          type: "error",
+          text: data.message || data.error || "Passcode verification failed.",
+        });
+        await fetchDesktopGateStatus();
+        return;
+      }
+      setDesktopUnlockInput("");
+      setDesktopPasscodeMsg({
+        type: "success",
+        text: data.message || "Code verified! Desktop control mode unlocked.",
+      });
+      await fetchDesktopGateStatus();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("myraa:desktop_gate_status", { detail: { unlocked: true, isConfigured: true } }));
+      }
+    } catch (err: any) {
+      setDesktopPasscodeMsg({
+        type: "error",
+        text: err?.message || "Failed to verify desktop passcode.",
+      });
+    } finally {
+      setVerifyingDesktopPasscode(false);
     }
   };
 
@@ -364,10 +321,109 @@ export function SettingsPanel({
     }
   };
 
+  const fetchLocationGrants = async () => {
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch("/api/security/location-grants", {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.grants)) {
+          setLocationGrants(data.grants);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleAddLocationGrant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = grantPathInput.trim();
+    if (!clean || savingGrant) return;
+    setSavingGrant(true);
+    setGrantMsg(null);
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch("/api/security/location-grants", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ path: clean, type: grantTypeInput }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setGrantMsg({
+          type: "error",
+          text: data.error || "Unable to authorize this location.",
+        });
+        return;
+      }
+      setGrantPathInput("");
+      if (Array.isArray(data.grants)) {
+        setLocationGrants(data.grants);
+      } else {
+        await fetchLocationGrants();
+      }
+      setGrantMsg({
+        type: "success",
+        text: data.alreadyExisted
+          ? `Already authorized: ${data.grant?.canonicalPath || clean}`
+          : `Authorized ${data.grant?.type || grantTypeInput}: ${data.grant?.canonicalPath || clean}`,
+      });
+    } catch (err: any) {
+      setGrantMsg({
+        type: "error",
+        text: err?.message || "Failed to save location grant.",
+      });
+    } finally {
+      setSavingGrant(false);
+    }
+  };
+
+  const handleRevokeLocationGrant = async (id: string) => {
+    setGrantMsg(null);
+    try {
+      const token = await ensureOperatorAccessToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch("/api/security/location-grants/revoke", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setGrantMsg({ type: "error", text: data.error || "Failed to revoke location grant." });
+        return;
+      }
+      if (Array.isArray(data.grants)) {
+        setLocationGrants(data.grants);
+      } else {
+        await fetchLocationGrants();
+      }
+      setGrantMsg({
+        type: "success",
+        text: `Revoked access for: ${data.grant?.canonicalPath || id}`,
+      });
+    } catch (err: any) {
+      setGrantMsg({ type: "error", text: err?.message || "Failed to revoke location grant." });
+    }
+  };
+
   useEffect(() => {
     if (isOpen) {
       fetchKeyStatus();
       fetchDesktopGateStatus();
+      fetchLocationGrants();
     }
   }, [isOpen]);
 
@@ -749,120 +805,6 @@ export function SettingsPanel({
                       </>
                     )}
                   </div>
-
-                  {/* Cloud Companion Device Card */}
-                  {remoteSession && (
-                    <div className="neural-glass-subtle rounded-2xl p-4 border border-slate-200 dark:border-[#202938]/60 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <Shield size={14} className="text-[#0284C7]" />
-                          <span className="text-xs font-mono font-bold text-slate-900 dark:text-[#F4F7FB]">Cloud Companion Device</span>
-                        </div>
-                        <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20">
-                          Authenticated
-                        </span>
-                      </div>
-                      <div className="space-y-1.5 text-[11px] font-mono text-slate-600 dark:text-[#8994A6]">
-                        <div className="flex justify-between">
-                          <span>DEVICE NAME</span>
-                          <span className="text-slate-900 dark:text-[#F4F7FB] font-medium">{remoteSession.deviceName}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>ROLE</span>
-                          <span className="text-[#0284C7] uppercase font-bold">{liveRole || remoteSession.role}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>DEVICE ID</span>
-                          <span className="text-slate-500 dark:text-[#8994A6] font-mono">{remoteSession.deviceId.slice(0, 10)}...</span>
-                        </div>
-                      </div>
-
-                      {/* Admin-Only Secondary Device Pairing Button */}
-                      {(liveRole || remoteSession.role) === "admin" && (
-                        <div className="pt-2 border-t border-slate-200 dark:border-[#202938]/60 space-y-2.5">
-                          <button
-                            onClick={handleGeneratePairCode}
-                            disabled={isGeneratingPairCode}
-                            type="button"
-                            className="w-full py-2 px-3 rounded-xl border border-[#0284C7]/40 bg-[#0284C7]/15 hover:bg-[#0284C7]/25 text-xs font-mono text-[#0284C7] font-semibold flex items-center justify-center gap-2 transition cursor-pointer shadow-sm"
-                          >
-                            {isGeneratingPairCode ? (
-                              <>
-                                <Loader2 size={13} className="animate-spin text-[#0284C7]" />
-                                <span>Generating Pairing PIN...</span>
-                              </>
-                            ) : (
-                              <>
-                                <KeyRound size={13} className="text-[#0284C7]" />
-                                <span>Pair Another Device</span>
-                              </>
-                            )}
-                          </button>
-
-                          {/* Active Generated Pairing PIN Display */}
-                          {generatedPairCode && (
-                            <div className="p-3.5 rounded-xl border border-[#0284C7]/30 bg-[#0284C7]/10 space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[10px] font-mono font-bold text-[#0284C7] uppercase tracking-wider">
-                                  Secondary Device PIN
-                                </span>
-                                <span className="text-[10px] font-mono text-[#0284C7] font-semibold bg-[#0284C7]/10 px-2 py-0.5 rounded border border-[#0284C7]/20">
-                                  {Math.floor(countdownSeconds / 60)}:{(countdownSeconds % 60).toString().padStart(2, "0")}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-center py-2 bg-white/60 dark:bg-black/40 rounded-lg border border-[#0284C7]/20">
-                                <span className="text-2xl font-mono font-bold tracking-[0.3em] text-slate-900 dark:text-[#F4F7FB] select-all">
-                                  {generatedPairCode.code}
-                                </span>
-                              </div>
-                              <div className="flex gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    navigator.clipboard?.writeText(generatedPairCode.code);
-                                    setCopiedCode(true);
-                                    setTimeout(() => setCopiedCode(false), 2000);
-                                  }}
-                                  className="flex-1 py-1.5 px-2 rounded-lg border border-[#0284C7]/30 bg-[#0284C7]/10 hover:bg-[#0284C7]/20 text-[11px] font-mono text-[#0284C7] flex items-center justify-center gap-1.5 transition cursor-pointer"
-                                >
-                                  {copiedCode ? <Check size={12} className="text-emerald-500" /> : <Sparkles size={12} />}
-                                  <span>{copiedCode ? "Copied!" : "Copy PIN"}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setGeneratedPairCode(null)}
-                                  className="py-1.5 px-3 rounded-lg border border-slate-200 dark:border-[#202938]/60 bg-transparent text-[11px] font-mono text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB] transition cursor-pointer"
-                                >
-                                  Dismiss
-                                </button>
-                              </div>
-                              <p className="text-[10px] font-mono text-slate-600 dark:text-[#8994A6] text-center leading-tight">
-                                Enter this 6-character PIN on your PC to pair as a standard companion device. Single-use PIN.
-                              </p>
-                            </div>
-                          )}
-
-                          {pairCodeError && (
-                            <div className="p-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[10px] font-mono text-rose-600 dark:text-rose-300 flex items-center gap-1.5">
-                              <AlertTriangle size={12} className="shrink-0 text-rose-500" />
-                              <span>{pairCodeError}</span>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {onUnpair && (
-                        <button
-                          onClick={onUnpair}
-                          type="button"
-                          className="w-full py-2 px-3 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-mono text-rose-500 flex items-center justify-center gap-1.5 transition cursor-pointer"
-                        >
-                          <Trash2 size={12} />
-                          <span>Unpair Device</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -1164,6 +1106,47 @@ export function SettingsPanel({
                     </p>
 
                     {isLocalOrigin ? (
+                      <div className="space-y-3">
+                        {desktopGateStatus?.isConfigured && !desktopGateStatus?.unlocked && (
+                          <form onSubmit={handleVerifyDesktopPasscode} data-testid="desktop-unlock-form" className="space-y-2 pb-2.5 border-b border-slate-200/70 dark:border-[#202938]/60">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-[#8994A6]">
+                              Secure Unlock (Fallback when voice is uncertain)
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showDesktopUnlockPasscode ? "text" : "password"}
+                                  value={desktopUnlockInput}
+                                  onChange={(e) => setDesktopUnlockInput(e.target.value)}
+                                  placeholder="Enter existing desktop passcode to unlock..."
+                                  data-testid="desktop-unlock-input"
+                                  className="w-full pr-9 pl-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#202938] bg-white dark:bg-white/5 text-xs text-slate-900 dark:text-[#F4F7FB] font-mono focus:outline-none focus:border-emerald-500 transition"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowDesktopUnlockPasscode(!showDesktopUnlockPasscode)}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                                  title={showDesktopUnlockPasscode ? "Hide passcode" : "Show passcode"}
+                                >
+                                  {showDesktopUnlockPasscode ? <EyeOff size={14} /> : <Eye size={14} />}
+                                </button>
+                              </div>
+                              <button
+                                type="submit"
+                                disabled={!desktopUnlockInput.trim() || verifyingDesktopPasscode}
+                                data-testid="verify-desktop-passcode-btn"
+                                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-mono font-semibold transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                              >
+                                {verifyingDesktopPasscode ? (
+                                  <Loader2 size={13} className="animate-spin" />
+                                ) : (
+                                  <Lock size={13} />
+                                )}
+                                <span>Unlock</span>
+                              </button>
+                            </div>
+                          </form>
+                        )}
                       <form onSubmit={handleSaveDesktopPasscode} className="space-y-2.5">
                         <div className="flex items-center gap-2">
                           <div className="relative flex-1">
@@ -1227,9 +1210,115 @@ export function SettingsPanel({
                           </div>
                         )}
                       </form>
+                      </div>
                     ) : (
                       <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2">
                         Desktop passcode can only be changed directly on the local desktop host (localhost).
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Authorized Folders & Files (Persistent Location Grants) */}
+                  <div className="neural-glass-subtle rounded-2xl p-4 border border-slate-200 dark:border-[#202938]/60 space-y-3" data-testid="location-grants-card">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Shield size={14} className="text-[#0284C7]" />
+                        <span className="text-xs font-mono font-bold text-slate-900 dark:text-[#F4F7FB] uppercase tracking-wider">
+                          Authorized Folders &amp; Files
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border text-sky-600 dark:text-sky-400 bg-sky-500/10 border-sky-500/25 font-semibold">
+                        {locationGrants.length} GRANTED
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-sans text-slate-600 dark:text-[#8994A6] leading-relaxed">
+                      Grant persistent read/open/browse access to specific external folders or files (e.g. D:\MYRAA_SANDBOX). Write and delete actions still require confirmation. Protected Windows system paths and secrets remain blocked.
+                    </p>
+
+                    {isLocalOrigin ? (
+                      <div className="space-y-2.5">
+                        <form onSubmit={handleAddLocationGrant} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                          <select
+                            value={grantTypeInput}
+                            onChange={(e) => setGrantTypeInput(e.target.value === "file" ? "file" : "folder")}
+                            data-testid="location-grant-type-select"
+                            className="px-2.5 py-2 rounded-xl border border-slate-300 dark:border-[#202938] bg-white dark:bg-[#0D131F] text-xs font-mono text-slate-900 dark:text-[#F4F7FB]"
+                          >
+                            <option value="folder">Folder</option>
+                            <option value="file">File</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={grantPathInput}
+                            onChange={(e) => setGrantPathInput(e.target.value)}
+                            placeholder="e.g. D:\MYRAA_SANDBOX"
+                            data-testid="location-grant-path-input"
+                            className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-[#202938] bg-white dark:bg-white/5 text-xs font-mono text-slate-900 dark:text-[#F4F7FB] focus:outline-none focus:border-[#0284C7]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!grantPathInput.trim() || savingGrant}
+                            data-testid="add-location-grant-btn"
+                            className="px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0284C7]/90 disabled:opacity-50 text-white text-xs font-mono font-semibold transition cursor-pointer shrink-0"
+                          >
+                            {savingGrant ? "Saving..." : "Authorize"}
+                          </button>
+                        </form>
+
+                        {grantMsg && (
+                          <div
+                            className={`text-[11px] font-mono px-3 py-2 rounded-xl border ${
+                              grantMsg.type === "success"
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                            }`}
+                          >
+                            {grantMsg.text}
+                          </div>
+                        )}
+
+                        {locationGrants.length === 0 ? (
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-[#8994A6] py-1">
+                            No external folder or file grants saved yet.
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                            {locationGrants.map((g) => (
+                              <div
+                                key={g.id}
+                                data-testid={`location-grant-row-${g.id}`}
+                                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#202938] bg-white/70 dark:bg-white/5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/25">
+                                      {g.type}
+                                    </span>
+                                    <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                                      read
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] font-mono text-slate-900 dark:text-[#F4F7FB] truncate mt-1" title={g.canonicalPath}>
+                                    {g.canonicalPath}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRevokeLocationGrant(g.id)}
+                                  data-testid={`revoke-location-grant-${g.id}`}
+                                  className="px-2.5 py-1 rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-[11px] font-mono font-semibold transition cursor-pointer shrink-0 flex items-center gap-1"
+                                >
+                                  <Trash2 size={12} />
+                                  <span>Revoke</span>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2">
+                        Location grants can only be managed on the local desktop host.
                       </div>
                     )}
                   </div>

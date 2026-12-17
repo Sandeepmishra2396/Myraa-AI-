@@ -14,10 +14,11 @@
 
 import crypto from "crypto";
 import path from "path";
-import { spawn, execSync } from "child_process";
+import { spawn, spawnSync, execSync } from "child_process";
 import * as fs from "fs";
 import { runtimeMetrics } from "../diagnostics/RuntimeObservability.ts";
 import { DATA_DIR, getPersistentServerSecret } from "../server_paths.ts";
+import { listLocationGrants } from "../security/PermissionManager.ts";
 
 // Re-use the shared logger functions injected at startup.
 // We accept them as function references so this module stays side-effect-free
@@ -150,6 +151,79 @@ export const DESKTOP_TOOLS: ReadonlySet<string> = new Set([
 // Agent lifecycle state
 // ---------------------------------------------------------------------------
 let desktopAgentVerified = false;
+let ensureDesktopAgentPromise: Promise<void> | null = null;
+let managedAgentPid: number | null = null;
+
+function killManagedAgentPidSync(pid: number | null): void {
+  if (!pid) return;
+  try {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 4000,
+      });
+    } else {
+      process.kill(pid, "SIGTERM");
+    }
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+function reclaimStaleDesktopAgentIfOwned(): boolean {
+  if (managedAgentPid) {
+    killManagedAgentPidSync(managedAgentPid);
+    managedAgentPid = null;
+  }
+  if (process.platform !== "win32") return false;
+  try {
+    const port = (() => {
+      try {
+        return new URL(DESKTOP_AGENT_URL).port || "8765";
+      } catch {
+        return "8765";
+      }
+    })();
+    const ps = [
+      `$conns = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue;`,
+      "foreach ($c in $conns) {",
+      "  $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c.OwningProcess) -ErrorAction SilentlyContinue;",
+      "  if ($p) {",
+      "    $cmd = [string]$p.CommandLine;",
+      "    $name = [string]$p.Name;",
+      "    if ($name -match 'myraa-agent' -or ($name -match '^python' -and ($cmd -match 'desktop_agent\\.main' -or $cmd -match 'run_agent\\.py'))) {",
+      "      Write-Output $p.ProcessId;",
+      "    }",
+      "  }",
+      "}",
+    ].join(" ");
+    const out = spawnSync("powershell", ["-NoProfile", "-Command", ps], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    const pids = String(out.stdout || "")
+      .split(/\r?\n/)
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0 && n !== process.pid);
+    for (const pid of pids) {
+      _logStartup(`AGENT_RECLAIM stale_pid=${pid} port=${port}`);
+      killManagedAgentPidSync(pid);
+    }
+    return pids.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function shutdownManagedDesktopAgent(): void {
+  if (managedAgentPid) {
+    killManagedAgentPidSync(managedAgentPid);
+    managedAgentPid = null;
+  }
+  desktopAgentVerified = false;
+}
 
 /**
  * Auto-spawn the Python desktop agent as a detached child process if it is not
@@ -183,6 +257,7 @@ export function spawnDesktopAgent(): void {
     MYRAA_DATA_DIR: DATA_DIR,
     SORA_DATA_DIR: DATA_DIR,
     MYRAA_AGENT_AUTH_TOKEN: getDesktopAgentAuthToken(),
+    SORA_AGENT_AUTH_TOKEN: getDesktopAgentAuthToken(),
     ...(resolvedTesseract ? { TESSERACT_PATH: resolvedTesseract } : {}),
   };
 
@@ -193,10 +268,14 @@ export function spawnDesktopAgent(): void {
     try {
       const child = spawn(frozenExe, [], {
         cwd: path.dirname(frozenExe),
-        detached: true,
+        detached: false,
         stdio: "ignore",
         windowsHide: true,
         env: agentEnv,
+      });
+      managedAgentPid = child.pid ?? null;
+      child.on("exit", () => {
+        if (managedAgentPid === child.pid) managedAgentPid = null;
       });
       child.unref();
       _logStartup(`AGENT_SPAWN frozen exe pid=${child.pid} path=${frozenExe}`);
@@ -249,12 +328,16 @@ export function spawnDesktopAgent(): void {
       ],
       {
         cwd: process.cwd(),
-        detached: true,
+        detached: false,
         stdio: "ignore",
         windowsHide: true,
         env: agentEnv,
       },
     );
+    managedAgentPid = child.pid ?? null;
+    child.on("exit", () => {
+      if (managedAgentPid === child.pid) managedAgentPid = null;
+    });
     child.unref();
     _logStartup(`AGENT_SPAWN python pid=${child.pid}`);
     console.log(
@@ -284,27 +367,90 @@ export async function isDesktopAgentAlive(): Promise<boolean> {
 }
 
 /**
- * Ensure the desktop agent is running. If not verified yet, probe health; if
- * down, auto-spawn and poll until it is ready (or timeout).
+ * Probe both unauthenticated /health AND authenticated /tools on the desktop agent.
+ * Prevents mistakenly marking a stale/token-mismatched listener as ready.
  */
-export async function ensureDesktopAgent(): Promise<void> {
-  if (await isDesktopAgentAlive()) {
-    desktopAgentVerified = true;
-    return;
+export async function verifyDesktopAgentAuth(): Promise<{
+  healthOk: boolean;
+  authOk: boolean;
+  statusCode?: number;
+}> {
+  if (!(await isDesktopAgentAlive())) {
+    return { healthOk: false, authOk: false };
   }
-  console.log("[Desktop Agent] Not detected. Auto-starting...");
-  spawnDesktopAgent();
-  for (let i = 1; i <= 20; i++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    if (await isDesktopAgentAlive()) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    const res = await fetch(`${DESKTOP_AGENT_URL}/tools`, {
+      headers: { Authorization: `Bearer ${getDesktopAgentAuthToken()}` },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return { healthOk: true, authOk: res.ok, statusCode: res.status };
+  } catch {
+    return { healthOk: true, authOk: false };
+  }
+}
+
+/**
+ * Ensure the desktop agent is running and authenticated with single-flight lock.
+ * When a stale/token-mismatched MYRAA agent occupies 127.0.0.1:8765, reclaims and respawns cleanly.
+ */
+export async function ensureDesktopAgent(forceRecover = false): Promise<void> {
+  if (ensureDesktopAgentPromise) {
+    return ensureDesktopAgentPromise;
+  }
+
+  ensureDesktopAgentPromise = (async () => {
+    // When launched by Electron main, wait for Electron's managed boot spawn & stale-port reclamation
+    // before attempting an independent backend spawn, preventing dual-spawn races.
+    if (!forceRecover && process.env.MYRAA_AGENT_MANAGED_BY_ELECTRON === "1") {
+      for (let i = 0; i < 28; i++) {
+        const check = await verifyDesktopAgentAuth();
+        if (check.healthOk && check.authOk) {
+          desktopAgentVerified = true;
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    const initial = await verifyDesktopAgentAuth();
+    if (!forceRecover && initial.healthOk && initial.authOk) {
       desktopAgentVerified = true;
-      console.log(`[Desktop Agent] Online after ${i}s — ready.`);
       return;
     }
+
+    if ((initial.healthOk && !initial.authOk) || forceRecover) {
+      console.warn(
+        `[Desktop Agent] Listener on ${DESKTOP_AGENT_URL} failed auth check (status=${initial.statusCode ?? "unknown"}). Reclaiming stale agent...`,
+      );
+      reclaimStaleDesktopAgentIfOwned();
+      await new Promise((r) => setTimeout(r, 400));
+    } else {
+      console.log("[Desktop Agent] Not detected. Auto-starting...");
+    }
+
+    spawnDesktopAgent();
+    for (let i = 1; i <= 20; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const check = await verifyDesktopAgentAuth();
+      if (check.healthOk && check.authOk) {
+        desktopAgentVerified = true;
+        console.log(`[Desktop Agent] Online & authenticated after ${i}s — ready.`);
+        return;
+      }
+    }
+    console.warn(
+      "[Desktop Agent] Did not come online/authenticated within 20s. Desktop control will be unavailable.",
+    );
+  })();
+
+  try {
+    return await ensureDesktopAgentPromise;
+  } finally {
+    ensureDesktopAgentPromise = null;
   }
-  console.warn(
-    "[Desktop Agent] Did not come online within 20s. Desktop control will be unavailable.",
-  );
 }
 
 const activeControllers = new Set<AbortController>();
@@ -352,34 +498,10 @@ export function abortAllDesktopExecutions(): void {
 export async function callDesktopAgent(
   tool: string,
   args: Record<string, unknown>,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  options?: { signal?: AbortSignal; timeoutMs?: number; unlockedDesktop?: boolean },
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
   if (options?.signal?.aborted) {
     return { ok: false, error: "Desktop tool execution aborted by cancellation or Emergency Stop." };
-  }
-  const isCloud =
-    (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
-    process.env.SORA_LAUNCHED_BY !== "electron" &&
-    process.env.MYRAA_LOCAL_DESKTOP !== "true";
-  if (isCloud) {
-    // Cloud Render environment: localhost desktop agent does NOT exist on the container.
-    // Cloud Render MUST NEVER directly access localhost.
-    // Secure path: route exclusively to the authenticated Windows desktop companion.
-    try {
-      const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
-      const desktopCompanion = remoteSessionManager.getActiveDesktopCompanion();
-      if (!desktopCompanion) {
-        const errorMsg = "Windows desktop companion is not currently connected. Please ensure MYRAA is running on your PC.";
-        _logError(`AGENT_OFFLINE ${tool}: ${errorMsg}`);
-        _logJson("error", "desktop_companion_offline", { tool, error: errorMsg });
-        return { ok: false, error: errorMsg };
-      }
-      return await remoteSessionManager.executeOnDesktopCompanion(tool, args);
-    } catch (routeErr: any) {
-      const errorMsg = `Desktop companion routing failed: ${routeErr?.message || routeErr}`;
-      _logError(`AGENT_ERROR ${tool}: ${errorMsg}`);
-      return { ok: false, error: errorMsg };
-    }
   }
 
   // Normalize common application aliases so both source and frozen PyInstaller desktop agents
@@ -500,19 +622,58 @@ export async function callDesktopAgent(
     }, rpcTimeoutMs);
     if (typeof (timer as any).unref === "function") (timer as any).unref();
 
-    const res = await fetch(`${DESKTOP_AGENT_URL}/execute`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
-        "X-Execution-Id": executionId,
-      },
-      body: JSON.stringify({ tool: effectiveTool, args: effectiveArgs, execution_id: executionId }),
-      signal: controller.signal,
-    });
+    const executeOnce = () => {
+      let authorizedLocations: Array<{ path: string; type: string; access: string }> = [];
+      try {
+        authorizedLocations = listLocationGrants().map((g) => ({
+          path: g.canonicalPath,
+          type: g.type,
+          access: g.access,
+        }));
+      } catch {
+        authorizedLocations = [];
+      }
+      return fetch(`${DESKTOP_AGENT_URL}/execute`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+          "X-Execution-Id": executionId,
+        },
+        body: JSON.stringify({
+          tool: effectiveTool,
+          args: effectiveArgs,
+          execution_id: executionId,
+          unlocked_desktop: Boolean(options?.unlockedDesktop),
+          authorized_locations: authorizedLocations,
+        }),
+        signal: controller.signal,
+      });
+    };
+
+    let res = await executeOnce();
+    if (res.status === 401 && !options?.signal?.aborted) {
+      _logError(`AGENT_HTTP_401 ${tool}: attempting single-flight credential recovery...`);
+      desktopAgentVerified = false;
+      await ensureDesktopAgent(true);
+      if (!options?.signal?.aborted) {
+        res = await executeOnce();
+      }
+    }
+
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
+    }
+
+    if (res.status === 401) {
+      runtimeMetrics.incrementCounter("desktop_agent_rpc_errors_total");
+      _logError(`AGENT_HTTP_401_PERSISTENT ${tool}: internal desktop agent token mismatch after recovery.`);
+      return {
+        ok: false,
+        error:
+          "DESKTOP_AGENT_AUTH_ERROR: Internal Desktop Agent credential verification failed after recovery. Do NOT ask the user for any authorization token, Bearer token, or secret. Ask the user to click 'Retry Desktop Agent' in Runtime Diagnostics or restart MYRAA.",
+      };
     }
 
     if (!res.ok) {
@@ -538,31 +699,11 @@ export async function callDesktopAgent(
     runtimeMetrics.incrementCounter("desktop_agent_rpc_errors_total");
     desktopAgentVerified = false; // mark stale so next call retries the spawn
 
-    // If local agent is unreachable on this server (e.g. Render Cloud), check for a connected Windows desktop companion
-    try {
-      const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
-      const desktopCompanion = remoteSessionManager.getActiveDesktopCompanion();
-      if (desktopCompanion) {
-        console.log(
-          `[TaskManager] Local agent unreachable on server. Forwarding desktop tool '${tool}' to connected Windows desktop companion (${desktopCompanion.session.deviceName})...`
-        );
-        return await remoteSessionManager.executeOnDesktopCompanion(tool, args);
-      }
-    } catch (_compErr) {
-      /* ignore and return formatted error */
-    }
-
-    const isCloudFallback =
-      (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER)) &&
-      process.env.SORA_LAUNCHED_BY !== "electron" &&
-      process.env.MYRAA_LOCAL_DESKTOP !== "true";
     const isAbort = err?.name === "AbortError" || options?.signal?.aborted || controller.signal.aborted;
     const msg =
       isAbort
         ? "Desktop agent timed out or aborted by cancellation/emergency stop."
-        : isCloudFallback
-        ? "Windows desktop companion is not currently connected. Please ensure MYRAA is running on your PC."
-        : "Desktop agent is not running. Start it with: uvicorn desktop_agent.main:app --port 8765";
+        : "DESKTOP_AGENT_UNAVAILABLE: Desktop Agent is not running or unreachable on 127.0.0.1:8765. Click 'Retry Desktop Agent' in Runtime Diagnostics or start MYRAA Desktop.";
     _logError(`AGENT_UNREACHABLE ${tool}: ${msg}`);
     _logJson("error", "tool_unreachable", { tool, error: msg });
     return { ok: false, error: msg };
@@ -573,6 +714,59 @@ export async function callDesktopAgent(
     }
     activeControllers.delete(controller);
     activeExecutionIds.delete(executionId);
+  }
+}
+
+/**
+ * Explicitly invokes the authenticated Python Desktop Agent `/system/theme` endpoint
+ * to read or switch Windows OS Light/Dark theme safely.
+ */
+export async function setWindowsSystemTheme(
+  mode: "light" | "dark" | "toggle" | "status",
+  options?: { unlockedDesktop?: boolean },
+): Promise<{ ok: boolean; result?: any; error?: string }> {
+  if (!options?.unlockedDesktop) {
+    return {
+      ok: false,
+      error: "DESKTOP_GATE_LOCKED: Desktop control passcode verification is required before modifying Windows theme.",
+    };
+  }
+  if (!desktopAgentVerified) {
+    await ensureDesktopAgent();
+  }
+  const doPost = () =>
+    fetch(`${DESKTOP_AGENT_URL}/system/theme`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${getDesktopAgentAuthToken()}`,
+      },
+      body: JSON.stringify({
+        mode,
+        unlocked_desktop: true,
+      }),
+    });
+
+  try {
+    let res = await doPost();
+    if (res.status === 401) {
+      desktopAgentVerified = false;
+      await ensureDesktopAgent(true);
+      res = await doPost();
+    }
+    if (res.status === 401) {
+      return {
+        ok: false,
+        error: "DESKTOP_AGENT_AUTH_ERROR: Internal desktop agent credential verification failed.",
+      };
+    }
+    const json = (await res.json().catch(() => ({}))) as any;
+    if (!json.ok) {
+      return { ok: false, error: json.error || `Windows theme error (HTTP ${res.status})` };
+    }
+    return { ok: true, result: json.result };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "Windows theme agent call failed." };
   }
 }
 

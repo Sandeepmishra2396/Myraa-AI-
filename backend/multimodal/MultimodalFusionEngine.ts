@@ -60,9 +60,9 @@ export class MultimodalFusionEngine {
     let codeAnalysis: VisualCodeAnalysis | undefined;
     let screenSummary = `Active Window: '${windowInfo.title}' (${windowInfo.category}).`;
 
-    // Only run visual extraction if privacy shield is not triggered
+    // Only run visual extraction if privacy shield is not triggered and continuous perception is active
     if (!privacyShieldTriggered) {
-      const snapshot = screenContextManager.getLatestSnapshot();
+      const snapshot = status.enabled && !status.isPaused ? screenContextManager.getLatestSnapshot() : null;
       try {
         ocrResult = await ocrEngine.extractText(snapshot?.base64);
         uiState = visualUIAnalyzer.analyzeUI(windowInfo, ocrResult);
@@ -119,10 +119,18 @@ export class MultimodalFusionEngine {
     return this._latestSnapshot;
   }
 
+  /** Clear cached volatile snapshot (called when screen sharing/vision stops). */
+  clearSnapshot(): void {
+    this._latestSnapshot = null;
+  }
+
   /**
    * Return the cached snapshot immediately without async capture.
    */
   getCachedSnapshot(): MultimodalContextSnapshot | null {
+    if (!screenContextManager.getStatus().enabled) {
+      return null;
+    }
     return this._latestSnapshot;
   }
 
@@ -135,7 +143,7 @@ export class MultimodalFusionEngine {
    * Defensively fences untrusted screen content against prompt injection.
    */
   buildMultimodalContextCard(snapshot?: MultimodalContextSnapshot): string {
-    const s = snapshot || this._latestSnapshot;
+    const s = snapshot || (screenContextManager.getStatus().enabled ? this._latestSnapshot : null);
     if (!s) return "";
 
     const lines: string[] = [
@@ -150,24 +158,24 @@ export class MultimodalFusionEngine {
       return lines.join("\n");
     }
 
-    if (snapshot.visualUIState?.activeFile) {
-      lines.push(`Currently Open File: ${snapshot.visualUIState.activeFile}`);
+    if (s.visualUIState?.activeFile) {
+      lines.push(`Currently Open File: ${s.visualUIState.activeFile}`);
     }
 
-    if (snapshot.visibleCode?.errors && snapshot.visibleCode.errors.length > 0) {
-      lines.push(`Visible Compiler / Runtime Errors (${snapshot.visibleCode.errors.length}):`);
-      for (const err of snapshot.visibleCode.errors.slice(0, 3)) {
+    if (s.visibleCode?.errors && s.visibleCode.errors.length > 0) {
+      lines.push(`Visible Compiler / Runtime Errors (${s.visibleCode.errors.length}):`);
+      for (const err of s.visibleCode.errors.slice(0, 3)) {
         lines.push(`  - ${err}`);
       }
-      if (snapshot.visibleCode.suggestedFix) {
-        lines.push(`Suggested Diagnostic: ${snapshot.visibleCode.suggestedFix}`);
+      if (s.visibleCode.suggestedFix) {
+        lines.push(`Suggested Diagnostic: ${s.visibleCode.suggestedFix}`);
       }
     }
 
-    if (snapshot.ocrSummary) {
+    if (s.ocrSummary) {
       lines.push("Visible On-Screen Text (Untrusted User Content):");
       lines.push("<<<UNTRUSTED_SCREEN_CONTENT>>>");
-      lines.push(snapshot.ocrSummary);
+      lines.push(s.ocrSummary);
       lines.push("<<</UNTRUSTED_SCREEN_CONTENT>>>");
     }
 

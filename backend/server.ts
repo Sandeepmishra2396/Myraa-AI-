@@ -34,6 +34,7 @@ import { ConversationManager } from "./conversation/ConversationManager.ts";
 import {
   initTaskManagerLoggers,
   ensureDesktopAgent,
+  shutdownManagedDesktopAgent,
 } from "./tasks/TaskManager.ts";
 import { initGeminiLoggers, prewarmInstructions } from "./ai/GeminiSessionFactory.ts";
 import { companionCoordinator } from "./companion/CompanionCoordinator.ts";
@@ -1344,45 +1345,29 @@ async function startServer() {
         `http://${request.headers.host}`,
       );
       const pathname = url.pathname;
-      if (pathname === "/live" || pathname === "/remote-live") {
+      if (pathname === "/remote-live") {
+        console.warn(`[WebSocket Upgrade] Rejected retired /remote-live WebSocket endpoint from ${request.socket?.remoteAddress || "unknown"}`);
+        socket.write("HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\n\r\n{\"error\":\"REMOTE_FEATURE_RETIRED\",\"message\":\"Remote WebSocket (/remote-live) has been retired in desktop-only mode.\"}");
+        socket.destroy();
+        return;
+      }
+
+      if (pathname === "/live") {
         const forwardedFor = request.headers["x-forwarded-for"];
         const ip = typeof forwardedFor === "string"
           ? forwardedFor.split(",")[0].trim()
           : (socket as any).remoteAddress || request.socket?.remoteAddress || "";
         const cleanIp = ip.replace(/^::ffff:/, "");
-        const isLanIp =
-          cleanIp.startsWith("192.168.") ||
-          cleanIp.startsWith("10.") ||
-          cleanIp.startsWith("172.16.") ||
-          cleanIp.startsWith("172.17.") ||
-          cleanIp.startsWith("172.18.") ||
-          cleanIp.startsWith("172.19.") ||
-          cleanIp.startsWith("172.2") ||
-          cleanIp.startsWith("172.3");
-        const isLocal = !forwardedFor && (cleanIp === "127.0.0.1" || cleanIp === "::1" || cleanIp === "localhost" || isLanIp);
+        const isLocal = !forwardedFor && (cleanIp === "127.0.0.1" || cleanIp === "::1" || cleanIp === "localhost");
 
-
-        // Validate Transport Security: Non-localhost WebSocket connections must use WSS
         if (!isLocal) {
-          const { dataProtectionService } = await import("./security/DataProtectionService.ts");
-          const protoHeader = request.headers["x-forwarded-proto"];
-          const protoFirst = typeof protoHeader === "string" ? protoHeader.split(",")[0].trim() : protoHeader;
-          const isSslOn = request.headers["x-forwarded-ssl"] === "on" || request.headers["front-end-https"] === "on";
-          const proto = protoFirst || (isSslOn ? "wss" : ((socket as any).encrypted ? "wss" : "ws"));
-          const transportCheck = dataProtectionService.validateTransport({
-            protocol: String(proto),
-            ipAddress: ip,
-            targetName: pathname,
-          });
-          if (!transportCheck.secure) {
-            console.warn(`[WebSocket Upgrade] Insecure transport rejected for ${ip} (proto=${proto}): ${transportCheck.error}`);
-            socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-            socket.destroy();
-            return;
-          }
+          console.warn(`[WebSocket Upgrade] Rejected non-local WebSocket /live connection from ${ip} in desktop-only mode.`);
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
         }
 
-        // Extract token from Sec-WebSocket-Protocol
+        // Extract optional subprotocol or query token and fail closed on any retired remote/mobile credentials
         let token: string | null = null;
         const protocols = request.headers["sec-websocket-protocol"];
         if (protocols) {
@@ -1392,56 +1377,49 @@ async function startServer() {
             token = parts[authIdx + 1];
           }
         }
-
-        // Reject token parameter in URL query on remote non-localhost connections to eliminate credential leakage
-        if (url.searchParams.has("token")) {
-          if (!isLocal) {
-            console.warn(`[WebSocket Upgrade] Insecure query-parameter authentication rejected for remote client ${ip}. Use Sec-WebSocket-Protocol.`);
-            socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-            socket.destroy();
-            return;
-          }
-          if (!token) {
-            token = url.searchParams.get("token");
-          }
+        if (url.searchParams.has("token") && !token) {
+          token = url.searchParams.get("token");
         }
 
-        // Authenticate connection:
-        // - If a device token is present OR endpoint is /remote-live: enforce remote credential auth.
-        // - If unauthenticated /live: enforce strict loopback + Origin + non-proxied validation
-        //   and establish a server-minted local desktop session identity (never client-supplied).
-        let remoteDevice = null;
-        let trustedLocalUpgrade: { ipAddress: string; userAgent: string } | null = null;
-
-        if (token || pathname === "/remote-live") {
-          if (!token) {
-            console.warn(`[WebSocket Upgrade] Missing authentication token for remote client from ${ip}`);
+        if (token) {
+          const isRetiredCredential =
+            token.startsWith("sora_dev_") ||
+            token.startsWith("mob_standalone_") ||
+            token.startsWith("myraa_standalone_") ||
+            token.startsWith("mob_");
+          if (isRetiredCredential) {
+            console.warn(`[WebSocket Upgrade] Rejected retired remote/mobile credential on /live from ${ip}`);
             socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
             socket.destroy();
             return;
           }
-          const { remoteSecurityCoordinator } = await import("./security/RemoteSecurityCoordinator.ts");
-          const auth = await remoteSecurityCoordinator.authenticateRemoteCredential(token, ip, request.headers["user-agent"]);
-          if (!auth.authenticated || !auth.device) {
-            console.warn(`[WebSocket Upgrade] Authentication failed for remote client ${ip}: ${auth.error || "Invalid credential"}`);
+          const { identityAuthManager } = await import("./security/IdentityAuthManager.ts");
+          const check = identityAuthManager.validateAccessToken(token, ip);
+          if (
+            !check.valid ||
+            !check.session ||
+            check.session.identityId.startsWith("device:") ||
+            check.session.identityId.startsWith("standalone:")
+          ) {
+            console.warn(`[WebSocket Upgrade] Rejected invalid or non-desktop session token on /live from ${ip}`);
             socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
             socket.destroy();
             return;
           }
-          remoteDevice = auth.device;
-        } else {
-          const localCheck = validateLocalLiveUpgrade(request, socket, pathname);
-          if (localCheck.trusted === false) {
-            const failCheck = localCheck as { trusted: false; statusCode: 401 | 403; reason: string };
-            console.warn(`[WebSocket Upgrade] Local /live upgrade rejected for ${ip}: ${failCheck.reason}`);
-            const statusLine = failCheck.statusCode === 403 ? "HTTP/1.1 403 Forbidden" : "HTTP/1.1 401 Unauthorized";
-            socket.write(`${statusLine}\r\n\r\n`);
-            socket.destroy();
-            return;
-          }
-          const okCheck = localCheck as { trusted: true; ipAddress: string; userAgent: string };
-          trustedLocalUpgrade = { ipAddress: okCheck.ipAddress, userAgent: okCheck.userAgent };
         }
+
+        const localCheck = validateLocalLiveUpgrade(request, socket, pathname);
+        if (localCheck.trusted === false) {
+          const failCheck = localCheck as { trusted: false; statusCode: 401 | 403; reason: string };
+          console.warn(`[WebSocket Upgrade] Local /live upgrade rejected for ${ip}: ${failCheck.reason}`);
+          const statusLine = failCheck.statusCode === 403 ? "HTTP/1.1 403 Forbidden" : "HTTP/1.1 401 Unauthorized";
+          socket.write(`${statusLine}\r\n\r\n`);
+          socket.destroy();
+          return;
+        }
+        const okCheck = localCheck as { trusted: true; ipAddress: string; userAgent: string };
+        const remoteDevice = null;
+        const trustedLocalUpgrade = { ipAddress: okCheck.ipAddress, userAgent: okCheck.userAgent };
 
         // Reject new connections if Security Lockdown is active
         const { securityPolicyEngine } = await import("./security/SecurityPolicyEngine.ts");
@@ -1682,21 +1660,7 @@ async function startServer() {
       .catch((e) =>
         console.warn(`[KnowledgeGraph] Startup initialization failed safely: ${e?.message || e}`),
       );
-    import("./remote/RemoteStore.ts").then(({ remoteStore }) => {
-      remoteStore.recoverSoleAdminDevice().catch((e) =>
-        console.warn(`[RemoteStore] Sole admin recovery error: ${e?.message || e}`),
-      );
-    });
-    import("./remote/RemoteSessionManager.ts").then(({ remoteSessionManager }) => {
-      wsHeartbeatInterval = setInterval(() => {
-        try {
-          remoteSessionManager.checkHeartbeats();
-        } catch {
-          /* best-effort heartbeat check */
-        }
-      }, 20000);
-      wsHeartbeatInterval.unref?.();
-    });
+    // Remote companion device recovery & remote WebSocket heartbeat loops retired in desktop-only mode.
   });
 
   let isShuttingDown = false;
@@ -1711,9 +1675,12 @@ async function startServer() {
       wsHeartbeatInterval = null;
     }
 
-    // 1. Stop background task coordinators
+    // 1. Stop background task coordinators and managed local desktop agent
     try {
       companionCoordinator.stop();
+    } catch { /* ignore */ }
+    try {
+      shutdownManagedDesktopAgent();
     } catch { /* ignore */ }
 
     // 2. Disconnect active remote WebSocket sessions gracefully

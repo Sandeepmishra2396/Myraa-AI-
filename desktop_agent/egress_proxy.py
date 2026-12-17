@@ -84,6 +84,13 @@ def is_ip_restricted(ip_str: str) -> Tuple[bool, str]:
     except Exception as e:
         return True, f"Invalid IP literal '{clean_ip}': {e}"
 
+    if isinstance(ip, ipaddress.IPv6Address) and ip in ipaddress.IPv6Network("64:ff9b::/96"):
+        embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        restricted, reason = is_ip_restricted(str(embedded_v4))
+        if restricted:
+            return True, f"NAT64-embedded {reason} ({ip})"
+        return False, f"Public safe NAT64 IP ({ip} -> {embedded_v4})"
+
     if ip.is_loopback:
         return True, f"Loopback IP address: {ip}"
     if ip.is_private:

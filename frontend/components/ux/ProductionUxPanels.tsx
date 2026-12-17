@@ -984,7 +984,7 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
         <div>
           <div className="text-xs font-mono uppercase tracking-widest text-sky-700 dark:text-cyan-400">
-            MYRAA DESKTOP · {view.standaloneMode ? "STANDALONE" : "REMOTE BRIDGE ACTIVE"}
+            MYRAA DESKTOP · LOCAL DESKTOP MODE
           </div>
           <h1 className="text-lg font-bold text-slate-900 dark:text-white">{view.deviceName}</h1>
         </div>
@@ -1115,8 +1115,7 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
             Gemini Live Tools: {view.toolsAndCapabilities.totalGeminiLiveTools}
           </div>
           <div className="mt-1 text-slate-700 dark:text-slate-300">
-            Desktop Capabilities: {view.toolsAndCapabilities.desktopCapabilitiesCount} · Mobile
-            Capabilities: {view.toolsAndCapabilities.mobileCapabilitiesCount}
+            Desktop Capabilities: {view.toolsAndCapabilities.desktopCapabilitiesCount}
           </div>
           {showToolsCatalog && (
             <div
@@ -1138,8 +1137,8 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
         </div>
       </div>
 
-      {/* Voice Command Input & Remote Connection Panel */}
-      <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {/* Voice Command Input */}
+      <div className="mt-4 grid grid-cols-1 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 p-4">
           <div className="text-xs font-mono uppercase text-slate-500 dark:text-slate-400 mb-2">
             Desktop Voice-First Interface ({view.voiceUi.phase})
@@ -1183,16 +1182,6 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
             </button>
           </div>
         </div>
-
-        <RemoteBridgeStatusCard
-          remoteState={view.remoteConnectionPanel}
-          onConnect={onConnectRemote}
-          onDisconnect={onDisconnectRemote}
-          onRequestPairPin={onRequestPairPin}
-          onConfirmPairPin={onConfirmPairPin}
-          onOpenCloudPairing={onOpenCloudPairing}
-          activePairPin={activePairPin}
-        />
       </div>
     </div>
   );
@@ -1201,9 +1190,8 @@ export const DesktopProductionUxSurface: React.FC<DesktopProductionUxSurfaceProp
 export interface ProductionControlHubModalProps {
   isOpen: boolean;
   onClose: () => void;
-  defaultSurface?: "desktop" | "mobile" | "handoff_security" | "memory_approval";
+  defaultSurface?: "desktop" | "mobile" | "handoff_security" | "security" | "memory_approval";
   getAuthHeaders?: () => Record<string, string>;
-  onOpenCloudPairing?: () => void;
 }
 
 export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps> = ({
@@ -1211,9 +1199,14 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   onClose,
   defaultSurface = "desktop",
   getAuthHeaders,
-  onOpenCloudPairing,
 }) => {
-  const [surface, setSurface] = useState<"desktop" | "mobile" | "handoff_security" | "memory_approval">(defaultSurface);
+  const [surface, setSurface] = useState<"desktop" | "security" | "memory_approval">(
+    defaultSurface === "memory_approval"
+      ? "memory_approval"
+      : defaultSurface === "security" || defaultSurface === "handoff_security"
+        ? "security"
+        : "desktop",
+  );
   const [uxState, setUxState] = useState<{
     mobile: MobileProductionUxView;
     desktop: DesktopProductionUxView;
@@ -1225,11 +1218,6 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
   const [loading, setLoading] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<UxActionableError | null>(null);
-  const [activePairPin, setActivePairPin] = useState<string | null>(null);
-  const [activePairingId, setActivePairingId] = useState<string | null>(null);
-  const [handoffUtterance, setHandoffUtterance] = useState(
-    "Desktop par mera project kholo",
-  );
 
   const fetchUxState = useCallback(async () => {
     try {
@@ -1301,10 +1289,10 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div>
             <div className="text-xs font-mono uppercase tracking-widest text-sky-700 dark:text-cyan-400 font-semibold">
-              MYRAA PRODUCTION CONTROL HUB · DUAL-PRODUCT ARCHITECTURE
+              MYRAA DESKTOP CONTROL HUB · LOCAL DESKTOP ARCHITECTURE
             </div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-              Standalone Mobile + Standalone Desktop + Optional Remote Bridge
+              Local Desktop Workspace, Security Controls &amp; Memory Governance
             </h2>
           </div>
 
@@ -1323,33 +1311,21 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
             </button>
             <button
               type="button"
-              data-testid="hub-tab-mobile"
-              onClick={() => setSurface("mobile")}
+              data-testid="hub-tab-security"
+              onClick={() => setSurface("security")}
               className={`rounded-xl px-3 py-1.5 text-xs font-mono uppercase cursor-pointer border ${
-                surface === "mobile"
+                surface === "security"
                   ? "border-sky-500 bg-sky-50 text-sky-800 dark:border-cyan-500/60 dark:bg-cyan-950/50 dark:text-cyan-200 font-semibold"
                   : "border-slate-200 bg-slate-100 text-slate-600 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
               }`}
             >
-              Mobile UX
-            </button>
-            <button
-              type="button"
-              data-testid="hub-tab-handoff-security"
-              onClick={() => setSurface("handoff_security")}
-              className={`rounded-xl px-3 py-1.5 text-xs font-mono uppercase cursor-pointer border ${
-                surface === "handoff_security"
-                  ? "border-sky-500 bg-sky-50 text-sky-800 dark:border-cyan-500/60 dark:bg-cyan-950/50 dark:text-cyan-200 font-semibold"
-                  : "border-slate-200 bg-slate-100 text-slate-600 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
-              }`}
-            >
-              Handoff & Security
+              Security
             </button>
             <button
               type="button"
               data-testid="hub-tab-memory-approval"
               onClick={() => setSurface("memory_approval")}
-              className={`rounded-xl px-3 py-1.5 text-xs font-mono uppercase cursor-pointer border {
+              className={`rounded-xl px-3 py-1.5 text-xs font-mono uppercase cursor-pointer border ${
                 surface === "memory_approval"
                   ? "border-purple-500 bg-purple-50 text-purple-800 dark:border-purple-500/60 dark:bg-purple-950/50 dark:text-purple-200 font-semibold"
                   : "border-slate-200 bg-slate-100 text-slate-600 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
@@ -1357,16 +1333,6 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
             >
               Memory Approvals
             </button>
-            {onOpenCloudPairing && (
-              <button
-                type="button"
-                data-testid="hub-open-cloud-pairing-btn"
-                onClick={onOpenCloudPairing}
-                className="rounded-xl border border-indigo-400/50 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/50 dark:bg-indigo-950/50 dark:text-indigo-200 px-3 py-1.5 text-xs font-mono uppercase cursor-pointer font-semibold"
-              >
-                Cloud Pairing
-              </button>
-            )}
             <button
               type="button"
               data-testid="hub-close-btn"
@@ -1408,243 +1374,18 @@ export const ProductionControlHubModal: React.FC<ProductionControlHubModalProps>
             {surface === "desktop" && (
               <DesktopProductionUxSurface
                 view={uxState.desktop}
-                activePairPin={activePairPin}
                 onSelectTarget={(target) => postUxAction("/api/ux/desktop/target", { target })}
                 onSubmitVoice={(utterance) => postUxAction("/api/ux/desktop/voice", { utterance })}
                 onUpdateProject={(patch) => postUxAction("/api/ux/desktop/project", patch)}
                 onUpdateContext={(patch) => postUxAction("/api/ux/desktop/context", patch)}
-                onRequestPairPin={async () => {
-                  const res = await postUxAction("/api/ux/remote/pair-request", {});
-                  if (res?.pairingCode) setActivePairPin(res.pairingCode);
-                  if (res?.pairingId) setActivePairingId(res.pairingId);
-                }}
-                onConfirmPairPin={async (pin) => {
-                  const res = await postUxAction("/api/ux/remote/pair-confirm", {
-                    ...(activePairingId ? { pairingId: activePairingId } : {}),
-                    pairingCode: pin,
-                    connectAfterPair: true,
-                  });
-                  if (
-                    res?.desktop?.remoteConnectionPanel?.connectionStatus === "CONNECTED" ||
-                    res?.mobile?.desktopConnectionScreen?.connectionStatus === "CONNECTED"
-                  ) {
-                    setActivePairPin(null);
-                    setActivePairingId(null);
-                  }
-                }}
-                onOpenCloudPairing={onOpenCloudPairing}
-                onConnectRemote={(targetDeviceId) =>
-                  postUxAction("/api/ux/remote/connect", {
-                    sourceDeviceId: uxState.desktop.deviceId,
-                    targetDeviceId,
-                  })
-                }
-                onDisconnectRemote={() =>
-                  postUxAction("/api/ux/remote/disconnect", {
-                    deviceId: uxState.desktop.deviceId,
-                  })
-                }
               />
             )}
 
-            {surface === "mobile" && (
-              <MobileProductionUxSurface
-                view={uxState.mobile}
-                activePairPin={activePairPin}
-                onSelectTarget={(target) => postUxAction("/api/ux/mobile/target", { target })}
-                onTogglePermission={(permission, granted) =>
-                  postUxAction("/api/ux/mobile/permission", { permission, granted })
-                }
-                onSubmitVoice={(utterance) => postUxAction("/api/ux/mobile/voice", { utterance })}
-                onCompleteOnboardingStep={(stepId, completeAll) =>
-                  postUxAction("/api/ux/mobile/onboarding", { stepId, completeAll })
-                }
-                onUpdatePrivacy={(patch) => postUxAction("/api/ux/mobile/privacy", patch)}
-                onAccountAction={(action, targetDeviceId) =>
-                  postUxAction("/api/ux/account/auth", { action, targetDeviceId })
-                }
-                onSaveMemory={(scope, key, value) =>
-                  postUxAction("/api/ux/memory", {
-                    deviceId: uxState.mobile.deviceId,
-                    productType: "MYRAA_MOBILE",
-                    scope,
-                    key,
-                    value,
-                  })
-                }
-                onOfflineMemoryAction={(action, key, value) =>
-                  postUxAction("/api/ux/memory", {
-                    action,
-                    deviceId: uxState.mobile.deviceId,
-                    key,
-                    value,
-                  })
-                }
-                onUpdateSettings={(patch) => postUxAction("/api/ux/mobile/settings", patch)}
-                onRequestPairPin={async () => {
-                  const res = await postUxAction("/api/ux/remote/pair-request", {});
-                  if (res?.pairingCode) setActivePairPin(res.pairingCode);
-                  if (res?.pairingId) setActivePairingId(res.pairingId);
-                }}
-                onConfirmPairPin={async (pin) => {
-                  const res = await postUxAction("/api/ux/remote/pair-confirm", {
-                    ...(activePairingId ? { pairingId: activePairingId } : {}),
-                    pairingCode: pin,
-                    connectAfterPair: true,
-                  });
-                  if (
-                    res?.desktop?.remoteConnectionPanel?.connectionStatus === "CONNECTED" ||
-                    res?.mobile?.desktopConnectionScreen?.connectionStatus === "CONNECTED"
-                  ) {
-                    setActivePairPin(null);
-                    setActivePairingId(null);
-                  }
-                }}
-                onOpenCloudPairing={onOpenCloudPairing}
-                onConnectDesktop={(desktopDeviceId) =>
-                  postUxAction("/api/ux/remote/connect", {
-                    sourceDeviceId: uxState.mobile.deviceId,
-                    targetDeviceId: desktopDeviceId,
-                  })
-                }
-                onDisconnectDesktop={() =>
-                  postUxAction("/api/ux/remote/disconnect", {
-                    deviceId: uxState.mobile.deviceId,
-                  })
-                }
-              />
-            )}
-
-            {surface === "handoff_security" && (
+            {surface === "security" && (
               <div
                 data-testid="hub-handoff-security-surface"
                 className="space-y-4 rounded-3xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-5 text-xs text-slate-800 dark:text-slate-100"
               >
-                {/* Cross-Device Handoff Controls */}
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-4 space-y-3 shadow-xs">
-                  <div className="font-mono text-[10px] uppercase text-sky-700 dark:text-cyan-400 font-semibold">
-                    Cross-Device Workflow Handoff (Phone ↔ Desktop)
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      id="handoff-utterance-input"
-                      name="handoffUtterance"
-                      aria-label="Cross-device handoff utterance"
-                      type="text"
-                      data-testid="handoff-utterance-input"
-                      value={handoffUtterance}
-                      onChange={(e) => setHandoffUtterance(e.target.value)}
-                      className="flex-1 rounded-xl border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white placeholder-slate-400"
-                    />
-                    <button
-                      type="button"
-                      data-testid="handoff-phone-to-desktop-btn"
-                      onClick={() =>
-                        postUxAction("/api/ux/handoff", {
-                          action: "conversational",
-                          sourceDeviceId: uxState.mobile.deviceId,
-                          targetDeviceId: uxState.desktop.deviceId,
-                          utterance: handoffUtterance,
-                        })
-                      }
-                      className="rounded-xl bg-cyan-600 hover:bg-cyan-700 px-3 py-2 font-bold text-white cursor-pointer shadow-xs"
-                    >
-                      Handoff Phone → Desktop
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="handoff-desktop-to-phone-btn"
-                      onClick={() =>
-                        postUxAction("/api/ux/handoff", {
-                          action: "continue",
-                          sourceDeviceId: uxState.desktop.deviceId,
-                          targetDeviceId: uxState.mobile.deviceId,
-                          utterance: "Ye task phone par continue karo",
-                        })
-                      }
-                      className="rounded-xl bg-indigo-600 hover:bg-indigo-700 px-3 py-2 font-bold text-white cursor-pointer shadow-xs"
-                    >
-                      Continue Desktop → Phone
-                    </button>
-                  </div>
-
-                  {/* Active Cross-Device Workflows */}
-                  <div className="space-y-2 pt-2">
-                    <div className="font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400 font-medium">
-                      Active Workflows ({uxState.activeWorkflows.length})
-                    </div>
-                    {uxState.activeWorkflows.map((wf: any) => (
-                      <div
-                        key={wf.workflowId}
-                        data-testid={`workflow-item-${wf.workflowId}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-2.5"
-                      >
-                        <div>
-                          <div className="font-semibold text-slate-900 dark:text-white">
-                            {wf.title} · <span className="text-sky-700 dark:text-cyan-300 font-mono">{wf.state}</span>
-                          </div>
-                          <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                            {wf.initiatingDeviceId} → {wf.currentExecutingDeviceId} ({wf.workflowId})
-                          </div>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`wf-pause-${wf.workflowId}`}
-                            onClick={() =>
-                              postUxAction("/api/ux/handoff", {
-                                action: "pause",
-                                workflowId: wf.workflowId,
-                              })
-                            }
-                            className="rounded bg-amber-50 text-amber-800 border border-amber-200 dark:border-transparent dark:bg-amber-600/20 px-2 py-1 font-mono text-[10px] dark:text-amber-300 cursor-pointer"
-                          >
-                            Pause
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`wf-resume-${wf.workflowId}`}
-                            onClick={() =>
-                              postUxAction("/api/ux/handoff", {
-                                action: "resume",
-                                workflowId: wf.workflowId,
-                              })
-                            }
-                            className="rounded bg-emerald-50 text-emerald-800 border border-emerald-200 dark:border-transparent dark:bg-emerald-600/20 px-2 py-1 font-mono text-[10px] dark:text-emerald-300 cursor-pointer"
-                          >
-                            Resume
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`wf-disconnect-${wf.workflowId}`}
-                            onClick={() =>
-                              postUxAction("/api/ux/handoff", {
-                                action: "disconnect",
-                                workflowId: wf.workflowId,
-                              })
-                            }
-                            className="rounded bg-rose-50 text-rose-800 border border-rose-200 dark:border-transparent dark:bg-rose-600/20 px-2 py-1 font-mono text-[10px] dark:text-rose-300 cursor-pointer"
-                          >
-                            Simulate Disconnect
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`wf-recover-${wf.workflowId}`}
-                            onClick={() =>
-                              postUxAction("/api/ux/handoff", {
-                                action: "recover",
-                                workflowId: wf.workflowId,
-                              })
-                            }
-                            className="rounded bg-sky-50 text-sky-800 border border-sky-200 dark:border-transparent dark:bg-cyan-600/20 px-2 py-1 font-mono text-[10px] dark:text-cyan-300 cursor-pointer"
-                          >
-                            Recover & Resume
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
 
                 {/* Emergency Stop & Security Lockdown Controls */}
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

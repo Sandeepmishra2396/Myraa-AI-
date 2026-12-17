@@ -445,56 +445,7 @@ export class SharedMemoryManager {
       }
     }
 
-    // 2. Notify remote session manager with strict per-client ownership/category/DLP filtering
-    try {
-      const { remoteSessionManager } = await import("../remote/RemoteSessionManager.ts");
-      const { remoteStore } = await import("../remote/RemoteStore.ts");
-      const sessions = remoteSessionManager.getActiveSessions();
-      for (const s of sessions) {
-        const client = remoteSessionManager.getClientForDevice(s.deviceId);
-        if (!client || !client.ws || client.ws.readyState !== 1) continue;
-
-        const storedDev = await remoteStore.getDevice(s.deviceId).catch(() => undefined);
-        const isStandalone =
-          s.deviceId.startsWith("mob_standalone_") ||
-          s.deviceId.startsWith("myraa_standalone_") ||
-          s.deviceId.startsWith("mob_");
-        const resolvedDevOwner = isStandalone
-          ? s.deviceId
-          : (storedDev?.ownerId || "local_operator");
-
-        const isStepUp = Boolean(
-          (s as any).isStepUpAuthenticated &&
-            (!(s as any).stepUpExpiresAt || Date.now() < (s as any).stepUpExpiresAt),
-        );
-        const clientSafeMemories = filterMemoriesForWsBroadcast(memories, {
-          identityId: s.deviceId,
-          ownerId: resolvedDevOwner,
-          role: (s as any).role || "standard",
-          isLocal: Boolean((s as any).isLocal),
-          isStepUpAuthenticated: isStepUp,
-        });
-
-        const clientEvent: SharedMemorySyncEvent = {
-          type: "memory_sync",
-          action,
-          deviceId,
-          deviceType,
-          memoryId,
-          memories: clientSafeMemories,
-          timestamp: MemoryStore.now(),
-          version,
-        };
-
-        try {
-          client.ws.send(JSON.stringify(clientEvent));
-        } catch {
-          /* ignore dropped frame */
-        }
-      }
-    } catch {
-      /* ignore if remoteSessionManager not yet initialized */
-    }
+    // 2. Remote mobile companion WS sync fanout is retired in desktop-only mode.
   }
 
   // ── Pre-flight Security Gate ─────────────────────────────────────────────

@@ -18,9 +18,15 @@ import {
   ThumbsUp,
   ArrowDown,
   CornerDownLeft,
-  Share2,
+  AlertCircle,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import {
+  copyTextToClipboard,
+  formatAssistantTranscript,
+  formatConversationTranscript,
+  type ClipboardCopyResult,
+} from "../lib/transcriptClipboard";
 
 export interface ChatAttachment {
   id: string;
@@ -61,6 +67,7 @@ export interface ChatInterfaceProps {
     warmth?: string;
     locale?: string;
   } | null;
+  copyHandler?: (text: string) => Promise<ClipboardCopyResult>;
 }
 
 const QUICK_PROMPTS = [
@@ -80,15 +87,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   onToggleVoice,
   onSendMessage,
   voiceProsody,
+  copyHandler,
 }) => {
   const [inputText, setInputText] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedTranscript, setCopiedTranscript] = useState(false);
+  const [copyNotice, setCopyNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [likedMessageIds, setLikedMessageIds] = useState<Set<string>>(new Set());
+
+  const isCopyingRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -201,21 +213,63 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
     target.style.height = `${Math.min(target.scrollHeight, 140)}px`;
   };
 
-  // Copy single message
-  const handleCopyMessage = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const showCopyResult = (result: ClipboardCopyResult, onSuccess: () => void, successMessage: string) => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    if (result.ok) {
+      onSuccess();
+      setCopyNotice({ kind: "success", message: successMessage });
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedId(null);
+        setCopiedTranscript(false);
+        setCopyNotice(null);
+      }, 2200);
+    } else {
+      const errMsg = "error" in result && result.error ? result.error : "Unable to copy to clipboard.";
+      setCopyNotice({
+        kind: "error",
+        message: errMsg,
+      });
+      copyTimerRef.current = setTimeout(() => setCopyNotice(null), 4000);
+    }
   };
 
-  // Copy full transcript
-  const handleCopyTranscript = () => {
-    const transcript = messages
-      .map((m) => `[${new Date(m.timestamp).toLocaleTimeString()}] ${m.role === "user" ? "User" : "MYRAA"}: ${m.content}`)
-      .join("\n\n");
-    navigator.clipboard.writeText(transcript);
-    setCopiedTranscript(true);
-    setTimeout(() => setCopiedTranscript(false), 2000);
+  // Copy single message cleanly with fallback & real result notification
+  const handleCopyMessage = async (id: string, text: string) => {
+    if (isCopyingRef.current) return;
+    isCopyingRef.current = true;
+    try {
+      const clean = formatAssistantTranscript(text);
+      const result = copyHandler ? await copyHandler(clean) : await copyTextToClipboard(clean);
+      showCopyResult(result, () => setCopiedId(id), "Message copied to clipboard.");
+    } finally {
+      isCopyingRef.current = false;
+    }
+  };
+
+  // Copy full ordered transcript cleanly (excluding internal tool/system blocks & secrets)
+  const handleCopyTranscript = async () => {
+    if (isCopyingRef.current) return;
+    isCopyingRef.current = true;
+    try {
+      const ordered = messages
+        .filter((m): m is ChatMessage & { role: "user" | "model" } => m.role === "user" || m.role === "model")
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+          timestamp: m.timestamp,
+          status: m.status,
+        }));
+      const transcript = formatConversationTranscript(ordered, { includeTimestamps: true });
+      const result = copyHandler
+        ? await copyHandler(transcript)
+        : await copyTextToClipboard(transcript);
+      showCopyResult(result, () => setCopiedTranscript(true), "Full transcript copied to clipboard.");
+    } finally {
+      isCopyingRef.current = false;
+    }
   };
 
   // Cancel active browser TTS cleanly whenever voice mute is enabled
@@ -418,11 +472,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 <button
                   type="button"
                   onClick={handleCopyTranscript}
-                  className="p-2 rounded-xl text-slate-500 hover:text-sky-600 hover:bg-sky-500/10 transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-sky-600 hover:bg-sky-500/10 transition cursor-pointer shrink-0"
                   title="Copy complete transcript to clipboard"
                   data-testid="chat-copy-transcript-btn"
                 >
-                  {copiedTranscript ? <Check size={16} className="text-emerald-500" /> : <Share2 size={16} />}
+                  {copiedTranscript ? <Check size={15} className="text-emerald-500 shrink-0" /> : <Copy size={15} className="shrink-0" />}
+                  <span className="hidden sm:inline whitespace-nowrap">
+                    {copiedTranscript ? "Copied" : "Copy Transcript"}
+                  </span>
                 </button>
 
                 {/* Clear Conversation */}
@@ -450,6 +507,21 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
             </div>
 
             {/* 2. CONVERSATION MESSAGES CONTAINER */}
+            {copyNotice && (
+              <div
+                role={copyNotice.kind === "error" ? "alert" : "status"}
+                aria-live="polite"
+                data-testid="chat-copy-notice"
+                className={`mx-4 mt-2 px-3 py-1.5 rounded-xl text-xs font-mono flex items-center gap-1.5 ${
+                  copyNotice.kind === "success"
+                    ? "bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                    : "bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300"
+                }`}
+              >
+                {copyNotice.kind === "success" ? <Check size={13} /> : <AlertCircle size={13} />}
+                <span>{copyNotice.message}</span>
+              </div>
+            )}
             <div
               ref={scrollContainerRef}
               onScroll={handleScroll}

@@ -40,6 +40,9 @@ export interface GuardedExecutionResult {
   ok: boolean;
   result?: unknown;
   error?: string;
+  code?: string;
+  requiresLocationGrant?: boolean;
+  targetPath?: string;
   decision: PolicyDecision;
   blocked?: boolean;
   requiresConfirmation?: boolean;
@@ -112,6 +115,9 @@ export class ToolExecutionFirewall {
       return {
         ok: false,
         error: decision.reason,
+        ...(decision.code ? { code: decision.code } : {}),
+        ...(decision.requiresLocationGrant ? { requiresLocationGrant: true } : {}),
+        ...(decision.targetPath ? { targetPath: decision.targetPath } : {}),
         decision,
         blocked: true,
         requiresConfirmation: false,
@@ -124,8 +130,11 @@ export class ToolExecutionFirewall {
       rawResult = await executor();
     } catch (err: any) {
       const errMsg = err?.message || String(err);
+      const isSecurityError = /SSRF_VIOLATION|PATH_TRAVERSAL|SECURITY_LOCKDOWN|CRITICAL_SECURITY_BLOCK|PROTECTED_SYSTEM_LOCATION|PROTECTED_SECRET_PATH/i.test(
+        errMsg,
+      );
       securityAuditLogger.logEvent({
-        eventType: "ARGUMENT_VIOLATION",
+        eventType: isSecurityError ? "ARGUMENT_VIOLATION" : "TOOL_BLOCKED",
         actor: {
           identityId: context.identityId,
           role: context.role,
@@ -134,8 +143,10 @@ export class ToolExecutionFirewall {
         },
         target: { toolName },
         decision: "BLOCK",
-        reason: `Tool execution failed with error: ${errMsg}`,
-        riskLevel: decision.risk.level,
+        reason: isSecurityError
+          ? errMsg
+          : `Operational tool failure (non-security): ${errMsg}`,
+        riskLevel: isSecurityError ? decision.risk.level : "LOW",
       });
 
       return {

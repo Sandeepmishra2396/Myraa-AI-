@@ -3,7 +3,7 @@
  *
  * Security invariants:
  *   • Consumes only verified existing backend endpoints (/api/explain/plans*, /api/planner/plans/*,
- *     /api/remote/session, /api/remote/security/status, /api/remote/emergency-stop*).
+ *     /api/security/session/whoami, /api/security/policy, /api/remote/emergency-stop*).
  *   • Never exposes approval tokens, recovery tokens, auth credentials, raw secrets, or protected
  *     toolArgs in frontend state, URLs, or logs.
  *   • Never duplicates backend verification/execution logic or weakens RBAC/Lockdown/Emergency Stop.
@@ -576,41 +576,53 @@ export function createControlPlaneApi(deps: ControlPlaneApiDeps) {
 
   return {
     async fetchSecurityAndRole(): Promise<ControlPlaneSecurityState> {
-      const [sessionRes, stopRes, secRes] = await Promise.all([
-        requestJson<{ role?: string; session?: { identityId?: string; role?: string }; device?: { id?: string; role?: string } }>(
-          "/api/remote/session",
-          { method: "GET" },
-        ),
+      const [whoamiRes, stopRes, policyRes] = await Promise.all([
+        requestJson<{
+          role?: string;
+          identityId?: string;
+          session?: { identityId?: string; role?: string };
+          lockdownActive?: boolean;
+          emergencyStopActive?: boolean;
+          mode?: string;
+        }>("/api/security/session/whoami", { method: "GET" }),
         requestJson<{ active?: boolean; reason?: string; triggeredBy?: { source?: string } }>(
           "/api/remote/emergency-stop/status",
           { method: "GET" },
         ),
-        requestJson<{ success?: boolean; status?: { emergencyStopActive?: boolean; lockdownActive?: boolean } }>(
-          "/api/remote/security/status",
+        requestJson<{ success?: boolean; mode?: string }>(
+          "/api/security/policy",
           { method: "GET" },
         ),
       ]);
 
-      const rawRole = sessionRes.ok
-        ? sessionRes.data.role || sessionRes.data.session?.role || sessionRes.data.device?.role
+      const rawRole = whoamiRes.ok
+        ? whoamiRes.data.role || whoamiRes.data.session?.role
         : undefined;
-      const identityId = sessionRes.ok
-        ? sessionRes.data.session?.identityId || sessionRes.data.device?.id
+      const identityId = whoamiRes.ok
+        ? whoamiRes.data.identityId || whoamiRes.data.session?.identityId
         : undefined;
+
+      const mode =
+        (policyRes.ok && policyRes.data.mode) ||
+        (whoamiRes.ok && whoamiRes.data.mode) ||
+        undefined;
 
       return {
         callerRole: normalizeCallerRole(rawRole),
         identityId: identityId ? sanitizeControlPlaneText(identityId) : undefined,
         emergencyStopActive: Boolean(
           (stopRes.ok && stopRes.data.active) ||
-            (secRes.ok && secRes.data.status?.emergencyStopActive),
+            (whoamiRes.ok && whoamiRes.data.emergencyStopActive),
         ),
         emergencyStopReason: stopRes.ok && stopRes.data.reason ? sanitizeControlPlaneText(stopRes.data.reason) : undefined,
         emergencyStopSource:
           stopRes.ok && stopRes.data.triggeredBy?.source
             ? sanitizeControlPlaneText(stopRes.data.triggeredBy.source)
             : undefined,
-        lockdownActive: Boolean(secRes.ok && secRes.data.status?.lockdownActive),
+        lockdownActive: Boolean(
+          (whoamiRes.ok && whoamiRes.data.lockdownActive) ||
+            mode === "LOCKDOWN",
+        ),
       };
     },
 

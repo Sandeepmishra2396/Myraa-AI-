@@ -23,6 +23,7 @@
     "test:external": "vitest run --config vitest.external.config.ts",
     "electron": "electron .",
     "app": "npm run build && electron .",
+    "setup:browser": "python -m pip install -r desktop_agent/requirements.txt && python -m playwright install chromium",
     "dist": "npm run build && electron-builder --win nsis portable",
     "build:windows": "npm run dist",
     "verify:windows": "node electron/scripts/verifyWindowsRelease.cjs"

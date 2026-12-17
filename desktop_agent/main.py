@@ -21,7 +21,7 @@ import sys
 import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +35,8 @@ from .tools_coding import (
     register_execution,
     unregister_execution,
 )
+from .tools_files import bind_authorized_locations_context, bind_unlocked_desktop_context
+from .tools_system import set_windows_theme
 
 logging.basicConfig(
     level=logging.INFO,
@@ -121,10 +123,17 @@ async def add_private_network_access_header(request, call_next):
     return response
 
 
+class WindowsThemeRequest(BaseModel):
+    mode: str = "status"
+    unlocked_desktop: bool = False
+
+
 class ExecuteRequest(BaseModel):
     tool: str
     args: Dict[str, Any] = {}
     execution_id: Optional[str] = None
+    unlocked_desktop: bool = False
+    authorized_locations: Optional[List[Dict[str, Any]]] = None
 
 
 class CancelRequest(BaseModel):
@@ -224,6 +233,27 @@ def list_tools() -> Dict[str, Any]:
     return {"tools": sorted(TOOLS.keys()), "count": len(TOOLS)}
 
 
+@app.post("/system/theme", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
+async def system_theme(req: WindowsThemeRequest) -> ExecuteResponse:
+    if not req.unlocked_desktop:
+        return ExecuteResponse(
+            ok=False,
+            error="DESKTOP_GATE_LOCKED: Desktop control passcode verification is required to modify Windows OS theme.",
+            tool="setWindowsTheme",
+        )
+    try:
+        out = set_windows_theme(req.mode)
+        return ExecuteResponse(ok=True, result=out, tool="setWindowsTheme")
+    except ToolError as e:
+        return ExecuteResponse(ok=False, error=e.message, tool="setWindowsTheme")
+    except Exception as e:  # noqa: BLE001
+        return ExecuteResponse(
+            ok=False,
+            error=f"Windows theme operation failed: {sanitize_diagnostic(str(e))}",
+            tool="setWindowsTheme",
+        )
+
+
 @app.post("/execute", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
 async def execute(req: ExecuteRequest, request: Request) -> ExecuteResponse:
     tool = req.tool
@@ -243,7 +273,9 @@ async def execute(req: ExecuteRequest, request: Request) -> ExecuteResponse:
     cancel_event = register_execution(execution_id)
 
     def _run_handler() -> Any:
-        with bind_execution_context(execution_id, cancel_event):
+        with bind_execution_context(execution_id, cancel_event), bind_unlocked_desktop_context(
+            bool(req.unlocked_desktop)
+        ), bind_authorized_locations_context(req.authorized_locations):
             return handler(args)
 
     loop = asyncio.get_running_loop()
@@ -309,6 +341,30 @@ def extract_browser_dom(req: Optional[BrowserExtractRequest] = None) -> ExecuteR
             ok=False,
             error=f"Internal error extracting browser DOM: {sanitize_diagnostic(str(e))}",
             tool="browser_extract",
+        )
+
+
+@app.get("/browser/status", dependencies=[Depends(verify_agent_token)])
+def browser_status() -> Dict[str, Any]:
+    """Internal browser runtime & session status endpoint (does not change /tools count)."""
+    from .tools_browser import get_browser_status
+
+    return {"ok": True, **get_browser_status()}
+
+
+@app.post("/browser/close", response_model=ExecuteResponse, dependencies=[Depends(verify_agent_token)])
+def close_browser_session() -> ExecuteResponse:
+    """Internal browser cleanup endpoint (does not change /tools count)."""
+    try:
+        from .tools_browser import shutdown_browser
+
+        shutdown_browser()
+        return ExecuteResponse(ok=True, result={"closed": True}, tool="browser_close")
+    except Exception as e:  # noqa: BLE001
+        return ExecuteResponse(
+            ok=False,
+            error=f"Failed to close browser session: {sanitize_diagnostic(str(e))}",
+            tool="browser_close",
         )
 
 

@@ -42,6 +42,9 @@ import {
   assertWithinWorkspace,
   isPathWithinWorkspace,
   isPathWithinSafeRoots,
+  grantLocationAccess,
+  revokeLocationAccess,
+  listLocationGrants,
   requireLocalhost,
   sanitizeError,
   safeSsrfFetch,
@@ -579,9 +582,21 @@ async function requireAuthenticatedClient(req: any, res: any, next: () => void):
     return;
   }
 
-  // 1. Try desktop operator access token (myraa_at_...)
-  // Note: Device-bound access tokens (identityId "device:..." / "standalone:...") belong to
-  // remote/companion devices and MUST route through RemoteSecurityCoordinator (Branch 2).
+  // 1. Accept ONLY local desktop operator access tokens (myraa_at_...)
+  // Remote device (device:...) and standalone mobile (standalone:..., mob_..., sora_dev_...) tokens are retired.
+  if (
+    token.startsWith("sora_dev_") ||
+    token.startsWith("mob_standalone_") ||
+    token.startsWith("myraa_standalone_") ||
+    token.startsWith("mob_")
+  ) {
+    res.status(401).json({
+      error: "REMOTE_FEATURE_RETIRED: Remote device and mobile companion credentials have been retired in desktop-only mode.",
+      errorCode: "REMOTE_FEATURE_RETIRED",
+    });
+    return;
+  }
+
   if (token.startsWith("myraa_at_")) {
     const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
     const opAuth = identityAuthManager.validateAccessToken(token, ip);
@@ -589,74 +604,38 @@ async function requireAuthenticatedClient(req: any, res: any, next: () => void):
       const session = opAuth.session;
       const isRemoteDeviceSession =
         session.identityId.startsWith("device:") || session.identityId.startsWith("standalone:");
-      if (!isRemoteDeviceSession) {
-        const isStepUp = Boolean(
-          session.isStepUpAuthenticated &&
-            session.stepUpExpiresAt &&
-            Date.now() < session.stepUpExpiresAt,
-        );
-        req.operatorSession = session;
-        req.authContext = {
-          identityId: session.identityId,
-          ownerId: session.identityId,
-          role: session.role,
-          sessionId: session.sessionId,
-          deviceId: session.deviceId,
-          ipAddress: ip,
-          isLocal,
-          isStepUpAuthenticated: isStepUp,
-          authType: "operator",
-        } satisfies AuthenticatedHttpContext;
-        next();
+      if (isRemoteDeviceSession) {
+        res.status(401).json({
+          error: "REMOTE_FEATURE_RETIRED: Remote companion session credentials have been retired in desktop-only mode.",
+          errorCode: "REMOTE_FEATURE_RETIRED",
+        });
         return;
       }
-    } else if (!opAuth.error?.startsWith("SESSION_NOT_FOUND")) {
-      res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
+      const isStepUp = Boolean(
+        session.isStepUpAuthenticated &&
+          session.stepUpExpiresAt &&
+          Date.now() < session.stepUpExpiresAt,
+      );
+      req.operatorSession = session;
+      req.authContext = {
+        identityId: session.identityId,
+        ownerId: session.identityId,
+        role: session.role,
+        sessionId: session.sessionId,
+        deviceId: session.deviceId,
+        ipAddress: ip,
+        isLocal,
+        isStepUpAuthenticated: isStepUp,
+        authType: "operator",
+      } satisfies AuthenticatedHttpContext;
+      next();
       return;
     }
+    res.status(401).json({ error: opAuth.error || "UNAUTHORIZED: Invalid or expired operator token." });
+    return;
   }
 
-  // 2. Try paired remote device credential
-  try {
-    const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
-    const remoteAuth = await remoteSecurityCoordinator.authenticateRemoteCredential(
-      token,
-      ip,
-      req.headers["user-agent"],
-    );
-    if (!remoteAuth.authenticated || !remoteAuth.device) {
-      res.status(401).json({ error: remoteAuth.error || "UNAUTHORIZED: Invalid or revoked device token." });
-      return;
-    }
-    req.remoteDevice = remoteAuth.device;
-    req.securitySession = remoteAuth.session;
-    const isStepUp = Boolean(
-      remoteAuth.session?.isStepUpAuthenticated &&
-        remoteAuth.session?.stepUpExpiresAt &&
-        Date.now() < remoteAuth.session.stepUpExpiresAt,
-    );
-    const isStandaloneDevice =
-      remoteAuth.device.id.startsWith("mob_standalone_") ||
-      remoteAuth.device.id.startsWith("myraa_standalone_") ||
-      remoteAuth.device.id.startsWith("mob_");
-    const canonicalOwnerId = isStandaloneDevice
-      ? remoteAuth.device.id
-      : (remoteAuth.device.ownerId || "local_operator");
-    req.authContext = {
-      identityId: remoteAuth.device.id,
-      ownerId: canonicalOwnerId,
-      role: remoteAuth.device.role,
-      sessionId: remoteAuth.session?.sessionId,
-      deviceId: remoteAuth.device.id,
-      ipAddress: ip,
-      isLocal,
-      isStepUpAuthenticated: isStepUp,
-      authType: "remote_device",
-    } satisfies AuthenticatedHttpContext;
-    next();
-  } catch (e: any) {
-    res.status(500).json({ error: sanitizeError(e?.message || e) });
-  }
+  res.status(401).json({ error: "UNAUTHORIZED: Valid desktop operator Bearer token required." });
 }
 
 function assertWriteRoleAllowed(req: any, res: any): boolean {
@@ -2026,8 +2005,12 @@ export function createHttpApp(): express.Application {
       res.json(project);
     } catch (e: any) {
       const msg = String(e?.message || e);
-      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
-      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+      const isLocNotAuth = /LOCATION_NOT_AUTHORIZED/i.test(msg);
+      const isBoundaryErr = isLocNotAuth || /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({
+        error: sanitizeError(msg),
+        ...(isLocNotAuth ? { code: "LOCATION_NOT_AUTHORIZED", requiresLocationGrant: true, targetPath: req.body?.path } : {}),
+      });
     }
   });
 
@@ -2079,8 +2062,12 @@ export function createHttpApp(): express.Application {
       res.json({ query, count: symbols.length, symbols });
     } catch (e: any) {
       const msg = String(e?.message || e);
-      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
-      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+      const isLocNotAuth = /LOCATION_NOT_AUTHORIZED/i.test(msg);
+      const isBoundaryErr = isLocNotAuth || /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({
+        error: sanitizeError(msg),
+        ...(isLocNotAuth ? { code: "LOCATION_NOT_AUTHORIZED", requiresLocationGrant: true, targetPath: req.body?.path } : {}),
+      });
     }
   });
 
@@ -2102,8 +2089,12 @@ export function createHttpApp(): express.Application {
       res.json(result);
     } catch (e: any) {
       const msg = String(e?.message || e);
-      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
-      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+      const isLocNotAuth = /LOCATION_NOT_AUTHORIZED/i.test(msg);
+      const isBoundaryErr = isLocNotAuth || /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({
+        error: sanitizeError(msg),
+        ...(isLocNotAuth ? { code: "LOCATION_NOT_AUTHORIZED", requiresLocationGrant: true, targetPath: req.body?.path } : {}),
+      });
     }
   });
 
@@ -2125,8 +2116,12 @@ export function createHttpApp(): express.Application {
       res.json(graph);
     } catch (e: any) {
       const msg = String(e?.message || e);
-      const isBoundaryErr = /Access denied|outside active workspace boundary/i.test(msg);
-      res.status(isBoundaryErr ? 403 : 500).json({ error: sanitizeError(msg) });
+      const isLocNotAuth = /LOCATION_NOT_AUTHORIZED/i.test(msg);
+      const isBoundaryErr = isLocNotAuth || /Access denied|outside active workspace boundary/i.test(msg);
+      res.status(isBoundaryErr ? 403 : 500).json({
+        error: sanitizeError(msg),
+        ...(isLocNotAuth ? { code: "LOCATION_NOT_AUTHORIZED", requiresLocationGrant: true, targetPath: req.body?.path } : {}),
+      });
     }
   });
 
@@ -3145,7 +3140,30 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // ── Remote Voice Companion REST API (Phase 7) ───────────────────────────
+  // ── Retired Remote Companion Guard & Local Emergency Stop Auth ─────────
+
+  const sendRetiredRemoteResponse = (res: any, feature: string) =>
+    res.status(410).json({
+      ok: false,
+      success: false,
+      retired: true,
+      error: `REMOTE_FEATURE_RETIRED: ${feature} has been retired in desktop-only mode.`,
+      errorCode: "REMOTE_FEATURE_RETIRED",
+    });
+
+  // Preserve ONLY local desktop Emergency Stop controls under /api/remote/emergency-stop*.
+  // Retire every other /api/remote/* endpoint fail-closed with HTTP 410 REMOTE_FEATURE_RETIRED.
+  app.use("/api/remote", (req: any, res: any, next: any) => {
+    const subPath = req.path || "/";
+    if (
+      subPath === "/emergency-stop" ||
+      subPath === "/emergency-stop/reset" ||
+      subPath === "/emergency-stop/status"
+    ) {
+      return next();
+    }
+    return sendRetiredRemoteResponse(res, `/api/remote${subPath}`);
+  });
 
   const requireLocalhostOrPairedDevice = async (req: any, res: any, next: () => void) => {
     const forwardedIp = req.headers["x-forwarded-for"];
@@ -3154,20 +3172,40 @@ export function createHttpApp(): express.Application {
       : req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || "";
     const isLocal = !forwardedIp && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "localhost");
 
+    if (!isLocal) {
+      return res.status(403).json({ error: "Forbidden: Localhost access required in desktop-only mode." });
+    }
+
     const auth = extractRequestAuth(req, res);
     if (!auth) return;
     const { token } = auth;
 
-    // SEC-08 & SEC-11: Fail closed on unauthenticated access. Localhost alone is NOT proof of identity or privilege.
+    // SEC-08 & SEC-11: Fail closed on unauthenticated access or retired remote tokens.
     if (!token) {
-      return res.status(401).json({ error: "Unauthorized: Valid Bearer operator or paired device token required." });
+      return res.status(401).json({ error: "Unauthorized: Valid Bearer desktop operator token required." });
     }
 
-    // 1. Try local desktop operator token (myraa_at_... whose identity is NOT a paired remote device)
+    if (
+      token.startsWith("sora_dev_") ||
+      token.startsWith("mob_standalone_") ||
+      token.startsWith("myraa_standalone_") ||
+      token.startsWith("mob_")
+    ) {
+      return res.status(401).json({
+        error: "REMOTE_FEATURE_RETIRED: Remote device tokens are retired in desktop-only mode.",
+        errorCode: "REMOTE_FEATURE_RETIRED",
+      });
+    }
+
     if (token.startsWith("myraa_at_")) {
       const { identityAuthManager } = await import("../security/IdentityAuthManager.ts");
       const opAuth = identityAuthManager.validateAccessToken(token, ip);
-      if (opAuth.valid && opAuth.session && !opAuth.session.identityId?.startsWith("device:")) {
+      if (
+        opAuth.valid &&
+        opAuth.session &&
+        !opAuth.session.identityId?.startsWith("device:") &&
+        !opAuth.session.identityId?.startsWith("standalone:")
+      ) {
         req.operatorSession = opAuth.session;
         req.authContext = {
           identityId: opAuth.session.identityId,
@@ -3191,29 +3229,10 @@ export function createHttpApp(): express.Application {
         };
         return next();
       }
-      if (!opAuth.valid && !opAuth.error?.startsWith("SESSION_NOT_FOUND") && !opAuth.error?.startsWith("SESSION_REVOKED")) {
-        // Invalid/expired operator or device token without restarting: reject fast
-        // UNLESS it is a device claim or stateless restart recovery handled below
-        const claims = identityAuthManager.verifyStatelessAccessTokenClaims(token);
-        if (!claims.valid) {
-          return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator session token." });
-        }
-      }
+      return res.status(401).json({ error: opAuth.error || "Unauthorized: Invalid or expired operator session token." });
     }
 
-    // 2. Try paired device token
-    try {
-      const { remoteSecurityCoordinator } = await import("../security/RemoteSecurityCoordinator.ts");
-      const auth = await remoteSecurityCoordinator.authenticateRemoteCredential(token, ip, req.headers["user-agent"]);
-      if (!auth.authenticated || !auth.device) {
-        return res.status(401).json({ error: auth.error || "Unauthorized: Invalid or revoked device token." });
-      }
-      req.remoteDevice = auth.device;
-      req.securitySession = auth.session;
-      return next();
-    } catch (e: any) {
-      return res.status(500).json({ error: sanitizeError(e?.message || e) });
-    }
+    return res.status(401).json({ error: "Unauthorized: Valid desktop operator token required." });
   };
 
   // Generate a new 5-minute pairing code (admin operator, paired admin device, or atomic first-device bootstrap)
@@ -4968,14 +4987,14 @@ export function createHttpApp(): express.Application {
     }
   });
 
-  // Emergency Stop Trigger (fail-safe: open to any paired device or localhost)
+  // Emergency Stop Trigger (local desktop operator only)
   app.post("/api/remote/emergency-stop", requireLocalhostOrPairedDevice, async (req: any, res) => {
     try {
       const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
       const state = await emergencyStopCoordinator.trigger({
-        source: req.remoteDevice ? "remote_device" : "rest_api",
-        deviceId: req.remoteDevice?.id,
-        deviceName: req.remoteDevice?.name,
+        source: "rest_api",
+        deviceId: req.operatorSession?.deviceId || "desktop_local",
+        deviceName: "MYRAA Desktop Console",
         ipAddress: req.ip,
         reason: req.body?.reason,
       });
@@ -5456,6 +5475,7 @@ export function createHttpApp(): express.Application {
     micDeviceId: (v) => typeof v === "string" && v.length <= 100,
     sensitivity: (v) => typeof v === "number" && !isNaN(v) && v >= 0 && v <= 100,
     animations: (v) => typeof v === "boolean",
+    themeMode: (v) => typeof v === "string" && (v === "light" || v === "dark"),
     languagePreference: (v) =>
       typeof v === "string" &&
       [
@@ -5600,6 +5620,206 @@ export function createHttpApp(): express.Application {
       res.status(500).json({ error: sanitizeError(e?.message || e) });
     }
   });
+
+  // ── Explicit User-Approved Location Grants (Folder & File Authorization) ─
+  app.get("/api/security/location-grants", requireOperatorSessionMiddleware, async (_req: any, res) => {
+    try {
+      const grants = listLocationGrants();
+      res.json({ ok: true, grants });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  app.post("/api/security/location-grants", requireOperatorSessionMiddleware, async (req: any, res) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!req.authContext?.isLocal) {
+        return res.status(403).json({
+          ok: false,
+          code: "LOCAL_ONLY",
+          error: "Location grants can only be approved by an authorized local desktop operator.",
+        });
+      }
+      const actorId = req.authContext?.identityId || "local_operator";
+      if (!(await assertSystemNotHalted(res, actorId, "/api/security/location-grants"))) return;
+
+      const targetPath = typeof req.body?.path === "string" ? req.body.path.trim() : "";
+      const grantType =
+        req.body?.type === "file" || req.body?.type === "folder" ? req.body.type : undefined;
+      const label = typeof req.body?.label === "string" ? req.body.label.trim() : undefined;
+
+      if (!targetPath) {
+        return res.status(400).json({ ok: false, code: "EMPTY_PATH", error: "Path is required." });
+      }
+
+      const result = grantLocationAccess(targetPath, {
+        type: grantType,
+        grantedBy: actorId,
+        label,
+      });
+
+      if (!result.granted) {
+        return res.status(403).json({
+          ok: false,
+          code: result.code || "VALIDATION_FAILED",
+          error: result.reason || "Location cannot be authorized.",
+        });
+      }
+
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_CONFIRMED",
+        actor: {
+          identityId: actorId,
+          role: req.authContext?.role || "standard",
+          ipAddress: req.authContext?.ipAddress || "127.0.0.1",
+          sessionId: req.authContext?.sessionId,
+        },
+        target: { toolName: "locationGrant", resource: result.grant?.canonicalPath },
+        decision: "ALLOW",
+        reason: `Explicit ${result.grant?.type} read grant approved: ${result.grant?.canonicalPath}`,
+        riskLevel: "LOW",
+      });
+
+      res.json({
+        ok: true,
+        alreadyExisted: Boolean(result.alreadyExisted),
+        grant: result.grant,
+        grants: listLocationGrants(),
+      });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: sanitizeError(e?.message || e) });
+    }
+  });
+
+  const handleRevokeLocationGrant = async (req: any, res: any) => {
+    try {
+      if (!assertWriteRoleAllowed(req, res)) return;
+      if (!req.authContext?.isLocal) {
+        return res.status(403).json({
+          ok: false,
+          code: "LOCAL_ONLY",
+          error: "Location grants can only be revoked by an authorized local desktop operator.",
+        });
+      }
+      const actorId = req.authContext?.identityId || "local_operator";
+      if (!(await assertSystemNotHalted(res, actorId, "/api/security/location-grants/revoke"))) return;
+
+      const idOrPath =
+        (typeof req.body?.id === "string" && req.body.id.trim()) ||
+        (typeof req.body?.path === "string" && req.body.path.trim()) ||
+        (typeof req.query?.id === "string" && req.query.id.trim()) ||
+        (typeof req.query?.path === "string" && req.query.path.trim()) ||
+        "";
+      if (!idOrPath) {
+        return res.status(400).json({ ok: false, error: "Grant 'id' or 'path' is required." });
+      }
+
+      const revoked = revokeLocationAccess(idOrPath);
+      if (!revoked.revoked) {
+        return res.status(404).json({ ok: false, error: "Location grant not found." });
+      }
+
+      const { securityAuditLogger } = await import("../security/SecurityAuditLogger.ts");
+      securityAuditLogger.logEvent({
+        eventType: "TOOL_BLOCKED",
+        actor: {
+          identityId: actorId,
+          role: req.authContext?.role || "standard",
+          ipAddress: req.authContext?.ipAddress || "127.0.0.1",
+          sessionId: req.authContext?.sessionId,
+        },
+        target: { toolName: "locationGrant", resource: revoked.grant?.canonicalPath },
+        decision: "BLOCK",
+        reason: `Explicit ${revoked.grant?.type} read grant revoked: ${revoked.grant?.canonicalPath}`,
+        riskLevel: "LOW",
+      });
+
+      res.json({ ok: true, revoked: true, grant: revoked.grant, grants: listLocationGrants() });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: sanitizeError(e?.message || e) });
+    }
+  };
+
+  app.delete("/api/security/location-grants", requireOperatorSessionMiddleware, handleRevokeLocationGrant);
+  app.post("/api/security/location-grants/revoke", requireOperatorSessionMiddleware, handleRevokeLocationGrant);
+
+  // ── Guarded Desktop File / Folder Operations (Firewall + Location Grants) ─
+  const handleGuardedFileOp = async (
+    req: any,
+    res: any,
+    toolName: "openFolder" | "listFiles" | "openFile" | "readFile" | "searchFiles" | "openInVsCode",
+  ) => {
+    try {
+      const actorId = req.authContext?.identityId || "local_operator";
+      if (!(await assertSystemNotHalted(res, actorId, `/api/files/${toolName}`))) return;
+      const args = req.body && typeof req.body === "object" ? { ...req.body } : {};
+      const { toolExecutionFirewall } = await import("../security/ToolExecutionFirewall.ts");
+      const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
+
+      const secCtx = {
+        identityId: actorId,
+        role: (req.authContext?.role || "standard") as IdentityRole,
+        sessionId: req.authContext?.sessionId,
+        deviceId: req.authContext?.deviceId || "desktop_local",
+        ipAddress: req.authContext?.ipAddress || "127.0.0.1",
+        isLocal: Boolean(req.authContext?.isLocal),
+      };
+
+      const outcome = await toolExecutionFirewall.executeGuardedTool(
+        toolName,
+        args,
+        secCtx,
+        async () => {
+          const agentRes = await callDesktopAgent(toolName, args, {
+            unlockedDesktop: desktopSecurityGate.isUnlocked(),
+          });
+          if (!agentRes.ok) {
+            throw new Error(agentRes.error || `Desktop agent failed for ${toolName}.`);
+          }
+          return agentRes.result;
+        },
+      );
+
+      if (!outcome.ok) {
+        const errStr = String(outcome.error || "File operation denied.");
+        const isNotAuth = outcome.code === "LOCATION_NOT_AUTHORIZED" || /Location not yet authorized/i.test(errStr);
+        const isPermission = outcome.blocked || isNotAuth || /permission denied|protected|traversal|junction/i.test(errStr);
+        const isMissing = /does not exist/i.test(errStr);
+        return res.status(isMissing ? 404 : isPermission ? 403 : 500).json({
+          ok: false,
+          error: errStr,
+          ...(outcome.code ? { code: outcome.code } : {}),
+          ...(outcome.requiresLocationGrant || isNotAuth ? { requiresLocationGrant: true } : {}),
+          ...(outcome.targetPath ? { targetPath: outcome.targetPath } : {}),
+        });
+      }
+
+      res.json({ ok: true, result: outcome.result });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: sanitizeError(e?.message || e) });
+    }
+  };
+
+  app.post("/api/files/open-folder", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "openFolder"),
+  );
+  app.post("/api/files/list", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "listFiles"),
+  );
+  app.post("/api/files/open", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "openFile"),
+  );
+  app.post("/api/files/read", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "readFile"),
+  );
+  app.post("/api/files/search", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "searchFiles"),
+  );
+  app.post("/api/files/open-vscode", requireOperatorSessionMiddleware, (req, res) =>
+    handleGuardedFileOp(req, res, "openInVsCode"),
+  );
 
   // ── Config / API-key onboarding ────────────────────────────────────────
   app.get("/api/config", (_req, res) => {
@@ -6923,6 +7143,18 @@ export function createHttpApp(): express.Application {
       const ipAddress = req.socket?.remoteAddress || req.ip || "unknown";
       const userAgent = req.headers["user-agent"] || "unknown";
 
+      const rawDev = String(deviceId || "");
+      const rawId = String(identityId || "");
+      if (
+        rawDev.startsWith("mob_standalone_") ||
+        rawDev.startsWith("myraa_standalone_") ||
+        rawDev.startsWith("mob_") ||
+        rawId.startsWith("device:") ||
+        rawId.startsWith("standalone:")
+      ) {
+        return sendRetiredRemoteResponse(res, "/api/security/session (mobile/remote identity)");
+      }
+
       const requestedRole: IdentityRole = role || "standard";
       if (requestedRole === "admin") {
         const { desktopSecurityGate } = await import("../security/DesktopSecurityGate.ts");
@@ -6979,6 +7211,31 @@ export function createHttpApp(): express.Application {
       res.status(200).json({ success: true, ...result });
     } catch (err: any) {
       res.status(400).json({ error: sanitizeError(err?.message || "Failed to create security session.") });
+    }
+  });
+
+  // GET /api/security/session/whoami — Non-remote desktop session identity, mode & Emergency Stop state
+  app.get("/api/security/session/whoami", requireLocalhost, requireAuthenticatedClient, async (req: any, res) => {
+    try {
+      const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
+      const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
+      const mode = securityPolicyEngine.getMode();
+      res.status(200).json({
+        ok: true,
+        role: req.authContext.role,
+        identityId: req.authContext.identityId,
+        deviceId: req.authContext.deviceId,
+        session: {
+          identityId: req.authContext.identityId,
+          role: req.authContext.role,
+          sessionId: req.authContext.sessionId,
+        },
+        mode,
+        lockdownActive: mode === "LOCKDOWN",
+        emergencyStopActive: emergencyStopCoordinator.isActive(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: sanitizeError(err?.message || "Failed to inspect local session.") });
     }
   });
 
@@ -7652,22 +7909,14 @@ export function createHttpApp(): express.Application {
   const DEFAULT_DESKTOP_UX_ID = "myraa-desktop-primary";
   let lastUxPairingId = "";
 
-  async function buildUxSnapshot(mobileId = DEFAULT_MOBILE_UX_ID, desktopId = DEFAULT_DESKTOP_UX_ID) {
+  async function buildUxSnapshot(_mobileId = DEFAULT_MOBILE_UX_ID, desktopId = DEFAULT_DESKTOP_UX_ID) {
     const {
       productionUxController,
-      crossDeviceWorkflowOrchestrator,
       deviceRegistry,
     } = await import("../device/index.ts");
     const { emergencyStopCoordinator } = await import("../remote/EmergencyStopCoordinator.ts");
     const { securityPolicyEngine } = await import("../security/SecurityPolicyEngine.ts");
 
-    if (!deviceRegistry.getDevice(mobileId)) {
-      productionUxController.initMobileUxSession({
-        deviceId: mobileId,
-        deviceName: "MYRAA Android Phone",
-        online: true,
-      });
-    }
     if (!deviceRegistry.getDevice(desktopId)) {
       productionUxController.initDesktopUxSession({
         deviceId: desktopId,
@@ -7678,36 +7927,35 @@ export function createHttpApp(): express.Application {
       });
     }
 
-    const mobile = productionUxController.getMobileUxState(mobileId);
     const desktop = productionUxController.getDesktopUxState(desktopId);
-    const mobileHandoffs = crossDeviceWorkflowOrchestrator.listHandoffsForDevice(mobileId);
-    const desktopHandoffs = crossDeviceWorkflowOrchestrator.listHandoffsForDevice(desktopId);
-    const handoffMap = new Map<string, any>();
-    for (const h of [...mobileHandoffs, ...desktopHandoffs]) {
-      handoffMap.set(h.handoffId, h);
-    }
-    const handoffs = Array.from(handoffMap.values());
-    const activeWorkflows = handoffs.map((h: any) => ({
-      ...h,
-      workflowId: h.handoffId,
-      title: h.intent || h.capability || "Cross-Device Workflow",
-      state: h.progress?.status || h.state || "ACTIVE",
-      initiatingDeviceId: h.sourceDevice?.deviceId || h.sourceDeviceId,
-      currentExecutingDeviceId: h.targetDevice?.deviceId || h.targetDeviceId,
-    }));
+    const mobile = productionUxController.getMobileUxState(_mobileId);
 
     return {
       success: true,
       mobile,
       desktop,
-      handoffs,
-      activeWorkflows,
+      handoffs: [],
+      activeWorkflows: [],
       emergencyStopActive: emergencyStopCoordinator.isActive(),
       emergencyStop: { active: emergencyStopCoordinator.isActive() },
       securityMode: securityPolicyEngine.getMode(),
       totalGeminiLiveTools: desktop.toolsAndCapabilities.totalGeminiLiveTools,
     };
   }
+
+  // Retire mobile, remote-bridge, account-sync and cross-device handoff UX endpoints fail-closed
+  app.use("/api/ux", (req: any, res: any, next: any) => {
+    const subPath = req.path || "/";
+    if (
+      subPath.startsWith("/mobile/") ||
+      subPath.startsWith("/remote/") ||
+      subPath === "/handoff" ||
+      subPath === "/account/auth"
+    ) {
+      return sendRetiredRemoteResponse(res, `/api/ux${subPath}`);
+    }
+    return next();
+  });
 
   app.get("/api/ux/state", async (req, res) => {
     try {
