@@ -22,7 +22,10 @@
 - 📚 **Prompt-Based Knowledge Learning & Document Ingestion (Phase 14)**: Explicit EN/HI/Hinglish learning intent detection (`LearningSignalDetector`), volatile RAM-only temporary session rules (`SessionContextManager`), schema-validated atomic multi-candidate extraction (`PromptKnowledgeExtractor`) across 8 unified knowledge categories, safe Markdown/TXT/PDF/code document ingestion (`DocumentLearningBridge` with SSRF, path-traversal, magic-byte, DLP & injection checks), operator proposal editing with Before/After diff & conflict review (`MemoryApprovalDashboard`), strict project-isolated retrieval (`MemorySearch`), and a unified **Learn & Ingest** UI (`KnowledgeLearningPanel`).
 - 📱 **Android Companion & Cross-Device Governance**: Native Kotlin & Jetpack Compose mobile companion offering secure device pairing tied to canonical operator `ownerId`, remote notifications, direct voice interaction, HTTP `202 pending_approval` staging in `SharedMemoryAdapter` (never exposing unapproved proposals in active memory sync), and desktop cross-device operator approval with post-approval bidirectional sync.
 - 🔍 **Adaptive Context & Quality Engine**: Query understanding (`QueryUnderstandingEngine`), bounded untrusted-delimited assembly (`AdaptiveContextRetriever` with a `592`-char minimum effective security envelope), confidence/freshness scoring, duplicate/conflict classification (`MemoryDeduplicator`), and governed consolidation (`MemoryConsolidationEngine`).
-- 📋 **Autonomous Task Orchestration**: Intelligent planner that decomposes complex instructions into dependency-ordered DAG task graphs with execution verification and automated failure recovery.
+- 📋 **Autonomous Task Orchestration & Agentic Control Plane (Phase 17)**: Canonical `TaskOrchestrator` + `PlannerCoordinator` ready-wave DAG scheduler (parallel read-only waves with serialized modifying barriers), out-of-band `CheckpointManager` confirmations, `ExecutionBudgetGuard`, `RealRecoveryExecutor`, `CompletionVerifier`, `ExplainabilityService` separating runtime facts from LLM proposals, and `AgenticControlPlane` UI.
+- 🔬 **Governed Research Intelligence (Phase 15)**: Natural-language `WEB_RESEARCH` intent routing (`IntentResolver`), configurable depth/scope/official-domain filtering (`ResearchQueryPlanner`, `MultiSourceSearchEngine`, `SourceFetcher`), SHA-256 `contentHash` & authorship/update provenance, durable atomic session persistence (`research_sessions.json`), epistemic cross-source verification (`EpistemicVerifier`), and governed `research_knowledge` proposals via `GoverningMemoryGate` with `ResearchWorkspace` UI.
+- 💻 **Unified Coding Workspace & Repository Intelligence (Phase 16)**: Read-only TypeScript/JavaScript/Python AST & dependency graph indexing (`ProjectAstIndexer`, `ProjectManager`), unified-diff patch engine with cryptographic single-use `ChangeSetManager` approval & atomic rollback snapshots, real engineering verification (`EngineeringRunner`: `tsc`, `vitest`, `jest`, `pytest`, `eslint`, `ruff`, `build`), bounded self-correction, and 4-tab `AgentWorkspace` UI.
+- 📂 **Persistent Location Grants, Playwright Browser & Voice Transcript UX**: HMAC-signed persistent `location_grants.json` with read/write separation and Settings UI management, Playwright Chromium automation with RFC 6052 NAT64 SSRF checks and non-lockdown failure classification, and `VoiceTranscriptBar` sanitized async **Copy Transcript** / **Copy Exchange** controls.
 - 🛡️ **Defense-in-Depth Security Pipeline**: Multi-tier fail-closed security pipeline enforcing role-based access control (RBAC), step-up authentication for sensitive memory categories (`identity`, `credentials`, `behavior`, `command_pattern`), Electron IPC gating (`IpcSecurityGate.cjs`), LLM/tool rate limiting (`LlmToolRateLimiter`), SSRF egress filters, prompt-injection fencing, and outbound data loss prevention (DLP).
 
 ---
@@ -41,13 +44,13 @@
 │                        CORE BACKEND (Node.js)                          │
 │                                                                        │
 │  ┌───────────────────────┐  ┌───────────────────────────────────────┐  │
-│  │ Conversation & Voice  │  │        Task Orchestrator & DAG        │  │
-│  │ Gemini Live (129 Tools│  │    PlannerCoordinator & Verifier     │  │
+│  │ Conversation & Voice  │  │  TaskOrchestrator & PlannerCoordinator│  │
+│  │ Gemini Live (129 Tools│  │  Ready-Wave DAG, Checkpoints & Budget │  │
 │  └───────────┬───────────┘  └───────────────────┬───────────────────┘  │
 │              │                                  │                      │
 │              ▼                                  ▼                      │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
-│  │                     THE 6-STAGE SECURITY PIPELINE                │  │
+│  │     ToolOrchestrator & THE 6-STAGE SECURITY PIPELINE             │  │
 │  │                                                                  │  │
 │  │   [1] SecurityPolicyEngine    ──▶ Checks system mode & lockout  │  │
 │  │   [2] SecurityRiskEngine      ──▶ Computes tool risk level      │  │
@@ -57,18 +60,18 @@
 │  │   [6] SecurityAuditLogger     ──▶ Tamper-evident append logging │  │
 │  └───────────────────────────────────┬──────────────────────────────┘  │
 │                                      │                                 │
-│             ┌────────────────────────┴───────────────────────┐         │
-│             ▼                                                ▼         │
-│  ┌───────────────────────┐                      ┌───────────────────┐  │
-│  │ GoverningMemoryGate   │                      │DesktopSecurityGate│  │
-│  │ (Proposal / Proof)    │                      │(SSRF / Path Guard)│  │
-│  └──────────┬────────────┘                      └─────────┬─────────┘  │
-└─────────────┼─────────────────────────────────────────────┼────────────┘
-              │                                             │ HTTP (Local)
-              ▼                                             ▼
+│     ┌────────────────────────────────┼──────────────────────────┐      │
+│     ▼                                ▼                          ▼      │
+│  ┌───────────────────────┐  ┌─────────────────┐  ┌───────────────────┐ │
+│  │ GoverningMemoryGate   │  │Coding & Research│  │DesktopSecurityGate│ │
+│  │ (Proposal / Proof)    │  │AST · Patch · Web│  │(Grants / SSRF)    │ │
+│  └──────────┬────────────┘  └─────────────────┘  └─────────┬─────────┘ │
+└─────────────┼──────────────────────────────────────────────┼───────────┘
+              │                                              │ HTTP (Local)
+              ▼                                              ▼
 ┌────────────────────────────────────┐        ┌──────────────────────────┐
 │  Governed Memory & Knowledge Graph │        │  Python Desktop Agent    │
-│  memories.json · memory_vectors    │        │  (FastAPI on Port 8765)  │
+│  memories.json · memory_vectors    │        │  (FastAPI+Playwright8765)│
 │  lifecycle_history · KG sidecar    │        └──────────────────────────┘
 └────────────────────────────────────┘
 ```
@@ -97,10 +100,11 @@
    npm install
    ```
 
-3. **Install Python Desktop Agent dependencies**:
+3. **Install Python Desktop Agent & Playwright Browser dependencies**:
    ```bash
-   pip install -r desktop_agent/requirements.txt
+   npm run setup:browser
    ```
+   *(Or manually: `pip install -r desktop_agent/requirements.txt && python -m playwright install chromium`.)*
 
 4. **Environment Setup**:
    Copy the example environment configuration:
@@ -180,26 +184,32 @@ MYRAA/
 ├── backend/            # Express + WebSocket core backend, Gemini Live AI session, security pipeline
 │   ├── ai/             # Gemini session factory & 129 unique tool declarations
 │   ├── brain/          # Intent detection (EN/HI/Hinglish), PromptKnowledgeExtractor & CognitiveLearningCoordinator
+│   ├── coding/         # AutonomousCodingEngineer, ChangeSetManager, UnifiedDiffEngine & EngineeringRunner
 │   ├── companion/      # GoverningMemoryGate, ApprovalQueueStore, volatile SessionContextManager & AdaptiveContextRetriever
 │   ├── conversation/   # Duplex audio & turn-based conversation manager
 │   ├── device/         # Cross-device account sync & pairing state management
 │   ├── diagnostics/    # RuntimeObservability, metrics, and health checks
-│   ├── explainability/ # Execution verification, retrieval rationale & decision traces
+│   ├── explainability/ # Execution verification, runtime-fact vs LLM-proposal separation & decision traces
+│   ├── gateway/        # HTTP/REST control plane, auth, RBAC & security route enforcement
 │   ├── knowledge/      # Knowledge Graph coordinator, stores, DocumentLearningBridge & EmbeddingEngine
 │   ├── memory/         # ApprovedMemoryPersistenceAdapter, MemoryStore, MemoryVersioning, dedup, freshness, consolidation & vector index
-│   ├── planner/        # Multi-step DAG task orchestrator & verifier
+│   ├── orchestrator/   # IntentResolver & CapabilityRegistry
+│   ├── planner/        # Canonical TaskOrchestrator, GoalParser, TaskPlanner, PlannerCoordinator, CheckpointManager & ExecutionBudgetGuard
+│   ├── projects/       # ProjectManager, ProjectDetector, ProjectContinuityResolver & ProjectAstIndexer
+│   ├── recovery/       # FailureClassifier, RealRecoveryExecutor & RecoveryVerifier
 │   ├── reminders/      # Scheduled reminder & cron delivery engine
-│   ├── research/       # Autonomous web research & epistemic verification
-│   └── security/       # 6-stage security pipeline, RBAC, DLP, containment, rate limits & audit logging
+│   ├── research/       # Autonomous web research, epistemic verification, session store & ResearchMemoryBridge
+│   ├── security/       # 6-stage security pipeline, PermissionManager (location_grants.json), RBAC, DLP, containment & audit logging
+│   └── tools/          # ToolOrchestrator (sole execution & security boundary)
 ├── frontend/           # React 19 + Vite Aurora UI interface
-│   ├── components/     # UI components (SidebarPanels, LiveContextPanel, AvatarRenderer, MemoryDashboard, KnowledgeLearningPanel, MemoryApprovalDashboard)
-│   └── lib/            # Avatar state & context app resolvers, secure token store, Web Audio, settings store
-├── desktop_agent/      # Python FastAPI local OS automation agent (Port 8765)
+│   ├── components/     # UI panels (SidebarPanels, LiveContextPanel, AgentWorkspace, AgenticControlPlane, ResearchWorkspace, ProjectsDashboard, MemoryDashboard, KnowledgeLearningPanel, MemoryApprovalDashboard, VoiceTranscriptBar)
+│   └── lib/            # Avatar state & context app resolvers, controlPlaneClient, transcriptClipboard, Web Audio, settings store
+├── desktop_agent/      # Python FastAPI local OS & Playwright browser automation agent (Port 8765)
 ├── android/            # Native Android Companion app (Kotlin, Jetpack Compose, Sync Queue)
 ├── electron/           # Electron desktop wrapper, IpcSecurityGate & packaging scripts
 ├── platform/           # Hardware capability abstraction layer
 ├── config/             # Configuration templates (env, build, testing)
-├── docs/               # Architecture designs & Phase 12/13/14 verification/acceptance reports (`docs/reports/`)
+├── docs/               # Architecture designs, manual acceptance guides (`docs/manual_acceptance/`) & Phase 12–17 / runtime reports (`docs/reports/`)
 ├── tests/              # Automated Vitest (unit/integration/e2e), pytest & organized security suites (`tests/fix/`)
 ├── assets/             # Branding icons, MP4 avatar animations (idle/thinking/speaking), fallback PNGs
 └── public/             # Static web assets, avatar videos, VRM models, and audio worklet processors
@@ -209,15 +219,15 @@ MYRAA/
 
 ## 🧪 Verification & Benchmarking
 
-All local verification gates and cross-surface acceptance checks are verified up through Phase 14 & Repository Stabilization (see [`docs/reports/final_repository_acceptance.md`](docs/reports/final_repository_acceptance.md)):
+All local verification gates and cross-surface acceptance checks are documented through Phases 14–17 and Desktop Runtime Remediation:
 
-- **TypeScript (`npm run lint`) & Build (`npm run build`)**: `tsc --noEmit` exits `0` (`0` errors), Vite + esbuild bundle compiles cleanly (`dist/server.cjs`), and `129` unique `LIVE_TOOLS` declarations remain preserved.
-- **Complete Repository Vitest Regression (`npm test` / sequential offline isolation)**: **`160/160` test files (`3,364/3,364` tests)** pass with `0` failures and `0` unexpected live Gemini calls (isolated via [`tests/setup/vitest_offline_embeddings.ts`](tests/setup/vitest_offline_embeddings.ts)).
-- **Separate Live External Suite (`npm run test:external` / `vitest.external.config.ts`)**: Live Gemini WebSocket audio (`live_duplex_gemini_audio.test.ts` `1/1`), Gemini-to-Chromium chain (`live_gemini_to_browser_chain.test.ts` `1/1`), and Render production checks (`live_render_production.external.test.ts` `2/2`) pass; `live_gemini_embeddings.external.test.ts` runs against live `gemini-embedding-001` (subject to API free-tier quota).
-- **Live Gemini API Extraction & Browser E2E**: Verified live `gemini-3.5-flash-lite` structured prompt (`2/2`) and Markdown document (`2/2`) extraction with `0` schema errors ([`phase14_final_defect_remediation.md`](docs/reports/phase14/phase14_final_defect_remediation.md)), headless Chromium `148.0.7778.96` Scenarios 0–7 with `0` JS `pageerror`s ([`phase14_7_full_integration_browser_acceptance.md`](docs/reports/phase14/phase14_7_full_integration_browser_acceptance.md)), and offline 64-memory benchmark (`MRR = 1.0`, `nDCG@5 = 1.0`, `0` cross-scope leaks).
-- **Python Desktop Agent Security (`pytest`)**: `python -m pytest tests/test_desktop_agent_app_resolution.py tests/fix/test_fix01_desktop_security.py tests/fix/test_fix04_filesystem_security.py tests/fix/test_fix13_desktop_diagnostics.py tests/python/test_desktop_agent_app_resolution.py -v` (**`26/26` passed**).
-- **Android Companion Suite & Emulator Sync (`MyraaVoiceDevice(AVD) - 14`)**: `:app:testDebugUnitTest` (**`25/25` passed**) + `:app:connectedDebugAndroidTest` (**`6/6` passed**), plus live `adb reverse` cross-device approval and post-approval memory sync verification.
-- Detailed Phase 12–14 audit, implementation, and acceptance reports are documented in [`docs/reports/phase12/`](docs/reports/phase12/), [`docs/reports/phase13/`](docs/reports/phase13/), and [`docs/reports/phase14/`](docs/reports/phase14/).
+- **TypeScript (`npm run lint`) & Production Build (`npm run build`)**: `tsc --noEmit` exits `0` (`0` errors), Vite + esbuild bundle compiles cleanly (`dist/server.cjs`, `17.5mb` with `typescript` in production `dependencies`), production `/health` startup verified under `NODE_ENV=production`, and `129` unique `LIVE_TOOLS` declarations remain preserved.
+- **Phase 14 Baseline & External Suite**: `160/160` Phase 14 offline Vitest files (`3,364/3,364` tests), `26/26` Python desktop security tests, `25/25` Android JVM unit tests + `6/6` Android instrumentation tests, and `npm run test:external` live Gemini/Render checks documented in [`docs/reports/final_repository_acceptance.md`](docs/reports/final_repository_acceptance.md).
+- **Phase 15 (Governed Research Intelligence)**: `28` research/security/browser/memory Vitest suites (`539/539` tests), `15/15` Python security & Playwright Chromium E2E tests, live outbound doc-fetch smoke checks, and `28/28` Android JVM unit tests passed ([`phase15_final_gap_closure_acceptance.md`](docs/reports/phase15/phase15_final_gap_closure_acceptance.md)).
+- **Phase 16 (Unified Coding Workspace)**: `51/51` Playwright + Python security/coding tests and `164/171` Vitest files (`3,448/3,457` tests, with all Phase 16, coding, KG, memory, planner & project suites passing and `7` pre-existing legacy assertion mismatches classified separately in [`phase16_7_coding_workspace_final_acceptance.md`](docs/reports/phase16/phase16_7_coding_workspace_final_acceptance.md)).
+- **Phase 17 (Agentic Intelligence Architecture)**: `32` targeted Phase 17 / core Vitest suites (`640/640` tests), `32/32` Python security & subprocess-cancellation tests, and live headless Chromium Control Plane UI acceptance passed ([`phase17_11_final_acceptance.md`](docs/reports/phase17/phase17_11_final_acceptance.md)).
+- **Desktop Runtime Fixes (Location Grants, Playwright, Voice Transcript Copy)**: `10` focused Vitest suites (`161/161` tests), `63/63` `tests/python` + `tests/fix` pytest tests (including live Chromium/FastAPI runs), and a 2-session Electron desktop acceptance run passed ([`03_file_browser_transcript_fixes.md`](docs/reports/desktop_runtime/03_file_browser_transcript_fixes.md)).
+- Detailed audit, implementation, and acceptance reports are documented in [`docs/reports/`](docs/reports/) (`phase12/`–`phase17/`, `desktop_runtime/`, `production_audit/`) and [`docs/manual_acceptance/`](docs/manual_acceptance/).
 
 ---
 
@@ -227,10 +237,12 @@ All local verification gates and cross-surface acceptance checks are verified up
 | :--- | :--- |
 | `npm run dev` | Starts the backend server and Vite frontend in development mode |
 | `npm run build` | Builds production frontend assets and bundles the backend server |
-| `npm test` | Runs the stabilized sequential offline Vitest suite (`160` files) |
-| `npm run test:external` | Runs the separate live external Gemini & production Vitest suite |
+| `npm test` | Runs the sequential offline Vitest suite (`vitest run --fileParallelism=false`) |
+| `npm run test:external` | Runs the separate live external Gemini & Render production Vitest suite |
 | `npm run lint` | Runs TypeScript static type checking (`tsc --noEmit`) |
+| `npm run setup:browser` | Installs Python Desktop Agent dependencies and Playwright Chromium |
 | `npm run dist` | Packages the Electron Windows desktop application installer |
+| `npm run verify:windows` | Audits packaged Windows Electron release artifacts |
 
 ---
 

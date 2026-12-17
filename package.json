@@ -41,6 +41,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "three": "^0.186.0",
+    "typescript": "~5.8.2",
     "ws": "^8.21.0"
   },
   "devDependencies": {
@@ -53,7 +54,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
-    "typescript": "~5.8.2",
     "vite": "^6.2.3",
     "vitest": "^5.0.1"
   },
