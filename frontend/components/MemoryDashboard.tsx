@@ -672,21 +672,21 @@ export function MemoryDashboard({
             {/* 1. PREMIUM HEADER */}
             <div className="px-5 py-4 border-b border-[#38bdf8]/20 dark:border-[#202938] flex items-center justify-between shrink-0 bg-white/40 dark:bg-[#0B0F17]/40 backdrop-blur-md">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-sky-400/20 via-sky-300/30 to-blue-500/20 border border-sky-400/40 flex items-center justify-center shadow-[0_0_15px_rgba(14,165,233,0.2)]">
-                  <Brain size={20} className="text-sky-600 dark:text-sky-400 animate-pulse" />
+                <div className="w-10 h-10 rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] flex items-center justify-center text-[var(--myraa-accent)]">
+                  <Brain size={18} strokeWidth={1.5} />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <h3 className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-white uppercase">
-                      MYRAA MEMORY GRAPH
+                    <h3 className="font-display font-medium text-sm text-[var(--myraa-text-primary)]">
+                      MYRAA memory graph
                     </h3>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-400/30 font-semibold flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                      <span>{safeMemories.length} RECORDS</span>
+                    <span className="text-xs font-mono text-[var(--myraa-positive)] font-medium flex items-center gap-1.5 tabular-nums">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                      <span>{safeMemories.length} records</span>
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-0.5">
-                    Episodic &amp; Semantic Long-Term Knowledge
+                  <p className="text-xs text-[var(--myraa-text-muted)] mt-0.5">
+                    Episodic and semantic long-term knowledge
                   </p>
                 </div>
               </div>
@@ -856,21 +856,21 @@ export function MemoryDashboard({
                     setActiveHorizon("all");
                     setActiveCategory("all");
                   }}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer relative overflow-hidden ${
+                  className={`p-3 rounded-xl border text-left transition-colors duration-150 cursor-pointer relative overflow-hidden ${
                     activeHorizon === "all" && activeCategory === "all"
-                      ? "neural-glass-elevated border-sky-500 shadow-[0_0_15px_rgba(14,165,233,0.18)]"
-                      : "neural-glass-subtle hover:border-sky-300/40"
+                      ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)]"
+                      : "myraa-surface-subtle hover:border-[var(--myraa-border-hover)]"
                   }`}
                   data-testid="memory-metric-total"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 font-semibold">
+                  <div className="flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
                     <span>Total</span>
-                    <Database size={13} className="text-sky-600 dark:text-sky-500" />
+                    <Database size={14} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                   </div>
-                  <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+                  <div className="text-xl font-medium font-mono tabular-nums text-[var(--myraa-text-primary)] mt-1">
                     {horizonCounts.total}
                   </div>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-sans block mt-0.5 font-medium">All Knowledge</span>
+                  <span className="text-xs text-[var(--myraa-text-muted)] block mt-0.5">All knowledge</span>
                 </button>
 
                 {/* Long-Term Core */}
@@ -880,21 +880,21 @@ export function MemoryDashboard({
                     setActiveHorizon("long_term");
                     setActiveCategory("all");
                   }}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer relative overflow-hidden ${
+                  className={`p-3 rounded-xl border text-left transition-colors duration-150 cursor-pointer relative overflow-hidden ${
                     activeHorizon === "long_term"
-                      ? "neural-glass-elevated border-amber-500 shadow-[0_0_15px_rgba(245,158,11,0.18)]"
-                      : "neural-glass-subtle hover:border-amber-300/40"
+                      ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)]"
+                      : "myraa-surface-subtle hover:border-[var(--myraa-border-hover)]"
                   }`}
                   data-testid="memory-metric-longterm"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 font-semibold">
-                    <span>Long-Term</span>
-                    <Target size={13} className="text-amber-600 dark:text-amber-500" />
+                  <div className="flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
+                    <span>Long-term</span>
+                    <Target size={14} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                   </div>
-                  <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+                  <div className="text-xl font-medium font-mono tabular-nums text-[var(--myraa-text-primary)] mt-1">
                     {horizonCounts.longTerm}
                   </div>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-sans block mt-0.5 font-medium">Core Identity</span>
+                  <span className="text-xs text-[var(--myraa-text-muted)] block mt-0.5">Core identity</span>
                 </button>
 
                 {/* User Preferences */}
@@ -904,21 +904,21 @@ export function MemoryDashboard({
                     setActiveHorizon("preferences");
                     setActiveCategory("all");
                   }}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer relative overflow-hidden ${
+                  className={`p-3 rounded-xl border text-left transition-colors duration-150 cursor-pointer relative overflow-hidden ${
                     activeHorizon === "preferences"
-                      ? "neural-glass-elevated border-pink-500 shadow-[0_0_15px_rgba(236,72,153,0.18)]"
-                      : "neural-glass-subtle hover:border-pink-300/40"
+                      ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)]"
+                      : "myraa-surface-subtle hover:border-[var(--myraa-border-hover)]"
                   }`}
                   data-testid="memory-metric-preferences"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 font-semibold">
+                  <div className="flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
                     <span>Preferences</span>
-                    <Heart size={13} className="text-pink-600 dark:text-pink-500" />
+                    <Heart size={14} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                   </div>
-                  <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+                  <div className="text-xl font-medium font-mono tabular-nums text-[var(--myraa-text-primary)] mt-1">
                     {horizonCounts.preferences}
                   </div>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-sans block mt-0.5 font-medium">Adaptive Habits</span>
+                  <span className="text-xs text-[var(--myraa-text-muted)] block mt-0.5">Adaptive habits</span>
                 </button>
 
                 {/* Short-Term / Working Context */}
@@ -928,21 +928,21 @@ export function MemoryDashboard({
                     setActiveHorizon("short_term");
                     setActiveCategory("all");
                   }}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer relative overflow-hidden ${
+                  className={`p-3 rounded-xl border text-left transition-colors duration-150 cursor-pointer relative overflow-hidden ${
                     activeHorizon === "short_term"
-                      ? "neural-glass-elevated border-teal-500 shadow-[0_0_15px_rgba(20,184,166,0.18)]"
-                      : "neural-glass-subtle hover:border-teal-300/40"
+                      ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)]"
+                      : "myraa-surface-subtle hover:border-[var(--myraa-border-hover)]"
                   }`}
                   data-testid="memory-metric-shortterm"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400 font-semibold">
+                  <div className="flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
                     <span>Working</span>
-                    <Clock size={13} className="text-teal-600 dark:text-teal-500" />
+                    <Clock size={14} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                   </div>
-                  <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+                  <div className="text-xl font-medium font-mono tabular-nums text-[var(--myraa-text-primary)] mt-1">
                     {horizonCounts.shortTerm}
                   </div>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-sans block mt-0.5 font-medium">Projects &amp; Tasks</span>
+                  <span className="text-xs text-[var(--myraa-text-muted)] block mt-0.5">Projects &amp; tasks</span>
                 </button>
               </div>
             </div>
@@ -1083,10 +1083,10 @@ export function MemoryDashboard({
                       <button
                         type="submit"
                         disabled={submitting || !newText.trim()}
-                        className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white font-mono font-bold text-xs uppercase tracking-wider transition disabled:opacity-50 cursor-pointer shadow-md shadow-sky-500/20"
+                        className="h-8 px-4 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 font-medium text-xs transition-opacity duration-150 disabled:opacity-50 cursor-pointer"
                         data-testid="commit-memory-btn"
                       >
-                        {submitting ? "Submitting..." : "Propose Memory"}
+                        {submitting ? "Submitting" : "Propose memory"}
                       </button>
                     </div>
                   </form>
@@ -1586,14 +1586,14 @@ export function MemoryDashboard({
             )}
 
             {/* 6. STATUS FOOTER */}
-            <div className="px-5 py-3 border-t border-[#38bdf8]/20 dark:border-[#202938] bg-white/40 dark:bg-[#0B0F17]/40 backdrop-blur-md flex items-center justify-between text-[10px] font-mono text-slate-600 dark:text-slate-400 tracking-wider">
+            <div className="px-5 py-3 border-t border-[var(--myraa-border-subtle)] bg-[var(--myraa-surface)] flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
               <span className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="font-semibold text-slate-800 dark:text-slate-300">
-                  EPISODIC &amp; SEMANTIC GRAPH SYNCD
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                <span className="font-medium text-[var(--myraa-text-secondary)]">
+                  Episodic and semantic graph synced
                 </span>
               </span>
-              <span className="text-slate-500 dark:text-slate-400 font-medium">AES-256-GCM ENCRYPTED MEMORY STORE</span>
+              <span className="font-mono text-[11px] tracking-tight">AES-256-GCM ENCRYPTED MEMORY STORE</span>
             </div>
           </motion.div>
         </motion.div>

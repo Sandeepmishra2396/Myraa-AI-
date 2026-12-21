@@ -5,12 +5,10 @@ import {
   Cloud,
   CloudOff,
   Shield,
-  Sparkles,
+  Radio,
   RefreshCw,
   AlertTriangle,
-  CheckCircle2,
   X,
-  ExternalLink,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -21,6 +19,8 @@ import {
   getCloudBackendUrl,
   RuntimeSystemStatus,
 } from "../../../platform/runtimeMode";
+
+const EASE = [0.22, 1, 0.36, 1] as const;
 
 export const RuntimeStatusIndicator: React.FC = () => {
   const [showModal, setShowModal] = useState<boolean>(false);
@@ -59,13 +59,11 @@ export const RuntimeStatusIndicator: React.FC = () => {
         }
       }
 
-      // Web/Cloud fallback polling
       const isDesk = isDesktopLocal();
       let agentOnline = false;
       let toolCount = 0;
       let agentVer = "";
 
-      // Probe agent if on desktop
       if (isDesk) {
         try {
           const agentRes = await fetch("http://127.0.0.1:8765/health", { cache: "no-store" });
@@ -80,7 +78,6 @@ export const RuntimeStatusIndicator: React.FC = () => {
         }
       }
 
-      // Probe local or cloud backend /health
       let backendOk = false;
       try {
         const healthRes = await fetch("/health", { cache: "no-store" });
@@ -89,7 +86,6 @@ export const RuntimeStatusIndicator: React.FC = () => {
         backendOk = false;
       }
 
-      // Probe cloud internet connectivity
       let cloudConnected = navigator.onLine;
       if (isDesk || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
         cloudConnected = backendOk || navigator.onLine;
@@ -156,53 +152,47 @@ export const RuntimeStatusIndicator: React.FC = () => {
 
   return (
     <>
-      {/* Top Header Status Pill */}
+      {/* Top Header Status Control */}
       <button
         data-testid="runtime-status-pill"
         onClick={() => setShowModal(true)}
-        className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl text-[10px] sm:text-[11px] font-mono tracking-wider border transition-all cursor-pointer select-none whitespace-nowrap shrink-0 ${
+        className={`h-8 px-2.5 rounded-lg text-xs border transition-colors duration-150 cursor-pointer select-none whitespace-nowrap shrink-0 flex items-center gap-2 ${
           isAgentWarning
-            ? "bg-rose-50 border-rose-300 text-rose-700 hover:border-rose-400 dark:bg-rose-950/40 dark:border-rose-500/40 dark:text-rose-300 dark:hover:border-rose-400"
+            ? "bg-[var(--myraa-surface)] border-[var(--myraa-negative)]/40 text-[var(--myraa-negative)]"
             : isCloudOffline
-            ? "bg-amber-50 border-amber-300 text-amber-700 hover:border-amber-400 dark:bg-amber-950/40 dark:border-amber-500/40 dark:text-amber-300 dark:hover:border-amber-400"
-            : "bg-white/90 border-slate-200 text-slate-800 hover:border-sky-400 hover:text-slate-950 shadow-sm dark:bg-slate-900/60 dark:border-slate-700/50 dark:text-slate-300 dark:hover:border-cyan-500/50 dark:hover:text-white"
+            ? "bg-[var(--myraa-surface)] border-[var(--myraa-warning)]/40 text-[var(--myraa-warning)]"
+            : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
         }`}
-        title="View MYRAA Runtime & Diagnostics HUD"
+        title="View MYRAA Runtime Diagnostics"
       >
         <span className="flex items-center gap-1.5 whitespace-nowrap">
           <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
               isAgentWarning
-                ? "bg-rose-500 dark:bg-rose-400 animate-pulse"
+                ? "bg-[var(--myraa-negative)]"
                 : isCloudOffline
-                ? "bg-amber-500 dark:bg-amber-400"
-                : "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
+                ? "bg-[var(--myraa-warning)]"
+                : "bg-[var(--myraa-positive)]"
             }`}
           />
-          <span className="hidden sm:inline font-semibold text-slate-800 dark:text-white/90">
-            {isLocal ? "MYRAA Desktop" : "MYRAA Cloud"}
+          <span className="hidden sm:inline font-medium text-[var(--myraa-text-primary)]">
+            {isLocal ? "Desktop" : "Cloud"}
           </span>
-          <span className="hidden sm:inline text-slate-400 dark:text-white/40">●</span>
-          <span
-            className={
-              isLocal
-                ? "text-emerald-600 dark:text-emerald-400 font-bold"
-                : "text-sky-600 dark:text-cyan-400 font-bold"
-            }
-          >
-            {isLocal ? "LOCAL" : "CLOUD"}
+          <span className="hidden sm:inline text-[var(--myraa-text-muted)]">·</span>
+          <span className="font-mono text-[var(--myraa-text-muted)]">
+            {isLocal ? "Local" : "Web"}
           </span>
         </span>
 
         {isAgentWarning && (
-          <span className="text-[10px] px-1.5 py-0.2 bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300 rounded font-sans">
-            AGENT OFFLINE
+          <span className="text-xs font-mono text-[var(--myraa-negative)]">
+            Agent offline
           </span>
         )}
 
         {isCloudOffline && !isAgentWarning && (
-          <span className="text-[10px] px-1.5 py-0.2 bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300 rounded font-sans">
-            OFFLINE
+          <span className="text-xs font-mono text-[var(--myraa-warning)]">
+            Offline
           </span>
         )}
       </button>
@@ -214,89 +204,92 @@ export const RuntimeStatusIndicator: React.FC = () => {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 dark:bg-black/75 backdrop-blur-md"
+            transition={{ duration: 0.18, ease: EASE }}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs"
             onClick={() => setShowModal(false)}
           >
             <motion.div
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.22, ease: EASE }}
               onClick={(e) => e.stopPropagation()}
-              className="relative w-full max-w-lg bg-white/95 border-slate-200 dark:bg-[#0c0d14] dark:border-slate-700/70 rounded-2xl p-6 shadow-2xl text-slate-900 dark:text-white select-none"
+              className="relative w-full max-w-lg myraa-surface-elevated rounded-2xl p-6 text-[var(--myraa-text-primary)] select-none"
             >
               {/* Header */}
-              <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center justify-between pb-4 border-b border-[var(--myraa-border-subtle)]">
                 <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-sky-50 border border-sky-200 text-sky-600 dark:bg-cyan-950/60 dark:border-cyan-500/40 flex items-center justify-center dark:text-cyan-400">
-                    <Server size={18} />
+                  <div className="w-9 h-9 rounded-lg bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] flex items-center justify-center text-[var(--myraa-accent)]">
+                    <Server size={18} strokeWidth={1.5} />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold tracking-wide text-slate-900 dark:text-white">
-                      MYRAA Runtime Diagnostics
+                    <h3 className="text-sm font-semibold text-[var(--myraa-text-primary)]">
+                      MYRAA runtime diagnostics
                     </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      Phase 13A-WIN.6 • Hybrid Cloud/Local Shell
+                    <p className="text-xs text-[var(--myraa-text-muted)] font-mono">
+                      Local desktop and cloud subsystem status
                     </p>
                   </div>
                 </div>
                 <button
                   onClick={() => setShowModal(false)}
-                  className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 dark:hover:bg-white/10 dark:text-slate-400 dark:hover:text-white transition"
+                  className="p-1.5 rounded-lg text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer"
+                  aria-label="Close diagnostics"
                 >
-                  <X size={18} />
+                  <X size={16} strokeWidth={1.5} />
                 </button>
               </div>
 
-              {/* Runtime Mode Banner */}
-              <div className="mt-4 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              {/* Runtime Mode Summary */}
+              <div className="mt-4 p-3.5 rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border-subtle)] flex items-center justify-between gap-4">
                 <div>
-                  <div className="text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 font-mono">
-                    Active Runtime Mode
+                  <div className="text-xs text-[var(--myraa-text-muted)]">
+                    Active runtime mode
                   </div>
-                  <div className="text-sm font-bold text-sky-600 dark:text-cyan-400 font-mono mt-0.5">
+                  <div className="text-sm font-mono font-medium text-[var(--myraa-accent)] mt-0.5">
                     {status.runtimeMode}
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className="text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 font-mono">
+                  <div className="text-xs text-[var(--myraa-text-muted)]">
                     Environment
                   </div>
-                  <div className="text-xs font-semibold text-slate-800 dark:text-white/90 font-mono mt-0.5">
-                    {isLocal ? "Windows Desktop (Installed/Portable)" : "Browser Cloud Web"}
+                  <div className="text-xs font-medium text-[var(--myraa-text-primary)] mt-0.5">
+                    {isLocal ? "Windows Desktop" : "Browser Web"}
                   </div>
                 </div>
               </div>
 
               {/* Subsystems Matrix */}
-              <div className="mt-4 space-y-2.5 font-mono text-xs">
+              <div className="mt-4 space-y-2 text-xs">
                 {/* 1. Backend */}
-                <div className="flex items-center justify-between p-3 rounded-lg bg-slate-50/80 dark:bg-black/40 border border-slate-200/80 dark:border-slate-800/80">
-                  <div className="flex items-center gap-2.5">
-                    <Server size={15} className="text-slate-500 dark:text-slate-400" />
-                    <div>
-                      <span className="text-slate-800 dark:text-slate-300 font-medium">Backend Gateway</span>
-                      <div className="text-[10px] text-slate-500">
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--myraa-surface-raised)]/60 border border-[var(--myraa-border-subtle)]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Server size={16} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">Backend gateway</div>
+                      <div className="text-xs font-mono text-[var(--myraa-text-muted)] truncate">
                         {status.backendUrl || "http://127.0.0.1:3000"}
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 font-bold">
+                  <div className="flex items-center gap-1.5 font-mono font-medium shrink-0">
                     <span
-                      className={`w-2 h-2 rounded-full ${
+                      className={`w-1.5 h-1.5 rounded-full ${
                         status.backend === "LOCAL"
-                          ? "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
+                          ? "bg-[var(--myraa-positive)]"
                           : status.backend === "CLOUD"
-                          ? "bg-sky-500 dark:bg-cyan-400"
-                          : "bg-rose-500"
+                          ? "bg-[var(--myraa-accent)]"
+                          : "bg-[var(--myraa-negative)]"
                       }`}
                     />
                     <span
                       className={
                         status.backend === "LOCAL"
-                          ? "text-emerald-600 dark:text-emerald-400"
+                          ? "text-[var(--myraa-positive)]"
                           : status.backend === "CLOUD"
-                          ? "text-sky-600 dark:text-cyan-400"
-                          : "text-rose-600 dark:text-rose-400"
+                          ? "text-[var(--myraa-accent)]"
+                          : "text-[var(--myraa-negative)]"
                       }
                     >
                       {status.backend}
@@ -305,69 +298,69 @@ export const RuntimeStatusIndicator: React.FC = () => {
                 </div>
 
                 {/* 2. Desktop Agent */}
-                <div className="flex items-center justify-between p-3 rounded-lg bg-slate-50/80 dark:bg-black/40 border border-slate-200/80 dark:border-slate-800/80">
-                  <div className="flex items-center gap-2.5">
-                    <Cpu size={15} className="text-slate-500 dark:text-slate-400" />
-                    <div>
-                      <span className="text-slate-800 dark:text-slate-300 font-medium">Desktop Agent</span>
-                      <div className="text-[10px] text-slate-500">
-                        {isLocal ? "127.0.0.1:8765 (Bundled Python OS Agent)" : "Remote / Not Applicable"}
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--myraa-surface-raised)]/60 border border-[var(--myraa-border-subtle)]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Cpu size={16} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">Desktop agent</div>
+                      <div className="text-xs font-mono text-[var(--myraa-text-muted)] truncate">
+                        {isLocal ? "127.0.0.1:8765" : "Not applicable on web"}
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 font-bold">
+                  <div className="flex items-center gap-1.5 font-mono font-medium tabular-nums shrink-0">
                     <span
-                      className={`w-2 h-2 rounded-full ${
+                      className={`w-1.5 h-1.5 rounded-full ${
                         status.desktopAgent === "ONLINE"
-                          ? "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
+                          ? "bg-[var(--myraa-positive)]"
                           : status.desktopAgent === "STARTING"
-                          ? "bg-amber-500 dark:bg-amber-400 animate-pulse"
-                          : "bg-rose-500"
+                          ? "bg-[var(--myraa-warning)]"
+                          : "bg-[var(--myraa-negative)]"
                       }`}
                     />
                     <span
                       className={
                         status.desktopAgent === "ONLINE"
-                          ? "text-emerald-600 dark:text-emerald-400"
+                          ? "text-[var(--myraa-positive)]"
                           : status.desktopAgent === "STARTING"
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "text-rose-600 dark:text-rose-400"
+                          ? "text-[var(--myraa-warning)]"
+                          : "text-[var(--myraa-negative)]"
                       }
                     >
                       {status.desktopAgent}
-                      {status.desktopAgentToolCount ? ` (${status.desktopAgentToolCount} tools)` : ""}
+                      {status.desktopAgentToolCount ? ` (${status.desktopAgentToolCount})` : ""}
                     </span>
                   </div>
                 </div>
 
                 {/* 3. Gemini Live */}
-                <div className="flex items-center justify-between p-3 rounded-lg bg-slate-50/80 dark:bg-black/40 border border-slate-200/80 dark:border-slate-800/80">
-                  <div className="flex items-center gap-2.5">
-                    <Sparkles size={15} className="text-slate-500 dark:text-slate-400" />
-                    <div>
-                      <span className="text-slate-800 dark:text-slate-300 font-medium">Gemini Live Voice</span>
-                      <div className="text-[10px] text-slate-500">
-                        126 Native Tools • Direct Bidirectional Streaming
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--myraa-surface-raised)]/60 border border-[var(--myraa-border-subtle)]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Radio size={16} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">Gemini Live voice</div>
+                      <div className="text-xs font-mono text-[var(--myraa-text-muted)] truncate">
+                        Bidirectional audio stream
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 font-bold">
+                  <div className="flex items-center gap-1.5 font-mono font-medium shrink-0">
                     <span
-                      className={`w-2 h-2 rounded-full ${
+                      className={`w-1.5 h-1.5 rounded-full ${
                         status.gemini === "READY"
-                          ? "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
+                          ? "bg-[var(--myraa-positive)]"
                           : status.gemini === "CONNECTING"
-                          ? "bg-amber-500 dark:bg-amber-400 animate-pulse"
-                          : "bg-slate-400 dark:bg-slate-500"
+                          ? "bg-[var(--myraa-warning)]"
+                          : "bg-[var(--myraa-text-muted)]"
                       }`}
                     />
                     <span
                       className={
                         status.gemini === "READY"
-                          ? "text-emerald-600 dark:text-emerald-400"
+                          ? "text-[var(--myraa-positive)]"
                           : status.gemini === "CONNECTING"
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "text-slate-600 dark:text-slate-400"
+                          ? "text-[var(--myraa-warning)]"
+                          : "text-[var(--myraa-text-muted)]"
                       }
                     >
                       {status.gemini}
@@ -376,33 +369,33 @@ export const RuntimeStatusIndicator: React.FC = () => {
                 </div>
 
                 {/* 4. Cloud Services */}
-                <div className="flex items-center justify-between p-3 rounded-lg bg-slate-50/80 dark:bg-black/40 border border-slate-200/80 dark:border-slate-800/80">
-                  <div className="flex items-center gap-2.5">
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--myraa-surface-raised)]/60 border border-[var(--myraa-border-subtle)]">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     {status.cloudServices === "CONNECTED" ? (
-                      <Cloud size={15} className="text-slate-500 dark:text-slate-400" />
+                      <Cloud size={16} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
                     ) : (
-                      <CloudOff size={15} className="text-amber-600 dark:text-amber-400" />
+                      <CloudOff size={16} strokeWidth={1.5} className="text-[var(--myraa-warning)] shrink-0" />
                     )}
-                    <div>
-                      <span className="text-slate-800 dark:text-slate-300 font-medium">Cloud Services</span>
-                      <div className="text-[10px] text-slate-500">
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">Cloud services</div>
+                      <div className="text-xs font-mono text-[var(--myraa-text-muted)] truncate">
                         https://myraa-ai-q0h3.onrender.com
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 font-bold">
+                  <div className="flex items-center gap-1.5 font-mono font-medium shrink-0">
                     <span
-                      className={`w-2 h-2 rounded-full ${
+                      className={`w-1.5 h-1.5 rounded-full ${
                         status.cloudServices === "CONNECTED"
-                          ? "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]"
-                          : "bg-amber-500 dark:bg-amber-400"
+                          ? "bg-[var(--myraa-positive)]"
+                          : "bg-[var(--myraa-warning)]"
                       }`}
                     />
                     <span
                       className={
                         status.cloudServices === "CONNECTED"
-                          ? "text-emerald-600 dark:text-emerald-400"
-                          : "text-amber-600 dark:text-amber-400"
+                          ? "text-[var(--myraa-positive)]"
+                          : "text-[var(--myraa-warning)]"
                       }
                     >
                       {status.cloudServices}
@@ -411,18 +404,18 @@ export const RuntimeStatusIndicator: React.FC = () => {
                 </div>
 
                 {/* 5. Security Architecture */}
-                <div className="flex items-center justify-between p-3 rounded-lg bg-slate-50/80 dark:bg-black/40 border border-slate-200/80 dark:border-slate-800/80">
-                  <div className="flex items-center gap-2.5">
-                    <Shield size={15} className="text-slate-500 dark:text-slate-400" />
-                    <div>
-                      <span className="text-slate-800 dark:text-slate-300 font-medium">Security & Firewalls</span>
-                      <div className="text-[10px] text-slate-500">
-                        RiskEngine • OutputDataFirewall • Audit
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--myraa-surface-raised)]/60 border border-[var(--myraa-border-subtle)]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Shield size={16} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">Security & firewalls</div>
+                      <div className="text-xs font-mono text-[var(--myraa-text-muted)] truncate">
+                        Risk engine, data firewall, audit log
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 font-bold text-emerald-600 dark:text-emerald-400">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" />
+                  <div className="flex items-center gap-1.5 font-mono font-medium text-[var(--myraa-positive)] shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
                     <span>ACTIVE</span>
                   </div>
                 </div>
@@ -430,24 +423,23 @@ export const RuntimeStatusIndicator: React.FC = () => {
 
               {/* Diagnostic Alert if Desktop Agent Offline */}
               {isAgentWarning && (
-                <div className="mt-4 p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-xs dark:bg-rose-950/40 dark:border-rose-500/50">
+                <div className="mt-4 p-3.5 rounded-xl bg-[var(--myraa-negative)]/10 border border-[var(--myraa-negative)]/25 text-xs">
                   <div className="flex items-start gap-2.5">
-                    <AlertTriangle size={18} className="text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <div className="font-bold text-rose-800 dark:text-rose-300">
-                        Desktop Agent Not Responding (127.0.0.1:8765)
+                    <AlertTriangle size={16} strokeWidth={1.5} className="text-[var(--myraa-negative)] shrink-0 mt-0.5" />
+                    <div className="space-y-1.5">
+                      <div className="font-medium text-[var(--myraa-text-primary)]">
+                        Desktop agent not responding (127.0.0.1:8765)
                       </div>
-                      <p className="text-rose-700 dark:text-rose-200/80 leading-relaxed font-sans">
-                        Local OS automation tools (launching apps, opening VS Code, file manager,
-                        screenshots, and shell) are currently paused until the agent process starts.
+                      <p className="text-[var(--myraa-text-secondary)] leading-relaxed">
+                        Local automation tools are paused until the agent process starts.
                       </p>
                       <button
                         onClick={handleRetryAgent}
                         disabled={isRetryingAgent}
-                        className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 font-mono text-[11px] font-semibold transition cursor-pointer dark:bg-rose-500/20 dark:hover:bg-rose-500/30 dark:text-rose-200 dark:border-rose-500/40"
+                        className="mt-1 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg myraa-control text-xs font-medium text-[var(--myraa-text-primary)] cursor-pointer"
                       >
-                        <RefreshCw size={12} className={isRetryingAgent ? "animate-spin" : ""} />
-                        <span>{isRetryingAgent ? "Re-probing Agent..." : "Retry Desktop Agent"}</span>
+                        <RefreshCw size={14} strokeWidth={1.5} className={isRetryingAgent ? "animate-spin" : ""} />
+                        <span>{isRetryingAgent ? "Checking agent" : "Retry desktop agent"}</span>
                       </button>
                     </div>
                   </div>
@@ -456,21 +448,20 @@ export const RuntimeStatusIndicator: React.FC = () => {
 
               {/* Offline notice */}
               {isCloudOffline && (
-                <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-800 font-sans dark:bg-amber-950/30 dark:border-amber-500/40 dark:text-amber-200/90">
-                  <span className="font-bold text-amber-800 dark:text-amber-300">Offline Resilience Active:</span> Local
-                  UI and desktop automation remain fully functional without internet. Cloud sync and
-                  Gemini Live will automatically reconnect when network returns.
+                <div className="mt-4 p-3 rounded-xl bg-[var(--myraa-warning)]/10 border border-[var(--myraa-warning)]/25 text-xs text-[var(--myraa-text-secondary)] leading-relaxed">
+                  <span className="font-medium text-[var(--myraa-text-primary)]">Offline resilience active:</span>{" "}
+                  Local UI and desktop automation remain available without network connectivity.
                 </div>
               )}
 
               {/* Footer */}
-              <div className="mt-5 pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-mono text-slate-500">
-                <span>Mishtron Labs • MYRAA v1.0.0</span>
+              <div className="mt-5 pt-3 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
+                <span>Mishtron Labs · MYRAA v1.0.0</span>
                 <button
                   onClick={pollSystemStatus}
-                  className="flex items-center gap-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white transition cursor-pointer"
+                  className="flex items-center gap-1.5 text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer"
                 >
-                  <RefreshCw size={12} />
+                  <RefreshCw size={14} strokeWidth={1.5} />
                   <span>Refresh</span>
                 </button>
               </div>

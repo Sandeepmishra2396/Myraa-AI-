@@ -2,7 +2,7 @@
 import { AvatarRenderer } from "./AvatarRenderer";
 import { LiveState } from "../lib/audio";
 import { MyraaEmotion } from "./MyraaCoreVisualizer";
-import { Mic, Power, Volume2, Maximize2, X, Sparkles } from "lucide-react";
+import { Mic, Power, Volume2, Maximize2, X, Layers } from "lucide-react";
 
 // Electron window.myraa interface definition
 declare global {
@@ -143,9 +143,9 @@ export const FloatingAvatarApp: React.FC = () => {
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      {/* 1. Subtle Radial Background Atmosphere behind avatar (Only in feathered mode) */}
+      {/* 1. Subtle Stage Backdrop (Only in feathered mode) */}
       {!transparentBackground && (
-        <div className="absolute inset-2 rounded-full blur-2xl opacity-20 pointer-events-none bg-indigo-600/30" />
+        <div className="absolute inset-4 rounded-full opacity-25 pointer-events-none bg-[radial-gradient(circle,rgba(56,189,248,0.16)_0%,transparent_72%)]" />
       )}
 
       {/* 2. AVATAR STAGE */}
@@ -162,10 +162,10 @@ export const FloatingAvatarApp: React.FC = () => {
         </div>
       </div>
 
-      {/* 3. MINIMALIST FLOATING GLASS PILL HUD (Bottom Controls) */}
+      {/* 3. FLOATING CONTROL STRIP */}
       <div
-        className={`relative z-30 transition-all duration-300 flex items-center gap-2 px-3 py-1.5 rounded-full border border-white/10 bg-slate-950/75 backdrop-blur-xl shadow-lg ${
-          isHovered || liveState !== "disconnected" ? "opacity-95 translate-y-0" : "opacity-35 translate-y-1"
+        className={`relative z-30 transition-[opacity,transform] duration-200 flex items-center gap-2 px-3 py-1.5 rounded-xl border border-white/10 bg-[#171A20]/90 backdrop-blur-md shadow-lg ${
+          isHovered || liveState !== "disconnected" ? "opacity-95 translate-y-0" : "opacity-45 translate-y-1"
         }`}
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
         onMouseDown={(e) => e.stopPropagation()}
@@ -174,14 +174,12 @@ export const FloatingAvatarApp: React.FC = () => {
         {/* Mic / Connection Toggle */}
         <button
           onClick={handleToggleMic}
-          className={`w-7 h-7 rounded-full flex items-center justify-center transition-all cursor-pointer ${
+          className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer ${
             liveState === "disconnected"
-              ? "bg-white/10 hover:bg-white/20 text-white/70"
-              : liveState === "listening"
-              ? "bg-cyan-500/25 border border-cyan-400/80 text-cyan-300 shadow-[0_0_15px_rgba(34,211,238,0.4)] animate-pulse"
-              : liveState === "speaking"
-              ? "bg-purple-500/80 hover:bg-purple-600 text-white shadow-[0_0_15px_rgba(168,85,247,0.5)]"
-              : "bg-amber-600 text-white animate-spin"
+              ? "bg-white/10 hover:bg-white/15 text-white/80"
+              : liveState === "listening" || liveState === "speaking"
+              ? "bg-[#38BDF8] text-[#111317]"
+              : "bg-[#F59E0B] text-[#111317]"
           }`}
           title={
             liveState === "disconnected"
@@ -192,33 +190,33 @@ export const FloatingAvatarApp: React.FC = () => {
           }
         >
           {liveState === "disconnected" ? (
-            <Power size={13} />
+            <Power size={14} strokeWidth={1.5} />
           ) : liveState === "connecting" ? (
-            <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+            <div className="w-3.5 h-3.5 border-2 border-[#111317] border-t-transparent rounded-full animate-spin" />
           ) : liveState === "listening" ? (
-            <Mic size={13} />
+            <Mic size={14} strokeWidth={1.5} />
           ) : (
-            <Volume2 size={13} />
+            <Volume2 size={14} strokeWidth={1.5} />
           )}
         </button>
 
         {/* State Label */}
-        <span className="text-[10px] font-mono tracking-wider uppercase text-white px-1 font-semibold">
+        <span className="text-xs font-mono text-[#EEF0F5] px-1 font-medium">
           {characterState === "talking"
-            ? "TALKING"
+            ? "Talking"
             : characterState === "thinking"
-            ? "THINKING"
+            ? "Thinking"
             : liveState === "listening"
-            ? "LISTENING"
-            : "IDLE"}
+            ? "Listening"
+            : "Idle"}
         </span>
 
         {/* Transparent Background Toggle Button */}
         <button
           onClick={toggleBackgroundRemoval}
-          className={`p-1.5 rounded-full transition cursor-pointer ${
+          className={`p-1.5 rounded-lg transition-colors duration-150 cursor-pointer ${
             transparentBackground
-              ? "text-cyan-400 bg-cyan-500/20 hover:bg-cyan-500/30"
+              ? "text-[#38BDF8] bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25"
               : "text-white/60 hover:text-white hover:bg-white/10"
           }`}
           title={
@@ -227,25 +225,25 @@ export const FloatingAvatarApp: React.FC = () => {
               : "Transparent Background: OFF (Feathered Mask)"
           }
         >
-          <Sparkles size={12} />
+          <Layers size={14} strokeWidth={1.5} />
         </button>
 
         {/* Open Main Window */}
         <button
           onClick={() => window.myraa?.focusMain?.()}
-          className="p-1.5 rounded-full text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer"
+          className="p-1.5 rounded-lg text-white/60 hover:text-white hover:bg-white/10 transition-colors duration-150 cursor-pointer"
           title="Open Full MYRAA Application"
         >
-          <Maximize2 size={12} />
+          <Maximize2 size={14} strokeWidth={1.5} />
         </button>
 
         {/* Close/Hide Floating Window */}
         <button
           onClick={() => window.myraa?.closeFloating?.()}
-          className="p-1.5 rounded-full text-white/60 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+          className="p-1.5 rounded-lg text-white/60 hover:text-[#E5484D] hover:bg-white/10 transition-colors duration-150 cursor-pointer"
           title="Hide Floating Avatar"
         >
-          <X size={12} />
+          <X size={14} strokeWidth={1.5} />
         </button>
       </div>
     </div>

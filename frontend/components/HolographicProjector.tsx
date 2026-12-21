@@ -10,95 +10,86 @@ export const HolographicProjector: React.FC<HolographicProjectorProps> = ({
   url,
   onClose,
 }) => {
-  // Ensure the URL is valid, fallback if simple domain passed
-  const formattedUrl = url.startsWith("http://") || url.startsWith("https://") 
-    ? url 
+  const formattedUrl = url.startsWith("http://") || url.startsWith("https://")
+    ? url
     : `https://${url}`;
 
   return (
     <div
       id="holographic-web-projector"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xl animate-fade-in"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-fade-in"
     >
-      <div className="relative w-full max-w-4xl h-[80vh] flex flex-col rounded-3xl border border-white/10 bg-slate-900/80 shadow-[0_0_80px_-20px_rgba(99,102,241,0.5)] backdrop-blur-2xl overflow-hidden">
-        
-        {/* Glowing holographic radar grid decoration */}
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.15),transparent_60%)] pointer-events-none" />
-        <div className="absolute inset-0 bg-[linear-gradient(rgba(18,24,38,0.1)_1px,transparent_1px),linear-gradient(90deg,rgba(18,24,38,0.1)_1px,transparent_1px)] bg-[size:24px_24px] pointer-events-none opacity-40" />
-
+      <div className="relative w-full max-w-4xl h-[80vh] flex flex-col rounded-2xl myraa-surface-elevated overflow-hidden">
         {/* Header bar */}
-        <div className="relative z-10 flex items-center justify-between px-6 py-4 border-b border-white/5 bg-slate-950/40">
-          <div className="flex items-center gap-3">
-            <div className="relative flex h-3 w-3">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500"></span>
-            </div>
-            <div>
-              <h3 className="font-mono text-xs uppercase tracking-widest text-indigo-400 font-bold">Myraa Holocore Projection Link</h3>
-              <p className="text-sm font-semibold text-white truncate max-w-md">{formattedUrl}</p>
+        <div className="relative z-10 flex items-center justify-between px-5 py-4 border-b border-[var(--myraa-border-subtle)] bg-[var(--myraa-surface)]">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-[var(--myraa-positive)] shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-xs font-medium text-[var(--myraa-text-muted)]">External web view</h3>
+              <p className="text-sm font-medium text-[var(--myraa-text-primary)] truncate max-w-md">{formattedUrl}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <a
               href={formattedUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-white/10 bg-white/5 hover:bg-indigo-500 hover:border-indigo-400 text-xs font-mono tracking-wider font-semibold text-white hover:text-white transition duration-200"
+              className="flex items-center gap-1.5 h-8 px-3 rounded-lg myraa-control text-xs font-medium text-[var(--myraa-text-primary)]"
             >
-              <ExternalLink size={14} />
-              Open in New Tab
+              <ExternalLink size={14} strokeWidth={1.5} />
+              Open in new tab
             </a>
             <button
               onClick={onClose}
-              className="p-1.5 rounded-xl border border-white/10 bg-white/5 hover:bg-rose-500 hover:border-rose-400 text-slate-400 hover:text-white transition duration-200"
+              className="h-8 w-8 flex items-center justify-center rounded-lg myraa-control text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
+              aria-label="Close web preview"
             >
-              <X size={16} />
+              <X size={16} strokeWidth={1.5} />
             </button>
           </div>
         </div>
 
         {/* Embedded page display */}
-        <div className="relative flex-1 w-full bg-slate-950/30 overflow-hidden">
+        <div className="relative flex-1 w-full bg-[var(--myraa-surface-raised)] overflow-hidden">
           <iframe
             src={formattedUrl}
-            title={`Holographic Projector: ${formattedUrl}`}
-            className="w-full h-full border-none bg-slate-950"
+            title={`Web Preview: ${formattedUrl}`}
+            className="w-full h-full border-none bg-[var(--myraa-surface)]"
             sandbox="allow-scripts allow-forms allow-popups"
             referrerPolicy="no-referrer"
           />
 
-          {/* Secure sandbox frame disclaimer / fallback instructions overlay */}
-          <div className="absolute bottom-4 left-4 right-4 z-20 flex items-start gap-3 p-4 rounded-2xl border border-amber-500/10 bg-amber-950/30 backdrop-blur-xl">
-            <ShieldAlert className="text-amber-400 shrink-0 mt-0.5" size={18} />
-            <div className="text-left">
-              <h4 className="text-xs font-semibold text-amber-200 uppercase tracking-wider font-mono">Sandbox Environment Intercept</h4>
-              <p className="text-xs text-amber-300">
-                Some major websites (like Google, YouTube, GitHub) restrict embedding within sub-iframes for security (clickjacking protection). If the preview above is blank, please tap the link below.
+          {/* Sandbox notice */}
+          <div className="absolute bottom-4 left-4 right-4 z-20 flex items-start gap-3 p-4 rounded-xl myraa-surface-elevated">
+            <ShieldAlert className="text-[var(--myraa-warning)] shrink-0 mt-0.5" size={16} strokeWidth={1.5} />
+            <div className="text-left space-y-1">
+              <h4 className="text-xs font-medium text-[var(--myraa-text-primary)]">Embedded frame notice</h4>
+              <p className="text-xs text-[var(--myraa-text-secondary)]">
+                Some websites restrict embedding inside frames. If the preview above is blank, open the page in a standard tab.
               </p>
-              <div className="mt-2.5">
+              <div className="pt-1">
                 <a
                   href={formattedUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-bold text-indigo-300 hover:text-indigo-200 underline transition duration-150"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--myraa-accent)] hover:underline"
                 >
-                  Confirm and launch website in standard full tab <ExternalLink size={12} />
+                  Open website in new tab <ExternalLink size={12} strokeWidth={1.5} />
                 </a>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Footer controls status */}
-        <div className="relative z-10 flex items-center justify-between px-6 py-3.5 border-t border-white/5 bg-slate-950/20 text-[10px] font-mono tracking-widest text-slate-500">
+        {/* Footer */}
+        <div className="relative z-10 flex items-center justify-between px-5 py-3 border-t border-[var(--myraa-border-subtle)] bg-[var(--myraa-surface)] text-xs text-[var(--myraa-text-muted)]">
           <div className="flex items-center gap-2">
-            <Monitor size={12} className="text-indigo-500" />
-            <span>EXTERNAL BROWSER INTEGRATION PROTOCOL - ACTIVE</span>
+            <Monitor size={13} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
+            <span>Sandboxed external browser view</span>
           </div>
-          <div>STATUS: COMPLETED</div>
+          <span className="font-mono">Ready</span>
         </div>
-        
       </div>
     </div>
   );

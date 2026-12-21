@@ -306,92 +306,70 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
 
   return (
     <div className="relative w-full h-full flex items-center justify-center select-none">
-      {/* 1. Idle: Soft blue ambient light */}
-      {(liveState === "disconnected" || (liveState === "listening" && characterState === "idle")) && (
-        <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-0">
-          <div className="w-80 h-80 sm:w-96 sm:h-96 rounded-full bg-blue-600/15 blur-[65px] transition-all duration-1000 animate-pulse [animation-duration:4s]" />
-        </div>
-      )}
-
-      {/* 2. Listening: Soft cyan pulse */}
+      {/* 1. Listening: Purposeful live acoustic aperture rings */}
       {liveState === "listening" && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10 animate-fade-in">
-          <div className="w-72 h-72 sm:w-84 sm:h-84 rounded-full border border-[#00F0FF]/35 bg-[#00F0FF]/5 shadow-[0_0_35px_rgba(0,240,255,0.22)] animate-pulse [animation-duration:2s]" />
-          <div className="absolute w-88 h-88 sm:w-[400px] sm:h-[400px] rounded-full border border-[#00F0FF]/20 animate-ping [animation-duration:3s]" />
+          <div className="w-72 h-72 sm:w-84 sm:h-84 rounded-full border border-[var(--myraa-accent)]/30 bg-[var(--myraa-accent-soft)] transition-opacity duration-300" />
+          <div className="absolute w-88 h-88 sm:w-[392px] sm:h-[392px] rounded-full border border-[var(--myraa-accent)]/15 myraa-live-pulse" />
         </div>
       )}
 
-      {/* 3. Thinking: Subtle circular neural animation */}
+      {/* 2. Thinking: Precision orbital indicator */}
       {characterState === "thinking" && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10 animate-fade-in">
-          {/* Outer dashed rotating neural orbit */}
-          <div className="absolute w-72 h-72 sm:w-96 sm:h-96 rounded-full border border-dashed border-[#8B5CF6]/40 animate-spin [animation-duration:18s] opacity-70" />
-          {/* Concentric neural track with spinning nodes */}
-          <div className="absolute w-60 h-60 sm:w-76 sm:h-76 rounded-full border border-indigo-400/30 animate-spin [animation-duration:12s] [animation-direction:reverse]">
-            <div className="absolute -top-1.5 left-1/2 w-3 h-3 rounded-full bg-[#00F0FF] shadow-[0_0_8px_#00F0FF]" />
-            <div className="absolute -bottom-1.5 left-1/2 w-2.5 h-2.5 rounded-full bg-[#8B5CF6] shadow-[0_0_8px_#8B5CF6]" />
+          <div className="absolute w-72 h-72 sm:w-96 sm:h-96 rounded-full border border-dashed border-[var(--myraa-accent)]/30 animate-spin [animation-duration:18s] opacity-75" />
+          <div className="absolute w-60 h-60 sm:w-76 sm:h-76 rounded-full border border-[var(--myraa-border)] animate-spin [animation-duration:12s] [animation-direction:reverse]">
+            <div className="absolute -top-1 left-1/2 w-2 h-2 rounded-full bg-[var(--myraa-accent)]" />
           </div>
-          {/* Center soft neural glow */}
-          <div className="absolute w-44 h-44 rounded-full bg-indigo-500/10 blur-xl animate-pulse" />
         </div>
       )}
 
-      {/* 4. Speaking: Light waveform around avatar */}
+      {/* 3. Speaking: Audio-reactive acoustic rings */}
       {(characterState === "talking" || liveState === "speaking") && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
           <div
-            className="absolute rounded-full border border-[#8B5CF6]/35 transition-all duration-100 shadow-[0_0_20px_rgba(139,92,246,0.2)]"
+            className="absolute rounded-full border border-[var(--myraa-accent)]/40 transition-[width,height,opacity] duration-100"
             style={{
-              width: "calc(250px + var(--audio-level, 0) * 150px)",
-              height: "calc(250px + var(--audio-level, 0) * 150px)",
-              opacity: "calc(0.4 + var(--audio-level, 0) * 1.2)",
+              width: "calc(250px + var(--audio-level, 0) * 140px)",
+              height: "calc(250px + var(--audio-level, 0) * 140px)",
+              opacity: "calc(0.35 + var(--audio-level, 0) * 0.65)",
             }}
           />
           <div
-            className="absolute rounded-full border border-[#00F0FF]/30 transition-all duration-150"
+            className="absolute rounded-full border border-[var(--myraa-accent)]/20 transition-[width,height,opacity] duration-150"
             style={{
-              width: "calc(300px + var(--audio-level, 0) * 190px)",
-              height: "calc(300px + var(--audio-level, 0) * 190px)",
-              opacity: "calc(0.3 + var(--audio-level, 0) * 1.0)",
-            }}
-          />
-          <div
-            className="absolute rounded-full border border-sky-400/20 transition-all duration-200"
-            style={{
-              width: "calc(350px + var(--audio-level, 0) * 220px)",
-              height: "calc(350px + var(--audio-level, 0) * 220px)",
-              opacity: "calc(0.2 + var(--audio-level, 0) * 0.8)",
+              width: "calc(300px + var(--audio-level, 0) * 180px)",
+              height: "calc(300px + var(--audio-level, 0) * 180px)",
+              opacity: "calc(0.2 + var(--audio-level, 0) * 0.55)",
             }}
           />
         </div>
       )}
 
-      {/* 5. Error: Small amber/red status indicator */}
+      {/* 4. Error: Quiet warning indicator */}
       {hasError && (
-        <div className="absolute top-4 right-4 z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/50 text-amber-300 font-mono text-[10px] shadow-lg animate-fade-in">
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
-          <span>STATUS: STANDBY</span>
+        <div className="absolute top-4 right-4 z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-md myraa-surface-elevated border-[var(--myraa-warning)]/40 text-[var(--myraa-warning)] font-mono text-xs animate-fade-in">
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-warning)]" />
+          <span>Standby</span>
         </div>
       )}
 
-      {/* 6. Researching: Tiny orbiting particles */}
+      {/* 5. Researching: Active search orbit */}
       {isResearching && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20 animate-fade-in">
-          <div className="w-80 h-80 sm:w-96 sm:h-96 rounded-full border border-dashed border-[#00F0FF]/25 animate-spin [animation-duration:8s] relative">
-            <div className="absolute -top-1.5 left-1/2 w-2.5 h-2.5 rounded-full bg-[#00F0FF] shadow-[0_0_10px_#00F0FF]" />
-            <div className="absolute -bottom-1.5 left-1/2 w-2 h-2 rounded-full bg-[#8B5CF6] shadow-[0_0_10px_#8B5CF6]" />
-            <div className="absolute top-1/2 -right-1.5 w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_10px_#10B981]" />
+          <div className="w-80 h-80 sm:w-96 sm:h-96 rounded-full border border-dashed border-[var(--myraa-accent)]/25 animate-spin [animation-duration:10s] relative">
+            <div className="absolute -top-1 left-1/2 w-2 h-2 rounded-full bg-[var(--myraa-accent)]" />
+            <div className="absolute -bottom-1 left-1/2 w-2 h-2 rounded-full bg-[var(--myraa-positive)]" />
           </div>
         </div>
       )}
 
       {/* ================================================================ */}
-      {/* 4. ACTIVE AVATAR: Image Avatar Mode (Primary Default)             */}
-      {/*    Full 16:9 center stage — portrait PNG centered+contained.     */}
+      {/* 4. ACTIVE AVATAR: Image Avatar Mode                              */}
       {/* ================================================================ */}
       {avatarMode === "image" && !imageError && (
         <div
-          className="absolute inset-0 flex items-center justify-center transition-all duration-300 ease-out z-15"
+          className="absolute inset-0 flex items-center justify-center transition-transform duration-300 ease-out z-15"
           style={{
             transform:
               characterState === "talking"
@@ -399,10 +377,9 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
                 : "scale(1) translateY(0px)",
           }}
         >
-          {/* Loading spinner shown while image bytes arrive */}
           {!imageLoaded && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
-              <div className="w-10 h-10 rounded-full border-2 border-cyan-400/25 border-t-cyan-400/80 animate-spin" />
+              <div className="w-8 h-8 rounded-full border-2 border-[var(--myraa-border)] border-t-[var(--myraa-accent)] animate-spin" />
             </div>
           )}
 
@@ -541,14 +518,14 @@ export const AvatarRenderer: React.FC<AvatarRendererProps> = ({
       {/* ================================================================ */}
       {((avatarMode === "image" && imageError) || (avatarMode === "video" && activeVideoFailed) || (avatarMode === "vrm" && !is3DLoaded)) && (
         <div
-          className="relative w-full h-full flex items-center justify-center transition-all duration-300 ease-in-out pointer-events-none z-15"
+          className="relative w-full h-full flex items-center justify-center transition-opacity duration-300 ease-in-out pointer-events-none z-15"
           data-testid="avatar-fallback-stage"
         >
           {/* IDLE 2D LAYER */}
           <div
             className={`absolute inset-0 flex items-center justify-center transition-opacity duration-500 ease-in-out ${
               characterState === "idle" || characterState === "sitting" || characterState === "walking"
-                ? "opacity-100 z-20 animate-breathe"
+                ? "opacity-100 z-20"
                 : "opacity-0 z-10 pointer-events-none"
             }`}
           >

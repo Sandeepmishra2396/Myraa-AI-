@@ -10,8 +10,10 @@ import {
   MessageSquareOff, 
   Compass, 
   CircleAlert,
+  Mic,
   MicOff,
   X,
+  Zap,
   Monitor,
   Play,
   Pause,
@@ -2132,194 +2134,184 @@ export default function App() {
     <div
       id="myraa-holographic-desktop"
       data-theme={themeMode}
-      className="relative w-full h-screen overflow-hidden bg-gradient-to-b from-black via-[#030712] to-[#0A101D] text-[#F4F7FB] flex flex-col p-3 sm:p-4 lg:p-5 select-none font-sans theme-transition"
+      className="relative w-full h-screen overflow-hidden bg-[var(--myraa-bg-color)] text-[var(--myraa-text-primary)] flex flex-col p-3 sm:p-4 lg:p-5 select-none font-sans theme-transition"
     >
-      {/* Ambient Atmospheric Glow (Black -> Deep Navy -> Subtle Violet/Cyan Glow, Item 15) */}
-      <div className={`ambient-glow-1 absolute top-[-10%] left-[-5%] w-[550px] h-[550px] rounded-full blur-[160px] pointer-events-none transition-all duration-1000 ${
-        state === "speaking" ? "bg-violet-900/18" :
-        state === "listening" ? "bg-cyan-900/16" :
-        characterState === "thinking" ? "bg-blue-900/14" :
-        "bg-blue-950/12"
-      }`} />
-      <div className={`ambient-glow-2 absolute bottom-[-10%] right-[-5%] w-[650px] h-[650px] rounded-full blur-[180px] pointer-events-none transition-all duration-1000 ${
-        state === "speaking" ? "bg-purple-900/16" :
-        state === "listening" ? "bg-sky-950/14" :
-        characterState === "thinking" ? "bg-indigo-950/14" :
-        "bg-violet-950/10"
-      }`} />
-      <div className={`ambient-glow-3 absolute top-[35%] right-[20%] w-[450px] h-[450px] rounded-full blur-[150px] pointer-events-none transition-all duration-1000 ${
-        state === "speaking" ? "bg-violet-900/12" :
-        state === "listening" ? "bg-cyan-950/10" :
-        characterState === "thinking" ? "bg-blue-950/10" :
-        "bg-indigo-950/8"
-      }`} />
-
-      {/* Decorative subtle OS grid pattern */}
-      <div className="os-grid-pattern absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.012)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.012)_1px,transparent_1px)] bg-[size:36px_36px] pointer-events-none opacity-25" />
-
-      {/* UNIFIED DASHBOARD SHELL (Shared max-width & horizontal boundaries) */}
-      <div className="relative z-20 w-full max-w-7xl mx-auto flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
-        {/* 1. HEADER SECTION (Top Bar: MYRAA ● ONLINE) */}
-        <header className="relative z-30 flex items-center justify-between gap-2 w-full pb-2.5 pt-0.5 select-none border-b border-[#202938]/60 shrink-0">
-          <div className="relative flex items-center gap-1.5 sm:gap-2 min-w-0">
-            {/* 3-dots navigation toggle button */}
+      {/* UNIFIED WORKSPACE SHELL */}
+      <div className="relative z-20 w-full max-w-[1440px] mx-auto flex-1 min-h-0 flex flex-col gap-3">
+        {/* 1. HEADER SECTION */}
+        <header className="relative z-30 flex items-center justify-between gap-2 w-full pb-3 pt-0.5 select-none border-b border-[var(--myraa-border-subtle)] shrink-0">
+          <div className="relative flex items-center gap-2 min-w-0">
+            {/* Navigation toggle button */}
             <button
               onClick={() => setShowNavigation(!showNavigation)}
-              className={`h-8 w-8 rounded-xl transition cursor-pointer flex items-center justify-center shrink-0 ${
+              className={`h-8 w-8 rounded-lg transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0 border ${
                 showNavigation
-                  ? "text-[#0284C7] dark:text-[#00F0FF] bg-sky-50 dark:bg-[#111722] border border-[#0284C7]/40 dark:border-[#00F0FF]/30 hover:border-[#0284C7]/70"
-                  : "text-slate-600 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] hover:bg-slate-100 dark:hover:bg-[#111722]/80 border border-transparent"
+                  ? "text-[var(--myraa-accent)] bg-[var(--myraa-surface-raised)] border-[var(--myraa-border-hover)]"
+                  : "text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)] border-transparent"
               }`}
               title={showNavigation ? "Hide Navigation (Collapse)" : "Show Navigation (Expand)"}
               data-testid="toggle-navigation-btn"
             >
-              <MoreVertical size={15} />
+              <MoreVertical size={16} strokeWidth={1.5} />
             </button>
 
             <button
               data-testid="core-status-btn"
               onClick={() => setShowCoreStatus(!showCoreStatus)}
-              className="flex items-center gap-2 px-1.5 py-1 rounded-xl hover:bg-slate-100 dark:hover:bg-[#111722]/80 transition cursor-pointer text-left group min-w-0"
+              className="flex items-center gap-2.5 px-2 h-8 rounded-lg hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer text-left group min-w-0"
               title="MYRAA Core Architecture Status"
             >
-              <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-                <span className="text-sm sm:text-lg font-bold tracking-[0.14em] sm:tracking-[0.25em] text-slate-900 dark:text-[#F4F7FB] uppercase font-display group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF] transition-colors whitespace-nowrap">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="text-base font-medium tracking-tight text-[var(--myraa-text-primary)] font-display whitespace-nowrap">
                   MYRAA
                 </span>
-                <div className="flex items-center gap-1.5 text-[10px] sm:text-xs font-mono whitespace-nowrap">
+                <div className="flex items-center gap-1.5 text-xs font-mono whitespace-nowrap">
+                  <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                    {(state === "listening" || state === "speaking" || state === "connecting") && (
+                      <span
+                        className={`myraa-live-pulse absolute inset-0 rounded-full ${
+                          state === "connecting" ? "bg-[var(--myraa-warning)]" : "bg-[var(--myraa-accent)]"
+                        }`}
+                      />
+                    )}
+                    <span
+                      className={`relative w-1.5 h-1.5 rounded-full ${
+                        state === "listening" || state === "speaking"
+                          ? "bg-[var(--myraa-accent)]"
+                          : state === "connecting"
+                          ? "bg-[var(--myraa-warning)]"
+                          : "bg-[var(--myraa-positive)]"
+                      }`}
+                    />
+                  </span>
                   <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
+                    className={`font-medium ${
                       state === "listening" || state === "speaking"
-                        ? "bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_8px_#0284C7] animate-pulse"
+                        ? "text-[var(--myraa-accent)]"
                         : state === "connecting"
-                        ? "bg-[#F59E0B] shadow-[0_0_8px_#F59E0B] animate-pulse"
-                        : "bg-[#10B981] shadow-[0_0_8px_#10B981]"
+                        ? "text-[var(--myraa-warning)]"
+                        : "text-[var(--myraa-positive)]"
                     }`}
-                  />
-                  <span className="tracking-wider sm:tracking-widest uppercase font-semibold text-emerald-600 dark:text-emerald-400">
+                  >
                     {state === "listening"
-                      ? "LISTENING"
+                      ? "Listening"
                       : state === "speaking"
-                      ? "SPEAKING"
+                      ? "Speaking"
                       : state === "connecting"
-                      ? "CONNECTING"
-                      : "ONLINE"}
+                      ? "Connecting"
+                      : "Online"}
                   </span>
                 </div>
               </div>
             </button>
 
-          {/* MYRAA CORE Architecture Popover Modal */}
+          {/* MYRAA Core Architecture Popover */}
           <AnimatePresence>
             {showCoreStatus && (
               <motion.div
                 ref={coreStatusRef}
-                initial={{ opacity: 0, y: 8, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.96 }}
-                className="absolute left-0 top-full mt-2 z-50 w-80 p-4 rounded-2xl neural-glass-elevated border border-slate-200 dark:border-[#202938] text-slate-900 dark:text-[#F4F7FB] shadow-2xl space-y-3.5 backdrop-blur-2xl"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 6 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="absolute left-0 top-full mt-2 z-50 w-80 p-4 rounded-xl myraa-surface-elevated text-[var(--myraa-text-primary)] space-y-3"
               >
-                <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-[#202938]/70">
+                <div className="flex items-center justify-between pb-2.5 border-b border-[var(--myraa-border-subtle)]">
                   <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_8px_#0284C7]" />
-                    <h3 className="text-xs font-mono font-bold tracking-widest text-slate-900 dark:text-[#F4F7FB] uppercase">
-                      MYRAA CORE
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-accent)]" />
+                    <h3 className="text-xs font-medium text-[var(--myraa-text-primary)]">
+                      MYRAA core
                     </h3>
                   </div>
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-[#8994A6]">ARCH v2.5</span>
+                  <span className="text-xs font-mono text-[var(--myraa-text-muted)] tabular-nums">v2.5</span>
                 </div>
 
-                <div className="space-y-2.5 text-xs font-mono">
-                  {/* Voice Engine */}
+                <div className="space-y-2 text-xs">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className={`w-1.5 h-1.5 rounded-full ${
-                        state === "listening" ? "bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_6px_#0284C7] animate-pulse" :
-                        state === "speaking" ? "bg-[#8B5CF6] shadow-[0_0_6px_#8B5CF6] animate-pulse" :
-                        "bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]"
-                      }`} />
-                      <span>Voice Engine</span>
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          state === "listening" || state === "speaking"
+                            ? "bg-[var(--myraa-accent)]"
+                            : "bg-[var(--myraa-positive)]"
+                        }`}
+                      />
+                      <span>Voice engine</span>
                     </div>
-                    <span className="text-slate-900 dark:text-[#F4F7FB] font-medium">
+                    <span className="font-mono text-[var(--myraa-text-primary)] font-medium">
                       {state === "listening" ? "Listening" : state === "speaking" ? "Speaking" : "Ready"}
                     </span>
                   </div>
 
-                  {/* Adaptive Brain */}
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                      <span>Adaptive Brain</span>
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                      <span>Adaptive brain</span>
                     </div>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">Active</span>
+                    <span className="font-mono text-[var(--myraa-positive)] font-medium">Active</span>
                   </div>
 
-                  {/* Memory */}
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
                       <span>Memory</span>
                     </div>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                      {memories.length > 0 ? `${memories.length} recollections` : "Active"}
+                    <span className="font-mono text-[var(--myraa-positive)] font-medium tabular-nums">
+                      {memories.length > 0 ? `${memories.length} records` : "Active"}
                     </span>
                   </div>
 
-                  {/* Context */}
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_6px_#0284C7]" />
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-accent)]" />
                       <span>Context</span>
                     </div>
-                    <span className="text-[#0284C7] dark:text-[#00F0FF] font-medium">12 sources</span>
+                    <span className="font-mono text-[var(--myraa-accent)] font-medium tabular-nums">12 sources</span>
                   </div>
 
-                  {/* Knowledge Graph */}
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                      <span>Knowledge Graph</span>
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                      <span>Knowledge graph</span>
                     </div>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">Connected</span>
+                    <span className="font-mono text-[var(--myraa-positive)] font-medium">Connected</span>
                   </div>
 
-                  {/* Security */}
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-600 dark:text-[#8994A6]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
+                    <div className="flex items-center gap-2 text-[var(--myraa-text-secondary)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
                       <span>Security</span>
                     </div>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">Protected</span>
+                    <span className="font-mono text-[var(--myraa-positive)] font-medium">Protected</span>
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-[#202938]/60 flex items-center justify-between text-[10px] font-mono text-[#8994A6]">
-                  <span>LATENCY: ~180ms</span>
-                  <span className="text-emerald-400">ZERO TRUST ACTIVE</span>
+                <div className="pt-2.5 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between text-xs font-mono text-[var(--myraa-text-muted)] tabular-nums">
+                  <span>Latency ~180 ms</span>
+                  <span className="text-[var(--myraa-positive)]">Zero trust</span>
                 </div>
               </motion.div>
             )}
           </AnimatePresence>
         </div>
 
-        {/* Nav / Tools: Security Center, Context, Theme */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Nav / Tools: Runtime, Security Center, Context, Theme */}
+        <div className="flex items-center gap-2 shrink-0">
           <RuntimeStatusIndicator />
-          {/* 8. Security Indicator & Security Center Popover */}
+          {/* Security Indicator & Security Center Popover */}
           <div className="relative">
             <button
               data-testid="security-center-btn"
               onClick={() => setShowSecurityCenter(!showSecurityCenter)}
-              className={`neural-pill h-8 px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer shrink-0 ${
+              className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs border transition-colors duration-150 cursor-pointer shrink-0 ${
                 showSecurityCenter
-                  ? "border-emerald-500/60 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-[#111722]"
-                  : "text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                  ? "border-[var(--myraa-positive)]/50 text-[var(--myraa-positive)] bg-[var(--myraa-surface-raised)]"
+                  : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
               }`}
               title="Security Center"
             >
-              <ShieldCheck size={13} className="text-emerald-500 dark:text-emerald-400 shrink-0" />
-              <span className="text-slate-800 dark:text-[#F4F7FB] font-medium hidden sm:inline">Protected</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981] shrink-0" />
+              <ShieldCheck size={15} strokeWidth={1.5} className="text-[var(--myraa-positive)] shrink-0" />
+              <span className="font-medium text-[var(--myraa-text-primary)] hidden sm:inline">Protected</span>
             </button>
 
             {/* SECURITY CENTER POPOVER */}
@@ -2327,66 +2319,43 @@ export default function App() {
               {showSecurityCenter && (
                 <motion.div
                   ref={securityCenterRef}
-                  initial={{ opacity: 0, y: 8, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 8, scale: 0.96 }}
-                  className="absolute right-0 top-full mt-2.5 z-50 w-80 p-4 rounded-2xl neural-glass-elevated border border-slate-200 dark:border-[#202938] text-slate-900 dark:text-[#F4F7FB] shadow-2xl space-y-3.5 backdrop-blur-2xl"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 6 }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                  className="absolute right-0 top-full mt-2 z-50 w-80 p-4 rounded-xl myraa-surface-elevated text-[var(--myraa-text-primary)] space-y-3"
                 >
-                  <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-[#202938]/70">
+                  <div className="flex items-center justify-between pb-2.5 border-b border-[var(--myraa-border-subtle)]">
                     <div className="flex items-center gap-2">
-                      <ShieldCheck size={15} className="text-emerald-500 dark:text-emerald-400" />
-                      <h3 className="text-xs font-mono font-bold tracking-widest text-slate-900 dark:text-[#F4F7FB] uppercase">
-                        SECURITY CENTER
+                      <ShieldCheck size={16} strokeWidth={1.5} className="text-[var(--myraa-positive)]" />
+                      <h3 className="text-xs font-medium text-[var(--myraa-text-primary)]">
+                        Security center
                       </h3>
                     </div>
-                    <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                      ZERO TRUST
+                    <span className="text-xs font-mono text-[var(--myraa-positive)]">
+                      Zero trust
                     </span>
                   </div>
 
-                  <div className="space-y-2.5 text-xs font-mono">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Policy Engine</span>
-                      <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                        Active
-                      </span>
-                    </div>
+                  <div className="space-y-2 text-xs">
+                    {[
+                      "Policy engine",
+                      "Risk engine",
+                      "Tool firewall",
+                      "Confirmation",
+                      "Audit",
+                    ].map((label) => (
+                      <div key={label} className="flex items-center justify-between">
+                        <span className="text-[var(--myraa-text-secondary)]">{label}</span>
+                        <span className="flex items-center gap-1.5 font-mono text-[var(--myraa-positive)] font-medium">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                          Active
+                        </span>
+                      </div>
+                    ))}
 
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Risk Engine</span>
-                      <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                        Active
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Tool Firewall</span>
-                      <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                        Active
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Confirmation</span>
-                      <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                        Active
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Audit</span>
-                      <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                        Active
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-[#202938]/60">
-                      <span className="text-slate-600 dark:text-[#8994A6]">Desktop Code</span>
+                    <div className="flex items-center justify-between pt-2 border-t border-[var(--myraa-border-subtle)]">
+                      <span className="text-[var(--myraa-text-secondary)]">Desktop code</span>
                       <button
                         onClick={() => {
                           setShowSecurityCenter(false);
@@ -2394,42 +2363,40 @@ export default function App() {
                           setSettingsRequestedTab("security");
                           setShowSettings(true);
                         }}
-                        className={`text-[11px] font-semibold hover:underline cursor-pointer ${
+                        className={`text-xs font-medium hover:underline cursor-pointer ${
                           desktopGateInfo?.isConfigured
-                            ? "text-[#0284C7] dark:text-[#00F0FF]"
-                            : "text-amber-600 dark:text-amber-400"
+                            ? "text-[var(--myraa-accent)]"
+                            : "text-[var(--myraa-warning)]"
                         }`}
                       >
                         {desktopGateInfo
                           ? desktopGateInfo.isConfigured
-                            ? `${desktopGateInfo.unlocked ? "Unlocked" : "Locked"} · Change →`
-                            : "Not Set · Set Code →"
-                          : "Set / Change →"}
+                            ? `${desktopGateInfo.unlocked ? "Unlocked" : "Locked"} · Change`
+                            : "Not set · Set code"
+                          : "Set or change"}
                       </button>
                     </div>
                   </div>
 
-                  {/* SYSTEM STATUS Banner */}
-                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between font-mono">
-                    <span className="text-[10px] text-slate-600 dark:text-[#8994A6] uppercase tracking-wider">
-                      SYSTEM STATUS
-                    </span>
-                    <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                      <span>SECURE</span>
-                      <Check size={12} />
+                  {/* System status summary */}
+                  <div className="p-2.5 rounded-lg bg-[var(--myraa-positive)]/10 border border-[var(--myraa-positive)]/20 flex items-center justify-between text-xs">
+                    <span className="text-[var(--myraa-text-secondary)]">System status</span>
+                    <span className="font-mono font-medium text-[var(--myraa-positive)] flex items-center gap-1">
+                      <span>Secure</span>
+                      <Check size={13} strokeWidth={1.5} />
                     </span>
                   </div>
 
-                  {/* Safe Controls footer (Discreet, not a huge red button on Home screen!) */}
-                  <div className="pt-2 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between text-[10px] font-mono">
+                  {/* Safe controls footer */}
+                  <div className="pt-2 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between text-xs">
                     <button
                       onClick={() => {
                         setShowSecurityCenter(false);
                         setShowControlHub(true);
                       }}
-                      className="text-[#0284C7] dark:text-[#00F0FF] hover:underline cursor-pointer font-medium"
+                      className="text-[var(--myraa-accent)] hover:underline cursor-pointer font-medium"
                     >
-                      Open Full Hub →
+                      Open control hub
                     </button>
                     <button
                       onClick={async () => {
@@ -2444,9 +2411,9 @@ export default function App() {
                           } catch {}
                         }
                       }}
-                      className="text-rose-600 hover:text-rose-700 dark:text-rose-400/80 dark:hover:text-rose-300 transition cursor-pointer"
+                      className="text-[var(--myraa-negative)] hover:opacity-80 transition-opacity duration-150 cursor-pointer font-medium"
                     >
-                      Safe Halt
+                      Safe halt
                     </button>
                   </div>
                 </motion.div>
@@ -2457,35 +2424,39 @@ export default function App() {
           {/* Live Context Toggle Button */}
           <button
             onClick={() => setShowLiveContext(!showLiveContext)}
-            className={`neural-pill h-8 px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-mono transition cursor-pointer shrink-0 ${
+            className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs border transition-colors duration-150 cursor-pointer shrink-0 ${
               showLiveContext
-                ? "border-[#00F0FF]/60 text-[#00F0FF] bg-[#111722]"
-                : "text-[#8994A6] hover:text-[#F4F7FB]"
+                ? "border-[var(--myraa-border-hover)] text-[var(--myraa-accent)] bg-[var(--myraa-surface-raised)]"
+                : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
             }`}
             title={showLiveContext ? "Hide Live Context (Collapse)" : "Show Live Context (Expand)"}
             data-testid="toggle-live-context-btn"
           >
-            <PanelRight size={13} className={`shrink-0 ${showLiveContext ? "text-[#00F0FF]" : "text-[#8994A6]"}`} />
-            <span className="hidden sm:inline">Context</span>
+            <PanelRight size={15} strokeWidth={1.5} className="shrink-0" />
+            <span className="hidden sm:inline font-medium">Context</span>
           </button>
 
-          {/* Theme Mode Toggle (Light Blue / Dark Fallback) */}
+          {/* Theme Mode Toggle */}
           <button
             onClick={() => setThemeMode(themeMode === "light" ? "dark" : "light")}
-            className="neural-pill h-8 w-8 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#00F0FF] shrink-0"
-            title={themeMode === "light" ? "Switch to Dark Theme (Fallback)" : "Switch to Light Blue Theme"}
+            className="myraa-control h-8 w-8 rounded-lg flex items-center justify-center cursor-pointer text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] shrink-0"
+            title={themeMode === "light" ? "Switch to Dark Theme" : "Switch to Light Theme"}
             data-testid="toggle-theme-mode-btn"
           >
-            {themeMode === "light" ? <Moon size={14} className="text-slate-600 hover:text-blue-600" /> : <Sun size={14} className="text-amber-400" />}
+            {themeMode === "light" ? (
+              <Moon size={15} strokeWidth={1.5} />
+            ) : (
+              <Sun size={15} strokeWidth={1.5} className="text-[var(--myraa-warning)]" />
+            )}
           </button>
 
           {window.myraa?.isDesktop && (
             <button
               onClick={() => window.myraa?.toggleFloating?.()}
-              className="neural-pill h-8 w-8 rounded-xl flex items-center justify-center transition cursor-pointer text-[#8994A6] hover:text-[#F4F7FB] shrink-0"
+              className="myraa-control h-8 w-8 rounded-lg flex items-center justify-center cursor-pointer text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] shrink-0"
               title="Toggle Floating Desktop Companion"
             >
-              <PictureInPicture2 size={14} />
+              <PictureInPicture2 size={15} strokeWidth={1.5} />
             </button>
           )}
         </div>
@@ -2565,40 +2536,42 @@ export default function App() {
               : showLiveContext
               ? "md:col-span-8 lg:col-span-9"
               : "md:col-span-12"
-          } min-h-[300px] sm:min-h-[320px] md:min-h-0 h-full flex flex-col items-center justify-center neural-glass-panel rounded-2xl p-2 sm:p-3 overflow-hidden transition-all duration-300 relative`}
+          } min-h-[300px] sm:min-h-[320px] md:min-h-0 h-full flex flex-col items-center justify-center myraa-surface rounded-2xl p-2 overflow-hidden transition-colors duration-200 relative`}
         >
-          {/* Holographic Projector Screen Widget (if website opened) */}
+          {/* Browser Projection Bar (if website opened) */}
           <AnimatePresence>
             {activeProjectorUrl && (
               <div className="absolute inset-x-0 top-3 z-40 flex justify-center p-2">
                 <motion.div
-                  initial={{ opacity: 0, y: -20, scale: 0.95 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -20, scale: 0.95 }}
-                  className="neural-glass-elevated flex items-center justify-between gap-4 p-3 rounded-2xl w-full max-w-md shadow-2xl"
+                  initial={{ opacity: 0, y: -12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -12 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="myraa-surface-elevated flex items-center justify-between gap-4 p-3 rounded-xl w-full max-w-md"
                 >
                   <div className="flex items-center gap-3 overflow-hidden text-left">
-                    <div className="p-2 ml-1 rounded-xl bg-[#3B82F6]/15 text-[#3B82F6]">
-                      <Globe size={16} />
+                    <div className="p-2 rounded-lg bg-[var(--myraa-surface-raised)] text-[var(--myraa-accent)] shrink-0">
+                      <Globe size={16} strokeWidth={1.5} />
                     </div>
                     <div className="overflow-hidden">
-                      <h4 className="text-[11px] font-bold font-mono tracking-wide text-[#F4F7FB] uppercase">Holographic Projection Broadcast</h4>
-                      <p className="text-[11px] text-[#8994A6] truncate max-w-[200px]">{activeProjectorUrl}</p>
+                      <h4 className="text-xs font-medium text-[var(--myraa-text-primary)]">Browser projection</h4>
+                      <p className="text-xs font-mono text-[var(--myraa-text-muted)] truncate max-w-[220px]">{activeProjectorUrl}</p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       onClick={() => setActiveProjectorUrl(activeProjectorUrl)}
-                      className="p-1.5 rounded-lg bg-[#3B82F6] text-white hover:bg-[#2563EB] transition cursor-pointer"
+                      className="h-7 w-7 flex items-center justify-center rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 transition-opacity duration-150 cursor-pointer"
                       title="View Frame"
                     >
-                      <Maximize2 size={13} />
+                      <Maximize2 size={14} strokeWidth={1.5} />
                     </button>
                     <button
                       onClick={() => setActiveProjectorUrl(null)}
-                      className="p-1.5 rounded-lg hover:bg-white/5 text-[#8994A6] hover:text-white transition cursor-pointer"
+                      className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-[var(--myraa-surface-raised)] text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer"
+                      aria-label="Close projection"
                     >
-                      <X size={13} />
+                      <X size={14} strokeWidth={1.5} />
                     </button>
                   </div>
                 </motion.div>
@@ -2606,11 +2579,8 @@ export default function App() {
             )}
           </AnimatePresence>
 
-          {/* AVATAR RENDERER STAGE CONTAINER
-               flex-1 + min-h-0 let the stage stretch to fill all available
-               vertical space. The status pill floats as absolute overlay
-               so it never consumes layout height from the stage. */}
-          <div className="relative w-full h-full flex-1 min-h-0 flex items-center justify-center">
+          {/* AVATAR RENDERER STAGE CONTAINER — framed studio viewport so video/VRM blends seamlessly in both Light & Dark themes */}
+          <div className="relative w-full h-full flex-1 min-h-0 flex items-center justify-center rounded-xl overflow-hidden bg-[#050A16] border border-[var(--myraa-border-subtle)]">
             <MyraaCoreVisualizer
               session={sessionRef.current}
               state={state}
@@ -2623,38 +2593,46 @@ export default function App() {
               errorText={errorText}
             />
 
-            {/* AVATAR STATE PILL & VOICE TRANSCRIPT OVERLAY — absolute so they don't
-                shrink the stage. Anchored to bottom-centre of the stage. */}
+            {/* AVATAR STATE & VOICE TRANSCRIPT OVERLAY */}
             <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-2 w-full max-w-xl px-3 sm:px-4 pointer-events-none">
-              {/* Status Pill: ● Listening / ● Speaking / ● Standby */}
-              <div className="neural-pill px-3.5 py-1.5 rounded-full flex items-center gap-2 shadow-lg pointer-events-auto">
-                <span className={`w-2 h-2 rounded-full ${
-                  state === "speaking" ? "bg-[#8B5CF6] shadow-[0_0_8px_#8B5CF6] animate-pulse" :
-                  state === "listening" ? "bg-[#00F0FF] shadow-[0_0_8px_#00F0FF] animate-pulse" :
-                  state === "connecting" ? "bg-[#F59E0B] animate-spin" :
-                  "bg-emerald-400 shadow-[0_0_6px_#10B981]"
-                }`} />
-                <span className="text-xs font-mono uppercase tracking-wider text-[#F4F7FB] font-medium">
+              {/* Status Tag */}
+              <div className="myraa-surface-dock px-3 h-7 rounded-lg flex items-center gap-2 pointer-events-auto">
+                <span className="relative flex h-2 w-2 items-center justify-center">
+                  {(state === "listening" || state === "speaking") && (
+                    <span className="myraa-live-pulse absolute inset-0 rounded-full bg-[var(--myraa-accent)]" />
+                  )}
+                  <span
+                    className={`relative w-1.5 h-1.5 rounded-full ${
+                      state === "speaking" || state === "listening"
+                        ? "bg-[var(--myraa-accent)]"
+                        : state === "connecting"
+                        ? "bg-[var(--myraa-warning)] animate-spin"
+                        : "bg-[var(--myraa-positive)]"
+                    }`}
+                  />
+                </span>
+                <span className="text-xs font-mono text-[var(--myraa-text-primary)] font-medium">
                   {state === "speaking" ? "Speaking" :
                    state === "listening" ? "Listening" :
-                   state === "connecting" ? "Connecting..." :
+                   state === "connecting" ? "Connecting" :
                    "Standby"}
                 </span>
                 {characterState === "thinking" && (
-                  <span className="text-[10px] font-mono text-[#00F0FF] animate-pulse">· Thinking</span>
+                  <span className="text-xs font-mono text-[var(--myraa-accent)]">· Thinking</span>
                 )}
               </div>
 
-              {/* Live User Speech Pill (shown while user is actively speaking) */}
+              {/* Live User Speech Caption */}
               <AnimatePresence>
                 {userCaption && !modelCaption && (
                   <motion.div
-                    initial={{ opacity: 0, y: 5 }}
+                    initial={{ opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -5 }}
-                    className="neural-glass-subtle px-3.5 py-2 rounded-xl text-xs font-sans text-[#F4F7FB] border border-[#202938] max-w-sm text-center pointer-events-none"
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    className="myraa-surface-elevated px-3.5 py-2 rounded-xl text-xs font-sans text-[var(--myraa-text-primary)] max-w-sm text-center pointer-events-none"
                   >
-                    <span className="text-[10px] font-mono text-[#8994A6] mr-1.5 uppercase">You:</span>
+                    <span className="text-xs font-mono text-[var(--myraa-text-muted)] mr-1.5">You:</span>
                     &quot;{userCaption}&quot;
                   </motion.div>
                 )}
@@ -2712,70 +2690,69 @@ export default function App() {
 
       </main>
 
-      {/* 3 & 4. UNIFIED BOTTOM INTERACTION AREA (Notification + Voice/Chat/Vision/Screen Dock) */}
+      {/* 3 & 4. UNIFIED BOTTOM INTERACTION AREA */}
       <footer className="relative z-30 w-full flex flex-col gap-2 shrink-0" data-testid="bottom-interaction-area">
         {/* Proactive Suggestion / Workspace Health Notification */}
         <AnimatePresence>
           {proactiveCard ? (
             <motion.div
-              initial={{ opacity: 0, y: 10, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 10, scale: 0.98 }}
-              className="neural-glass-elevated w-full rounded-2xl p-3.5 sm:p-4 border border-slate-200 dark:border-[#202938] shadow-2xl space-y-2.5 relative backdrop-blur-xl"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="myraa-surface-elevated w-full rounded-2xl p-4 space-y-3 relative"
             >
-              {/* Header: ⚡ MYRAA SUGGESTION */}
-              <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-[#202938]/60">
+              <div className="flex items-center justify-between pb-2.5 border-b border-[var(--myraa-border-subtle)]">
                 <div className="flex items-center gap-2">
-                  <span className="text-[#0284C7] dark:text-[#00F0FF] animate-pulse">⚡</span>
-                  <span className="text-xs font-mono font-bold tracking-wider text-slate-900 dark:text-[#F4F7FB] uppercase">
-                    MYRAA SUGGESTION
+                  <Zap size={15} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
+                  <span className="text-xs font-medium text-[var(--myraa-text-primary)]">
+                    MYRAA suggestion
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                    {proactiveCard.confidence ? `${proactiveCard.confidence} CONFIDENCE` : "PREDICTIVE AI"}
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-mono text-[var(--myraa-positive)] tabular-nums">
+                    {proactiveCard.confidence ? `${proactiveCard.confidence} confidence` : "Proactive check"}
                   </span>
                   <button
                     onClick={handleDismissProactive}
-                    className="text-slate-500 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] transition cursor-pointer p-0.5"
+                    className="text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer p-0.5"
                     title="Dismiss"
+                    aria-label="Dismiss suggestion"
                   >
-                    <X size={14} />
+                    <X size={15} strokeWidth={1.5} />
                   </button>
                 </div>
               </div>
 
-              {/* Message */}
-              <div className="text-xs sm:text-sm font-sans text-slate-800 dark:text-[#F4F7FB] leading-relaxed">
+              <div className="text-sm font-sans text-[var(--myraa-text-primary)] leading-relaxed">
                 {proactiveCard.message}
               </div>
 
-              {/* Action Buttons: [ Verify ] [ Dismiss ] */}
-              <div className="flex items-center justify-end gap-2.5 pt-1">
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   onClick={handleDismissProactive}
-                  className="px-3.5 py-1.5 rounded-xl text-xs font-mono text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB] hover:bg-slate-100 dark:hover:bg-white/5 border border-transparent transition cursor-pointer"
+                  className="h-8 px-3.5 rounded-lg text-xs font-medium myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
                 >
                   Dismiss
                 </button>
                 <button
                   onClick={handleVerifyProactive}
                   disabled={proactiveCard.verified}
-                  className={`px-4 py-1.5 rounded-xl text-xs font-mono font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                  className={`h-8 px-4 rounded-lg text-xs font-medium transition-opacity duration-150 cursor-pointer flex items-center gap-1.5 ${
                     proactiveCard.verified
-                      ? "bg-emerald-500 text-white"
-                      : "bg-[#0284C7] hover:bg-sky-600 text-white shadow-[0_0_15px_rgba(2,132,199,0.35)]"
+                      ? "bg-[var(--myraa-positive)] text-white"
+                      : "bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90"
                   }`}
                 >
                   {proactiveCard.verified ? (
                     <>
                       <span>Verified</span>
-                      <Check size={13} />
+                      <Check size={14} strokeWidth={1.5} />
                     </>
                   ) : (
                     <>
                       <span>Verify</span>
-                      <ChevronRight size={13} />
+                      <ChevronRight size={14} strokeWidth={1.5} />
                     </>
                   )}
                 </button>
@@ -2787,22 +2764,23 @@ export default function App() {
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
-                className="neural-glass-subtle w-full py-2 px-3 sm:px-3.5 rounded-2xl flex items-center justify-between gap-2 text-xs font-mono border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6]"
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="myraa-surface-subtle w-full py-2 px-3.5 rounded-xl flex items-center justify-between gap-3 text-xs text-[var(--myraa-text-secondary)]"
                 data-testid="workspace-notification-bar"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[#0284C7] dark:text-[#00F0FF] shrink-0">⚡</span>
+                  <Zap size={14} strokeWidth={1.5} className="text-[var(--myraa-accent)] shrink-0" />
                   {lastCodeChange ? (
-                    <span className="truncate text-slate-800 dark:text-[#F4F7FB]">
-                      MYRAA noticed code modifications in <strong className="text-[#0284C7] dark:text-[#00F0FF]">{lastCodeChange.filePath}</strong> ({lastCodeChange.linesChanged} lines)
+                    <span className="truncate text-[var(--myraa-text-primary)]">
+                      Code updated in <span className="font-mono font-medium text-[var(--myraa-accent)]">{lastCodeChange.filePath}</span> ({lastCodeChange.linesChanged} lines)
                     </span>
                   ) : contextSuggestions.length > 0 ? (
-                    <span className="truncate text-slate-800 dark:text-[#F4F7FB]">
-                      MYRAA noticed: <strong className="text-[#0284C7] dark:text-[#00F0FF]">{contextSuggestions[0].title}</strong> — {contextSuggestions[0].description}
+                    <span className="truncate text-[var(--myraa-text-primary)]">
+                      Suggested: <span className="font-medium text-[var(--myraa-accent)]">{contextSuggestions[0].title}</span> — {contextSuggestions[0].description}
                     </span>
                   ) : (
-                    <span className="truncate text-slate-600 dark:text-[#8994A6]">
-                      MYRAA noticed active session: neural glass perception engine tracking workspace context in real-time.
+                    <span className="truncate text-[var(--myraa-text-secondary)]">
+                      Active session tracking workspace context in real time.
                     </span>
                   )}
                 </div>
@@ -2811,25 +2789,25 @@ export default function App() {
                   {lastCodeChange && (
                     <button
                       onClick={() => setShowCodeDetails(true)}
-                      className="text-[10px] font-mono uppercase px-2 py-1 rounded-lg bg-sky-50 dark:bg-[#111722] border border-sky-300 dark:border-[#202938] text-[#0284C7] dark:text-[#00F0FF] hover:bg-sky-100 dark:hover:bg-[#00F0FF]/10 transition cursor-pointer"
+                      className="h-7 text-xs font-medium px-2.5 rounded-md myraa-control text-[var(--myraa-accent)] cursor-pointer"
                     >
-                      View Diff
+                      View diff
                     </button>
                   )}
                   {contextSuggestions.length > 0 && (
                     <button
                       onClick={() => handleApplySuggestion(contextSuggestions[0].id)}
-                      className="text-[10px] font-mono uppercase px-2.5 py-1 rounded-lg bg-[#0284C7]/15 border border-[#0284C7]/40 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#0284C7]/25 transition cursor-pointer"
+                      className="h-7 text-xs font-medium px-2.5 rounded-md bg-[var(--myraa-accent-soft)] border border-[var(--myraa-border-hover)] text-[var(--myraa-accent)] cursor-pointer"
                     >
                       Apply
                     </button>
                   )}
                   <button
                     onClick={() => setDismissNotice(true)}
-                    className="text-slate-500 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] text-xs px-1 cursor-pointer"
+                    className="p-1 rounded-md text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
                     aria-label="Dismiss notification"
                   >
-                    ×
+                    <X size={14} strokeWidth={1.5} />
                   </button>
                 </div>
               </motion.div>
@@ -2841,36 +2819,37 @@ export default function App() {
         <AnimatePresence>
           {showTextInput && (
             <motion.form
-              initial={{ opacity: 0, y: 8, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.98 }}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               onSubmit={handleSendTextMessage}
-              className="w-full flex items-center gap-2 neural-glass-elevated px-3 py-2 rounded-2xl border border-slate-200 dark:border-[#202938] shadow-2xl"
+              className="w-full flex items-center gap-2 myraa-surface-elevated px-3.5 py-2 rounded-xl"
             >
               <input
                 ref={promptInputRef}
                 type="text"
                 value={textInput}
                 onChange={(e) => setTextInput(e.target.value)}
-                placeholder="Type a prompt for MYRAA..."
-                className="w-full bg-transparent border-none text-xs sm:text-sm font-sans text-slate-900 dark:text-[#F4F7FB] placeholder-slate-400 dark:placeholder-[#8994A6]/60 focus:outline-none px-1"
+                placeholder="Ask MYRAA"
+                className="w-full bg-transparent border-none text-sm font-sans text-[var(--myraa-text-primary)] placeholder:text-[var(--myraa-text-muted)] focus:outline-none px-1"
               />
               {textInput.trim() && (
                 <button
                   type="submit"
-                  className="p-1.5 rounded-lg bg-[#3B82F6] text-white hover:bg-[#2563EB] transition cursor-pointer shrink-0"
+                  className="h-8 w-8 flex items-center justify-center rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 transition-opacity duration-150 cursor-pointer shrink-0"
                   title="Send Prompt"
                 >
-                  <Send size={13} />
+                  <Send size={14} strokeWidth={1.5} />
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setShowTextInput(false)}
-                className="text-[#8994A6] hover:text-[#F4F7FB] p-1 cursor-pointer"
+                className="text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] p-1.5 cursor-pointer"
                 title="Close text prompt"
               >
-                <X size={13} />
+                <X size={14} strokeWidth={1.5} />
               </button>
             </motion.form>
           )}
@@ -2878,7 +2857,7 @@ export default function App() {
         
         {/* Unified Interaction Dock */}
         <div
-          className="neural-glass-dock w-full rounded-2xl p-2 sm:p-2.5 flex items-center justify-between gap-2 sm:gap-3 shadow-2xl"
+          className="myraa-surface-dock w-full rounded-2xl p-2 flex items-center justify-between gap-2 sm:gap-3"
           data-testid="bottom-interaction-dock"
         >
           
@@ -2886,15 +2865,15 @@ export default function App() {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               onClick={() => setShowChat(!showChat)}
-              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-10 px-3 rounded-lg text-xs font-medium transition-colors duration-150 flex items-center gap-2 cursor-pointer border ${
                 showChat
-                  ? "bg-[#0284C7]/15 border border-[#0284C7]/60 text-[#0284C7] dark:bg-[#111722] dark:border-[#00F0FF]/50 dark:text-[#00F0FF]"
-                  : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                  ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)] text-[var(--myraa-accent)]"
+                  : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
               }`}
               title="Toggle MYRAA Chat Interface"
               data-testid="dock-chat-toggle-btn"
             >
-              <MessageSquare size={13} className={showChat ? "text-[#0284C7] dark:text-[#00F0FF]" : "text-slate-500 dark:text-[#8994A6]"} />
+              <MessageSquare size={16} strokeWidth={1.5} />
               <span className="hidden sm:inline">Chat</span>
             </button>
           </div>
@@ -2902,117 +2881,119 @@ export default function App() {
           {/* Center: HERO VOICE CAPSULE */}
           <button
             onClick={handleToggleConnection}
-            className={`flex-1 min-w-0 max-w-xl mx-auto h-11 sm:h-12 px-3 sm:px-6 rounded-xl flex flex-col items-center justify-center transition-all duration-300 cursor-pointer select-none group relative overflow-hidden ${
-              state === "speaking"
-                ? "bg-[#8B5CF6]/15 border border-[#8B5CF6]/70 shadow-[0_0_35px_rgba(139,92,246,0.35)]"
-                : state === "listening"
-                ? "bg-[#0284C7]/15 border border-[#0284C7]/70 shadow-[0_0_35px_rgba(2,132,199,0.35)]"
+            className={`flex-1 min-w-0 max-w-xl mx-auto h-11 sm:h-12 px-4 rounded-xl flex items-center justify-between gap-3 transition-colors duration-150 active:scale-[0.99] cursor-pointer select-none group border ${
+              state === "speaking" || state === "listening"
+                ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)] text-[var(--myraa-text-primary)]"
                 : characterState === "thinking" || state === "connecting"
-                ? "bg-[#0284C7]/15 border border-[#0284C7]/70 shadow-[0_0_30px_rgba(2,132,199,0.3)]"
-                : "bg-white/90 dark:bg-[#111722]/90 border border-slate-200 dark:border-[#202938] hover:border-[#0284C7]/40 dark:hover:border-[#00F0FF]/40 shadow-lg hover:shadow-[0_0_20px_rgba(2,132,199,0.15)]"
+                ? "bg-[var(--myraa-surface-raised)] border-[var(--myraa-border-hover)] text-[var(--myraa-text-primary)]"
+                : "bg-[var(--myraa-surface)] border-[var(--myraa-border)] hover:border-[var(--myraa-border-hover)] text-[var(--myraa-text-primary)]"
             }`}
             title={state === "disconnected" ? "Tap to speak with MYRAA" : "Tap to pause voice session"}
             data-testid="talk-to-myraa-btn"
           >
-            {/* Top Prompt / Status label */}
-            <div className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium transition-colors min-w-0 max-w-full">
-              <span className={`text-sm sm:text-base transition-transform group-hover:scale-110 shrink-0 ${
-                state === "speaking" ? "text-[#8B5CF6]" :
-                state === "listening" ? "text-[#0284C7] dark:text-[#00F0FF]" :
-                characterState === "thinking" ? "text-[#0284C7] dark:text-[#3B82F6]" :
-                "text-slate-800 dark:text-[#F4F7FB] group-hover:text-[#0284C7]"
-              }`}>
-                🎙
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-colors duration-150 ${
+                  state === "speaking" || state === "listening"
+                    ? "bg-[#0369A1] text-white dark:bg-[#38BDF8] dark:text-[#111317]"
+                    : "bg-[var(--myraa-surface-raised)] text-[var(--myraa-text-secondary)] group-hover:text-[var(--myraa-accent)]"
+                }`}
+              >
+                <Mic size={16} strokeWidth={1.5} />
               </span>
-              <span className="text-slate-900 dark:text-[#F4F7FB] font-sans tracking-wide truncate">
+              <span className="text-sm font-medium text-[var(--myraa-text-primary)] truncate">
                 {state === "speaking"
-                  ? "MYRAA is speaking..."
+                  ? "MYRAA is speaking"
                   : state === "listening"
-                  ? "Listening to you..."
+                  ? "Listening"
                   : characterState === "thinking"
-                  ? "Thinking..."
+                  ? "Thinking"
                   : state === "connecting"
-                  ? "Connecting..."
-                  : "Talk to MYRAA..."}
+                  ? "Connecting"
+                  : "Talk to MYRAA"}
               </span>
             </div>
 
-            {/* Bottom State Indicator Pill */}
-            <div className="flex items-center justify-center text-[10px] sm:text-[11px] font-mono leading-tight">
+            <div className="flex items-center gap-2 text-xs font-mono shrink-0">
               {state === "speaking" ? (
-                <span className="flex items-center gap-1.5 text-[#8B5CF6] font-semibold tracking-wider">
-                  <span className="tracking-tight text-xs font-bold animate-pulse">)))</span>
-                  <span>Speaking...</span>
+                <span className="flex items-center gap-1.5 text-[var(--myraa-accent)] font-medium">
+                  <span className="relative flex h-2 w-2 items-center justify-center">
+                    <span className="myraa-live-pulse absolute inset-0 rounded-full bg-[var(--myraa-accent)]" />
+                    <span className="relative w-1.5 h-1.5 rounded-full bg-[var(--myraa-accent)]" />
+                  </span>
+                  <span>Speaking</span>
                 </span>
               ) : characterState === "thinking" || state === "connecting" ? (
-                <span className="flex items-center gap-1.5 text-[#0284C7] dark:text-[#3B82F6] font-semibold tracking-wider">
-                  <span className="w-2.5 h-2.5 rounded-full border-2 border-[#0284C7] dark:border-[#3B82F6] border-t-transparent animate-spin" />
-                  <span>Thinking...</span>
+                <span className="flex items-center gap-1.5 text-[var(--myraa-accent)] font-medium">
+                  <span className="w-2.5 h-2.5 rounded-full border-2 border-[var(--myraa-accent)] border-t-transparent animate-spin" />
+                  <span>{state === "connecting" ? "Connecting" : "Thinking"}</span>
                 </span>
               ) : state === "listening" ? (
-                <span className="flex items-center gap-1.5 text-[#0284C7] dark:text-[#00F0FF] font-semibold tracking-wider">
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0284C7] dark:bg-[#00F0FF] opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0284C7] dark:bg-[#00F0FF]"></span>
+                <span className="flex items-center gap-1.5 text-[var(--myraa-accent)] font-medium">
+                  <span className="relative flex h-2 w-2 items-center justify-center">
+                    <span className="myraa-live-pulse absolute inset-0 rounded-full bg-[var(--myraa-accent)]" />
+                    <span className="relative w-1.5 h-1.5 rounded-full bg-[var(--myraa-accent)]" />
                   </span>
-                  <span>Listening...</span>
+                  <span>Listening</span>
                 </span>
               ) : (
-                <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold tracking-wider">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shadow-[0_0_6px_#10B981]" />
-                  <span>Ready</span>
+                <span className="flex items-center gap-1.5 text-[var(--myraa-positive)] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                  <span className="hidden sm:inline">Ready</span>
                 </span>
               )}
             </div>
           </button>
 
-          {/* Right Dock Controls: Vision, Screen & Waveform */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 border-l border-slate-200 dark:border-[#202938] pl-2 sm:pl-3">
-            {/* Vision Pill */}
+          {/* Right Dock Controls: Vision, Screen & Acoustic Bar */}
+          <div className="flex items-center gap-2 shrink-0 border-l border-[var(--myraa-border-subtle)] pl-2 sm:pl-3">
+            {/* Vision Button */}
             <button
               onClick={() => setShowVisionModal(true)}
-              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-10 px-3 rounded-lg text-xs font-medium transition-colors duration-150 flex items-center gap-2 cursor-pointer border ${
                 continuousScreenEnabled || isScreenSharing
-                  ? "bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-semibold"
-                  : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                  ? "bg-[var(--myraa-positive)]/10 border-[var(--myraa-positive)]/35 text-[var(--myraa-positive)]"
+                  : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
               }`}
               title="Continuous Vision"
               data-testid="dock-vision-btn"
             >
-              <Eye size={13} className={continuousScreenEnabled || isScreenSharing ? "text-emerald-500" : "text-slate-500 dark:text-[#8994A6]"} />
+              <Eye size={16} strokeWidth={1.5} />
               <span className="hidden sm:inline">Vision</span>
             </button>
 
-            {/* Screen Pill */}
+            {/* Screen Button */}
             <button
               onClick={() => (isScreenSharing ? stopScreenSharing() : startScreenSharing())}
-              className={`h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-xl text-xs font-mono transition flex items-center gap-1.5 cursor-pointer ${
+              className={`h-10 px-3 rounded-lg text-xs font-medium transition-colors duration-150 flex items-center gap-2 cursor-pointer border ${
                 isScreenSharing
-                  ? "bg-sky-50 dark:bg-[#00F0FF]/15 border border-sky-400 dark:border-[#00F0FF]/40 text-[#0284C7] dark:text-[#00F0FF] font-semibold"
-                  : "bg-white/80 dark:bg-[#111722]/80 border border-slate-200 dark:border-[#202938] text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+                  ? "bg-[var(--myraa-accent-soft)] border-[var(--myraa-border-hover)] text-[var(--myraa-accent)]"
+                  : "myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
               }`}
               title="Share Screen"
               data-testid="dock-screen-btn"
             >
-              <Monitor size={13} className={isScreenSharing ? "text-[#0284C7] dark:text-[#00F0FF] animate-pulse" : "text-slate-500 dark:text-[#8994A6]"} />
+              <Monitor size={16} strokeWidth={1.5} />
               <span className="hidden sm:inline">Screen</span>
             </button>
 
-            {/* Minimalist Waveform visualizer */}
-            <div className="hidden sm:flex items-center gap-0.5 h-6 w-10 justify-center pl-1" aria-label="Audio status visualizer">
-              {[10, 20, 14, 24, 16, 8].map((baseH, idx) => {
-                let factor = 0.3;
+            {/* Acoustic Waveform Bar */}
+            <div className="hidden sm:flex items-center gap-0.5 h-6 w-8 justify-center" aria-label="Audio status visualizer">
+              {[10, 18, 13, 22, 14, 8].map((baseH, idx) => {
+                let factor = 0.25;
                 if (state === "speaking") {
-                  factor = 0.3 + Math.sin(Date.now() * 0.02 + idx * 0.9) * 0.7;
+                  factor = 0.35 + Math.sin(Date.now() * 0.02 + idx * 0.9) * 0.65;
                 } else if (state === "listening") {
-                  factor = 0.2 + Math.sin(Date.now() * 0.01 + idx * 0.5) * 0.4;
+                  factor = 0.25 + Math.sin(Date.now() * 0.01 + idx * 0.5) * 0.4;
                 }
                 const h = Math.max(3, baseH * factor);
                 return (
                   <div
                     key={idx}
-                    className={`w-0.5 rounded-full transition-all duration-200 ${
-                      state === "speaking" ? "bg-[#8B5CF6]" : state === "listening" ? "bg-[#00F0FF]" : "bg-[#202938]"
+                    className={`w-0.5 rounded-full transition-[height,background-color] duration-150 ${
+                      state === "speaking" || state === "listening"
+                        ? "bg-[var(--myraa-accent)]"
+                        : "bg-[var(--myraa-border)]"
                     }`}
                     style={{ height: `${h}px` }}
                   />
@@ -3027,30 +3008,32 @@ export default function App() {
         <AnimatePresence>
           {reconnectStatus && !errorText && (
             <motion.div
-              initial={{ opacity: 0, y: 10 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 10 }}
-              className="neural-glass-subtle flex items-center gap-2 px-3 py-1.5 rounded-xl border border-amber-500/30 text-amber-300 text-xs font-mono"
+              exit={{ opacity: 0, y: 6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="myraa-surface-subtle flex items-center gap-2 px-3 py-1.5 rounded-lg border-[var(--myraa-warning)]/35 text-[var(--myraa-warning)] text-xs font-mono"
             >
-              <span className="animate-spin text-amber-400">↻</span>
-              <span>Reconnecting {reconnectStatus}…</span>
+              <RefreshCw size={13} strokeWidth={1.5} className="animate-spin" />
+              <span>Reconnecting {reconnectStatus}</span>
             </motion.div>
           )}
           {errorText && (
             <motion.div
-              initial={{ opacity: 0, y: 10 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 10 }}
-              className="neural-glass-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-300 text-xs font-mono w-full"
+              exit={{ opacity: 0, y: 6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="myraa-surface-elevated flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border-[var(--myraa-negative)]/35 text-[var(--myraa-negative)] text-xs w-full"
             >
               <div className="flex items-center gap-2 overflow-hidden">
-                <CircleAlert size={14} className="text-rose-400 shrink-0" />
+                <CircleAlert size={15} strokeWidth={1.5} className="shrink-0" />
                 <span className="truncate">{errorText}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={() => setErrorText(null)}
-                  className="text-rose-400 hover:text-white transition cursor-pointer"
+                  className="text-xs font-medium text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer"
                 >
                   Dismiss
                 </button>
@@ -3065,27 +3048,37 @@ export default function App() {
       {/* Code Inspector Diff Modal */}
       <AnimatePresence>
         {showCodeDetails && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs">
             <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="neural-glass-elevated p-5 rounded-2xl max-w-lg w-full text-left shadow-2xl border border-[#202938]"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="myraa-surface-elevated p-5 rounded-2xl max-w-lg w-full text-left"
             >
-              <div className="flex items-center justify-between pb-3 border-b border-[#202938]">
+              <div className="flex items-center justify-between pb-3 border-b border-[var(--myraa-border-subtle)]">
                 <div className="flex items-center gap-2">
-                  <Terminal size={16} className="text-[#00F0FF]" />
-                  <h4 className="text-xs font-bold font-mono uppercase tracking-wider text-[#F4F7FB]">Workspace Code Inspector</h4>
+                  <Terminal size={16} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
+                  <h4 className="text-sm font-medium text-[var(--myraa-text-primary)]">Workspace code inspector</h4>
                 </div>
-                <button onClick={() => setShowCodeDetails(false)} className="text-[#8994A6] hover:text-white cursor-pointer">
-                  <X size={15} />
+                <button
+                  onClick={() => setShowCodeDetails(false)}
+                  className="p-1 rounded-md text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
+                >
+                  <X size={16} strokeWidth={1.5} />
                 </button>
               </div>
               <div className="mt-3 space-y-2 text-xs font-mono">
-                <div className="text-[#8994A6]">Target: <span className="text-[#F4F7FB]">{lastCodeChange?.filePath || "frontend/App.tsx"}</span></div>
-                <div className="text-[#8994A6]">Status: <span className="text-[#10B981] font-semibold">{lastCodeChange ? `${lastCodeChange.linesChanged} lines modified` : "Synchronized"}</span></div>
+                <div className="text-[var(--myraa-text-muted)]">
+                  Target: <span className="text-[var(--myraa-text-primary)]">{lastCodeChange?.filePath || "frontend/App.tsx"}</span>
+                </div>
+                <div className="text-[var(--myraa-text-muted)]">
+                  Status: <span className="text-[var(--myraa-positive)] font-medium tabular-nums">
+                    {lastCodeChange ? `${lastCodeChange.linesChanged} lines modified` : "Synchronized"}
+                  </span>
+                </div>
                 {lastCodeChange?.previewSnippet && (
-                  <pre className="mt-2 text-[11px] text-[#F4F7FB] bg-[#05070D]/90 p-3 rounded-xl overflow-x-auto max-h-48 border border-[#202938] leading-relaxed scrollbar-thin">
+                  <pre className="mt-2 text-xs text-[var(--myraa-text-primary)] bg-[var(--myraa-surface-raised)] p-3 rounded-xl overflow-x-auto max-h-48 border border-[var(--myraa-border)] leading-relaxed">
                     {lastCodeChange.previewSnippet}
                   </pre>
                 )}
@@ -3119,38 +3112,41 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Dynamic Floating Glassmorphic Screen Sharing Control Hub */}
+      {/* Floating Screen Sharing Control Hub */}
       <AnimatePresence>
         {isScreenSharing && (
           <motion.div
-            initial={{ opacity: 0, scale: 0.85, x: 50 }}
-            animate={{ opacity: 1, scale: 1, x: 0 }}
-            exit={{ opacity: 0, scale: 0.85, x: 50 }}
-            className={`absolute bottom-6 md:bottom-10 right-6 md:right-10 z-50 w-72 p-4 rounded-2xl border ${
-              isScreenSharingPaused 
-                ? "border-amber-300 bg-white/95 text-slate-900 shadow-2xl dark:border-amber-500/20 dark:bg-slate-950/70 dark:text-slate-200" 
-                : "border-sky-300 bg-white/95 text-slate-900 shadow-2xl dark:border-cyan-500/20 dark:bg-slate-950/70 dark:text-slate-200"
-            } backdrop-blur-2xl shadow-2xl overflow-hidden`}
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            className="fixed bottom-6 md:bottom-10 right-6 md:right-10 z-50 w-72 p-4 rounded-2xl myraa-surface-elevated overflow-hidden"
           >
             {/* Header / Indicator */}
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
-                <div className={`w-2 h-2 rounded-full ${isScreenSharingPaused ? "bg-amber-500 dark:bg-amber-400" : "bg-sky-500 dark:bg-cyan-400 animate-pulse"}`} />
-                <span className="text-[10px] font-bold font-mono tracking-widest text-slate-800 dark:text-slate-200">
-                  {isScreenSharingPaused ? "SCREEN VISION PAUSED" : "SCREEN VISION ACTIVE"}
+                <div
+                  className={`w-2 h-2 rounded-full ${
+                    isScreenSharingPaused
+                      ? "bg-[var(--myraa-warning)]"
+                      : "bg-[var(--myraa-accent)]"
+                  }`}
+                />
+                <span className="text-xs font-medium text-[var(--myraa-text-primary)]">
+                  {isScreenSharingPaused ? "Screen vision paused" : "Screen vision active"}
                 </span>
               </div>
-              <button 
+              <button
                 onClick={() => stopScreenSharing()}
-                className="text-slate-400 hover:text-slate-800 dark:hover:text-white transition-colors duration-150 p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+                className="text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 p-1 rounded-lg hover:bg-[var(--myraa-surface-raised)] cursor-pointer"
                 title="Stop Sharing"
               >
-                <X size={14} />
+                <X size={15} strokeWidth={1.5} />
               </button>
             </div>
 
-            {/* Smart Video PIP Preview Holder */}
-            <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-white/5 mb-3 flex items-center justify-center group select-none">
+            {/* Video Preview Holder */}
+            <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] mb-3 flex items-center justify-center group select-none">
               <video
                 ref={(el) => {
                   screenPreviewVideoRef.current = el;
@@ -3161,7 +3157,7 @@ export default function App() {
                   }
                 }}
                 className={`w-full h-full object-cover transition-opacity duration-300 ${
-                  isScreenSharingPaused ? "opacity-30 blur-sm" : "opacity-90"
+                  isScreenSharingPaused ? "opacity-30 blur-xs" : "opacity-95"
                 }`}
                 autoPlay
                 playsInline
@@ -3170,75 +3166,76 @@ export default function App() {
 
               {isScreenSharingPaused && (
                 <div className="absolute inset-0 flex items-center justify-center">
-                  <span className="text-[10px] uppercase tracking-widest font-mono text-amber-700 dark:text-amber-400 font-bold px-2 py-1 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/20 rounded-md">
-                    Transmission Paused
+                  <span className="text-xs font-mono text-[var(--myraa-warning)] font-medium px-2.5 py-1 bg-[var(--myraa-surface)] border border-[var(--myraa-border)] rounded-md">
+                    Paused
                   </span>
                 </div>
               )}
-              
+
               {!isScreenSharingPaused && screenVisionMode && (
-                <div className="absolute top-2 left-2 flex items-center gap-1.5 px-2 py-0.5 rounded bg-sky-100/90 dark:bg-cyan-950/50 border border-sky-300 dark:border-cyan-400/20 text-[9px] font-mono text-sky-800 dark:text-cyan-300">
-                  <span className="w-1.5 h-1.5 bg-sky-500 dark:bg-cyan-400 rounded-full animate-ping" />
-                  <span>Streaming FPS: 0.5</span>
+                <div className="absolute top-2 left-2 flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[var(--myraa-surface)]/90 border border-[var(--myraa-border)] text-xs font-mono text-[var(--myraa-accent)] tabular-nums">
+                  <span className="w-1.5 h-1.5 bg-[var(--myraa-accent)] rounded-full myraa-live-pulse" />
+                  <span>0.5 fps</span>
                 </div>
               )}
             </div>
 
             {/* Quick Action Control Strip */}
-            <div className="flex items-center justify-between gap-1.5 mb-2.5">
+            <div className="flex items-center justify-between gap-1.5 mb-3">
               {isScreenSharingPaused ? (
                 <button
                   onClick={resumeScreenSharing}
-                  className="flex-1 py-1.5 px-2 bg-sky-50 hover:bg-sky-100 border border-sky-200 dark:bg-cyan-500/10 dark:hover:bg-cyan-500/20 dark:border-cyan-500/20 rounded-lg text-xs font-mono font-semibold text-sky-700 dark:text-cyan-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  className="flex-1 h-8 px-2 myraa-control rounded-lg text-xs font-medium text-[var(--myraa-accent)] flex items-center justify-center gap-1.5 cursor-pointer"
                   title="Resume Streaming Feed"
                 >
-                  <Play size={10} />
+                  <Play size={13} strokeWidth={1.5} />
                   <span>Resume</span>
                 </button>
               ) : (
                 <button
                   onClick={pauseScreenSharing}
-                  className="flex-1 py-1.5 px-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 dark:bg-amber-500/10 dark:hover:bg-amber-500/20 dark:border-amber-500/20 rounded-lg text-xs font-mono font-semibold text-amber-700 dark:text-amber-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  className="flex-1 h-8 px-2 myraa-control rounded-lg text-xs font-medium text-[var(--myraa-warning)] flex items-center justify-center gap-1.5 cursor-pointer"
                   title="Pause Streaming Feed"
                 >
-                  <Pause size={10} />
+                  <Pause size={13} strokeWidth={1.5} />
                   <span>Pause</span>
                 </button>
               )}
 
               <button
                 onClick={switchScreenShare}
-                className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 hover:text-slate-900 dark:bg-white/5 dark:hover:bg-white/10 dark:border-white/10 dark:text-slate-300 dark:hover:text-white rounded-lg text-xs font-mono flex items-center justify-center gap-1 transition-all cursor-pointer"
+                className="h-8 px-2.5 myraa-control rounded-lg text-xs font-medium text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] flex items-center justify-center gap-1.5 cursor-pointer"
                 title="Choose Another Screen or Window"
               >
-                <RefreshCw size={11} />
+                <RefreshCw size={13} strokeWidth={1.5} />
                 <span>Switch</span>
               </button>
 
               <button
                 onClick={() => stopScreenSharing()}
-                className="py-1.5 px-2 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 dark:border-rose-500/20 dark:text-rose-400 rounded-lg text-xs font-mono flex items-center justify-center gap-1 transition-all cursor-pointer hover:scale-[1.02] active:scale-[0.98]"
+                className="h-8 px-2.5 myraa-control rounded-lg text-xs font-medium text-[var(--myraa-negative)] flex items-center justify-center gap-1.5 cursor-pointer"
                 title="Terminate Stream"
               >
-                <Square size={9} />
+                <Square size={12} strokeWidth={1.5} />
                 <span>Stop</span>
               </button>
             </div>
 
-            {/* Core Mode Configuration Toggle */}
-            <div className="pt-2 border-t border-slate-200 dark:border-white/5 flex items-center justify-between text-left">
+            {/* Mode Toggle */}
+            <div className="pt-2.5 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between text-left">
               <div className="flex flex-col">
-                <span className="text-[10px] font-bold font-mono text-slate-800 dark:text-slate-200">SCREEN VISION MODE</span>
-                <span className="text-[8px] text-slate-500 dark:text-slate-400 uppercase font-mono max-w-[150px]">Gemini Auto-Analysis</span>
+                <span className="text-xs font-medium text-[var(--myraa-text-primary)]">Screen vision mode</span>
+                <span className="text-xs text-[var(--myraa-text-muted)]">Gemini auto-analysis</span>
               </div>
               <button
                 onClick={() => setScreenVisionMode(!screenVisionMode)}
-                className={`w-10 h-5 rounded-full p-0.5 transition-colors duration-200 focus:outline-none cursor-pointer ${
-                  screenVisionMode ? "bg-sky-500 dark:bg-cyan-500" : "bg-slate-300 dark:bg-white/10"
+                className={`w-10 h-5 rounded-full p-0.5 transition-colors duration-150 cursor-pointer ${
+                  screenVisionMode ? "bg-[#0369A1] dark:bg-[#38BDF8]" : "bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)]"
                 }`}
+                aria-label="Toggle screen vision mode"
               >
                 <div
-                  className={`bg-white w-4 h-4 rounded-full shadow-md transform duration-200 ease-in-out ${
+                  className={`bg-white w-4 h-4 rounded-full shadow-xs transition-transform duration-150 ${
                     screenVisionMode ? "translate-x-5" : "translate-x-0"
                   }`}
                 />
@@ -3429,17 +3426,17 @@ export default function App() {
         <div
           role="dialog"
           aria-label="File Modification Confirmation"
-          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-amber-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-[var(--myraa-warning)]/40 myraa-surface-elevated p-4 text-[var(--myraa-text-primary)]"
         >
           <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
-                Confirmation Required · {pendingToolConfirmation.tool}
+              <div className="text-xs font-medium text-[var(--myraa-warning)]">
+                Confirmation required · {pendingToolConfirmation.tool}
               </div>
-              <p className="mt-1 text-sm text-slate-200">
+              <p className="mt-1 text-sm text-[var(--myraa-text-primary)]">
                 {pendingToolConfirmation.summary}
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--myraa-text-muted)]">
                 Say &quot;Haan kar do&quot; or click Approve to apply changes.
               </p>
             </div>
@@ -3451,7 +3448,7 @@ export default function App() {
                 sessionRef.current?.confirmToolAction(pendingToolConfirmation.confirmationId, false);
                 setPendingToolConfirmation(null);
               }}
-              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+              className="h-8 rounded-lg myraa-control px-3 text-xs font-medium text-[var(--myraa-negative)] cursor-pointer"
             >
               Cancel
             </button>
@@ -3461,7 +3458,7 @@ export default function App() {
                 sessionRef.current?.confirmToolAction(pendingToolConfirmation.confirmationId, true);
                 setPendingToolConfirmation(null);
               }}
-              className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors"
+              className="h-8 rounded-lg bg-[var(--myraa-positive)] px-3.5 text-xs font-medium text-white hover:opacity-90 transition-opacity duration-150 cursor-pointer"
             >
               Approve &amp; Apply
             </button>
@@ -3474,15 +3471,15 @@ export default function App() {
           role="dialog"
           aria-label="Authorize Folder or File Access"
           data-testid="location-grant-dialog"
-          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-sky-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+          className="fixed bottom-24 right-6 z-50 w-full max-w-md rounded-2xl border border-[var(--myraa-border-hover)] myraa-surface-elevated p-4 text-[var(--myraa-text-primary)]"
         >
-          <div className="text-xs font-semibold uppercase tracking-wider text-sky-400">
-            Location Access Authorization · {pendingLocationGrant.grantType}
+          <div className="text-xs font-medium text-[var(--myraa-accent)]">
+            Location access authorization · {pendingLocationGrant.grantType}
           </div>
-          <p className="mt-1.5 text-sm text-slate-200 break-all font-mono">
+          <p className="mt-1.5 text-sm text-[var(--myraa-text-primary)] break-all font-mono">
             {pendingLocationGrant.canonicalPath}
           </p>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-[var(--myraa-text-secondary)]">
             Allow MYRAA persistent read/open/browse access to this {pendingLocationGrant.grantType}? Write and delete actions still require confirmation.
           </p>
           <div className="mt-3 flex items-center justify-end gap-2">
@@ -3493,7 +3490,7 @@ export default function App() {
                 setPendingLocationGrant(null);
               }}
               data-testid="deny-location-grant-btn"
-              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+              className="h-8 rounded-lg myraa-control px-3 text-xs font-medium text-[var(--myraa-negative)] cursor-pointer"
             >
               Deny
             </button>
@@ -3504,7 +3501,7 @@ export default function App() {
                 setPendingLocationGrant(null);
               }}
               data-testid="approve-location-grant-btn"
-              className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 transition-colors"
+              className="h-8 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] px-3.5 text-xs font-medium hover:opacity-90 transition-opacity duration-150 cursor-pointer"
             >
               Trust &amp; Allow
             </button>
@@ -3517,40 +3514,40 @@ export default function App() {
           role="dialog"
           aria-label="Unlock Desktop Control"
           data-testid="desktop-unlock-fallback-dialog"
-          className="fixed bottom-24 left-6 z-50 w-full max-w-sm rounded-2xl border border-sky-500/40 bg-slate-950/95 p-4 text-slate-100 shadow-2xl backdrop-blur-xl"
+          className="fixed bottom-24 left-6 z-50 w-full max-w-sm rounded-2xl border border-[var(--myraa-border-hover)] myraa-surface-elevated p-4 text-[var(--myraa-text-primary)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-mono font-semibold uppercase tracking-wider text-sky-400">
-              Secure Desktop Unlock
+            <div className="text-xs font-medium text-[var(--myraa-accent)]">
+              Secure desktop unlock
             </div>
             <button
               type="button"
               onClick={() => setShowDesktopUnlockPrompt(false)}
-              className="text-slate-400 hover:text-white cursor-pointer"
+              className="text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
               aria-label="Close unlock dialog"
             >
-              <X size={14} />
+              <X size={15} strokeWidth={1.5} />
             </button>
           </div>
           {desktopUnlockPromptError && (
-            <p className="mt-1.5 text-xs text-amber-300">{desktopUnlockPromptError}</p>
+            <p className="mt-1.5 text-xs text-[var(--myraa-warning)]">{desktopUnlockPromptError}</p>
           )}
           <form onSubmit={handleSubmitDesktopUnlockPrompt} className="mt-3 flex items-center gap-2">
             <input
               type="password"
               value={desktopUnlockPromptPasscode}
               onChange={(e) => setDesktopUnlockPromptPasscode(e.target.value)}
-              placeholder="Enter desktop passcode..."
+              placeholder="Enter desktop passcode"
               data-testid="desktop-unlock-fallback-input"
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-mono text-white focus:border-sky-400 focus:outline-none"
+              className="flex-1 h-8 rounded-lg border border-[var(--myraa-border)] bg-[var(--myraa-surface-raised)] px-3 text-xs font-mono text-[var(--myraa-text-primary)] focus:border-[var(--myraa-accent)] focus:outline-none"
             />
             <button
               type="submit"
               disabled={!desktopUnlockPromptPasscode.trim() || desktopUnlockPromptBusy}
               data-testid="desktop-unlock-fallback-submit"
-              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+              className="h-8 rounded-lg bg-[var(--myraa-positive)] px-3 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
-              {desktopUnlockPromptBusy ? "Verifying..." : "Unlock"}
+              {desktopUnlockPromptBusy ? "Verifying" : "Unlock"}
             </button>
           </form>
         </div>

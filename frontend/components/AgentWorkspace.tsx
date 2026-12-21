@@ -1049,25 +1049,25 @@ export function AgentWorkspace({
 
           <motion.div
             data-testid="coding-workspace-modal"
-            initial={{ opacity: 0, scale: 0.97, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 12 }}
-            transition={{ type: "spring", damping: 25, stiffness: 220 }}
-            className="fixed inset-3 sm:inset-6 z-50 rounded-2xl bg-white/95 dark:bg-[#05070D]/95 border border-slate-200/90 dark:border-[#202938] text-slate-900 dark:text-[#F4F7FB] backdrop-blur-2xl flex flex-col overflow-hidden shadow-2xl dark:shadow-[0_0_60px_rgba(0,0,0,0.85)] max-w-7xl mx-auto"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 10 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="fixed inset-3 sm:inset-6 z-50 rounded-2xl myraa-surface-elevated text-[var(--myraa-text-primary)] flex flex-col overflow-hidden max-w-7xl mx-auto"
           >
             {/* Header */}
-            <div className="px-5 py-3.5 border-b border-slate-200/80 dark:border-[#202938]/80 flex flex-wrap items-center justify-between gap-3 shrink-0 bg-slate-50/80 dark:bg-[#0B0F17]/60">
+            <div className="px-5 py-4 border-b border-[var(--myraa-border-subtle)] flex flex-wrap items-center justify-between gap-3 shrink-0 bg-[var(--myraa-surface)]">
               <div className="flex items-center gap-3">
-                <div className="p-2 rounded-xl border border-violet-200 dark:border-[#8B5CF6]/30 bg-violet-50 dark:bg-[#8B5CF6]/10 text-violet-600 dark:text-[#8B5CF6]">
-                  <Code2 size={18} />
+                <div className="w-9 h-9 rounded-lg border border-[var(--myraa-border)] bg-[var(--myraa-surface-raised)] text-[var(--myraa-accent)] flex items-center justify-center">
+                  <Code2 size={18} strokeWidth={1.5} />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <h2 className="font-display font-bold text-base tracking-[0.18em] text-slate-900 dark:text-[#F4F7FB] uppercase">
-                      MYRAA CODING WORKSPACE
+                    <h2 className="font-display font-medium text-base text-[var(--myraa-text-primary)]">
+                      MYRAA coding workspace
                     </h2>
-                    <span className="text-[9px] font-mono tracking-widest text-violet-700 dark:text-[#8B5CF6] px-2 py-0.5 rounded-full border border-violet-200 dark:border-[#8B5CF6]/30 bg-violet-50 dark:bg-[#8B5CF6]/10">
-                      PHASE 16 ENGINE
+                    <span className="text-xs font-mono text-[var(--myraa-accent)] px-2 py-0.5 rounded-md border border-[var(--myraa-border)] bg-[var(--myraa-surface-raised)]">
+                      Engineering engine
                     </span>
                   </div>
                   <p className="text-[11px] font-mono text-slate-600 dark:text-[#8994A6]">

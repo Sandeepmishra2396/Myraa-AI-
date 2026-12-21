@@ -28,6 +28,7 @@ import {
   CheckSquare,
   Square,
   ShieldAlert,
+  Folder,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import type {
@@ -540,16 +541,16 @@ export function ProjectsDashboard({
             {/* 1. TOP HEADER & CONTROLS */}
             <div className="p-5 border-b border-[#38bdf8]/15 dark:border-white/5 flex items-center justify-between shrink-0 bg-white/40 dark:bg-[#111722]/40 backdrop-blur-md">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500/20 to-blue-600/10 border border-[#38bdf8]/30 flex items-center justify-center text-sky-600 dark:text-sky-400 shadow-sm">
-                  <Briefcase className="w-5 h-5 pointer-events-none" />
+                <div className="w-10 h-10 rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] flex items-center justify-center text-[var(--myraa-accent)]">
+                  <Briefcase className="w-5 h-5 pointer-events-none" strokeWidth={1.5} />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <h2 className="text-base font-semibold tracking-wide text-slate-900 dark:text-white">
-                      Projects Intelligence
+                    <h2 className="text-base font-medium text-slate-900 dark:text-white">
+                      Projects
                     </h2>
-                    <span className="px-2 py-0.5 text-[10px] font-mono tracking-wider font-semibold rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-400 border border-sky-300 dark:border-sky-800/50">
-                      AURORA WORKSPACE
+                    <span className="px-2 py-0.5 text-xs font-mono rounded-md bg-[var(--myraa-surface-raised)] text-[var(--myraa-accent)] border border-[var(--myraa-border)]">
+                      Workspace
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-400 font-normal">
@@ -623,9 +624,9 @@ export function ProjectsDashboard({
                     ({completedTasks}/{totalTasks})
                   </span>
                 </div>
-                <div className="w-full bg-slate-200 dark:bg-slate-700/60 h-1.5 rounded-full overflow-hidden mt-1">
+                <div className="w-full bg-[var(--myraa-surface-raised)] h-1.5 rounded-full overflow-hidden mt-1">
                   <div
-                    className="bg-gradient-to-r from-sky-500 to-emerald-500 h-full rounded-full transition-all duration-500"
+                    className="bg-[var(--myraa-accent)] h-full rounded-full transition-[width] duration-300"
                     style={{ width: `${completionPercentage}%` }}
                   />
                 </div>
@@ -635,10 +636,10 @@ export function ProjectsDashboard({
               <div className="p-3.5 rounded-2xl neural-glass-subtle border border-[#38bdf8]/20 dark:border-white/5 shadow-xs flex flex-col justify-between">
                 <div className="flex items-center justify-between text-slate-600 dark:text-slate-400 text-xs font-medium">
                   <span>Git Branch</span>
-                  <GitBranch className="w-3.5 h-3.5 text-indigo-500" />
+                  <GitBranch className="w-3.5 h-3.5 text-[var(--myraa-accent)]" strokeWidth={1.5} />
                 </div>
-                <div className="mt-1 font-semibold text-sm text-slate-900 dark:text-white flex items-center gap-1.5 font-mono">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <div className="mt-1 font-medium text-sm text-slate-900 dark:text-white flex items-center gap-1.5 font-mono">
+                  <span className="w-2 h-2 rounded-full bg-[var(--myraa-positive)]" />
                   <span className="truncate">{gitInfo?.branch || currentProject?.git?.branch || "main"}</span>
                 </div>
                 <div className="text-[10px] text-slate-600 dark:text-slate-400 truncate font-medium">
@@ -711,19 +712,19 @@ export function ProjectsDashboard({
               {activeTab === "projects" ? (
                 <button
                   onClick={() => setIsCreatingProject(!isCreatingProject)}
-                  className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm hover:shadow flex items-center gap-1.5 cursor-pointer shrink-0"
+                  className="px-3 h-8 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 transition-opacity duration-150"
                   data-testid="new-project-btn"
                 >
-                  <Plus className="w-3.5 h-3.5 pointer-events-none" />
+                  <Plus className="w-3.5 h-3.5 pointer-events-none" strokeWidth={1.5} />
                   Analyze Project
                 </button>
               ) : activeTab === "tasks" ? (
                 <button
                   onClick={() => setIsAddingTask(!isAddingTask)}
-                  className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm hover:shadow flex items-center gap-1.5 cursor-pointer shrink-0"
+                  className="px-3 h-8 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 transition-opacity duration-150"
                   data-testid="add-task-btn"
                 >
-                  <Plus className="w-3.5 h-3.5 pointer-events-none" />
+                  <Plus className="w-3.5 h-3.5 pointer-events-none" strokeWidth={1.5} />
                   New Task
                 </button>
               ) : null}
@@ -949,8 +950,9 @@ export function ProjectsDashboard({
                               <p className="text-xs text-slate-700 dark:text-slate-300 line-clamp-2">
                                 {proj.summary || "No description provided."}
                               </p>
-                              <div className="flex items-center gap-2 pt-1 font-mono text-[11px] text-slate-600 dark:text-slate-400 font-medium">
-                                <span>📁 {proj.rootPath}</span>
+                              <div className="flex items-center gap-1.5 pt-1 font-mono text-xs text-slate-600 dark:text-slate-400">
+                                <Folder size={13} strokeWidth={1.5} className="shrink-0" />
+                                <span className="truncate">{proj.rootPath}</span>
                               </div>
                             </div>
 
@@ -1365,12 +1367,12 @@ export function ProjectsDashboard({
             </div>
 
             {/* 6. BOTTOM DOCK FOOTER */}
-            <div className="p-4 border-t border-[#38bdf8]/15 dark:border-white/5 shrink-0 bg-white/40 dark:bg-[#111722]/40 backdrop-blur-md flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <div className="p-4 border-t border-[var(--myraa-border-subtle)] shrink-0 bg-[var(--myraa-surface)] flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
               <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span>Synchronized with Local Store</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-positive)]" />
+                <span>Synchronized with local store</span>
               </div>
-              <div className="font-mono text-[11px]">
+              <div className="font-mono">
                 {currentProject ? `Project ID: ${currentProject.id}` : "Ready"}
               </div>
             </div>

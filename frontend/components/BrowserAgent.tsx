@@ -1498,19 +1498,20 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
               <div className="flex-1 overflow-y-auto p-8 flex flex-col items-center justify-center space-y-8 select-none text-center scrollbar-none">
                 
                 <motion.div
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                   className="space-y-3 max-w-lg"
                 >
-                  <div className="mx-auto w-14 h-14 rounded-2xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center shadow-2xl shadow-purple-500/5 col-span-1">
-                    <Globe size={26} className="text-purple-400 animate-pulse" />
+                  <div className="mx-auto w-12 h-12 rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] flex items-center justify-center">
+                    <Globe size={22} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold font-mono tracking-widest text-[#f5f3ff] uppercase flex items-center justify-center gap-1.5">
-                      <Sparkles size={14} className="text-purple-400" /> Holographic Navigation Projection
+                    <h3 className="text-base font-medium text-[var(--myraa-text-primary)]">
+                      Browser workspace
                     </h3>
-                    <p className="text-[10px] text-slate-500 font-mono tracking-wide mt-1 leading-normal max-w-sm mx-auto uppercase">
-                      Pristine Real-time web browser stream with fully integrated sandbox diagnostics wrapper!
+                    <p className="text-xs text-[var(--myraa-text-muted)] mt-1 leading-relaxed max-w-sm mx-auto">
+                      Embedded web navigation with sandboxed diagnostics and media controls.
                     </p>
                   </div>
                 </motion.div>
@@ -1545,10 +1546,10 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                   ))}
                 </div>
 
-                <div className="p-3 border border-white/5 bg-slate-950/50 rounded-2xl max-w-md w-full">
-                  <p className="text-[9px] font-mono text-slate-500 leading-normal uppercase">
-                    🌸 COMPANION TIP: Voice command Myraa to trigger any automation: <br />
-                    <span className="text-indigo-400 font-bold">&ldquo;Search YouTube for Naruto opening&rdquo;</span>
+                <div className="p-3 border border-white/10 bg-[#171A20] rounded-xl max-w-md w-full">
+                  <p className="text-xs text-[#A3A9B8] leading-relaxed">
+                    Voice tip: ask MYRAA to search or open any site, for example{" "}
+                    <span className="font-mono text-[#38BDF8]">&ldquo;Search YouTube for Naruto opening&rdquo;</span>
                   </p>
                 </div>
 
@@ -1560,9 +1561,10 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                 <div className="absolute inset-0 bg-radial-gradient from-amber-500/5 to-transparent pointer-events-none" />
                 
                 <motion.div
-                  initial={{ opacity: 0, scale: 0.96 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="max-w-xl p-8 rounded-3xl border border-amber-500/20 bg-slate-900/60 backdrop-blur-md space-y-6 shadow-[0_0_50px_rgba(245,158,11,0.06)]"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="max-w-xl p-8 rounded-2xl border border-amber-500/25 bg-[#171A20] space-y-5"
                 >
                   <div className="mx-auto w-12 h-12 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center">
                     <Shield size={22} className="text-amber-400" />
@@ -1610,12 +1612,13 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                 <div className="absolute inset-0 bg-radial-gradient from-rose-500/5 to-transparent pointer-events-none" />
                 
                 <motion.div
-                  initial={{ opacity: 0, scale: 0.96 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="max-w-xl p-8 rounded-3xl border border-rose-500/20 bg-slate-900/60 backdrop-blur-md space-y-6 shadow-[0_0_50px_rgba(244,63,94,0.06)]"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="max-w-xl p-8 rounded-2xl border border-rose-500/25 bg-[#171A20] space-y-5"
                 >
-                  <div className="mx-auto w-12 h-12 rounded-full bg-rose-500/10 border border-rose-500/20 flex items-center justify-center animate-pulse">
-                    <AlertCircle size={22} className="text-rose-400" />
+                  <div className="mx-auto w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-center">
+                    <AlertCircle size={22} strokeWidth={1.5} className="text-rose-400" />
                   </div>
                   
                   <div className="space-y-2">
@@ -1638,15 +1641,15 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                   <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-2">
                     <button
                       onClick={() => window.open(activeTab?.url, "_blank", "noopener,noreferrer")}
-                      className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold font-mono transition duration-200 cursor-pointer flex items-center gap-1.5 justify-center shadow-lg shadow-purple-500/10"
+                      className="h-9 px-4 rounded-lg bg-[#EEF0F5] hover:opacity-90 text-[#111317] text-xs font-medium transition-opacity duration-150 cursor-pointer flex items-center gap-1.5 justify-center"
                     >
-                      <ExternalLink size={13} /> LAUNCH NATIVE TAB
+                      <ExternalLink size={14} strokeWidth={1.5} /> Open in native tab
                     </button>
                     <button
                       onClick={() => navigateToUrl("about:blank")}
-                      className="px-5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-mono transition cursor-pointer justify-center"
+                      className="h-9 px-4 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-medium transition-colors duration-150 cursor-pointer justify-center"
                     >
-                      RETURN START PAGE
+                      Return to start page
                     </button>
                   </div>
                 </motion.div>
@@ -1665,8 +1668,8 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                       Real-time YouTube Portal: &ldquo;{new URLSearchParams(activeTab.url.substring(activeTab.url.indexOf("?"))).get("search_query")}&rdquo;
                     </span>
                   </div>
-                  <span className="text-[9px] font-mono text-emerald-400 uppercase font-extrabold tracking-widest flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" /> Connection Established
+                  <span className="text-xs font-mono text-[#4CC38A] flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#4CC38A]" /> Connected
                   </span>
                 </div>
 
@@ -1710,14 +1713,14 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                                 onError={(e) => {
                                   (e.currentTarget as HTMLImageElement).src = `https://img.youtube.com/vi/${video.videoId}/hqdefault.jpg`;
                                 }}
-                                className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                                className="w-full h-full object-cover"
                               />
                               {/* Visible Ordinal / Index Badge (#1, #2, #3... #9) */}
                               <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-black/90 border border-amber-400/50 font-mono text-[11px] text-amber-300 font-extrabold tracking-wider shadow-xl z-10 flex items-center gap-1 backdrop-blur-sm">
                                 <span className="text-amber-500 text-[10px]">#</span>{itemNumber}
                               </span>
-                              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center">
-                                <div className="w-11 h-11 rounded-full bg-red-600/90 text-white flex items-center justify-center shadow-lg shadow-red-600/40 transform group-hover:scale-110 transition-transform">
+                              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex items-center justify-center">
+                                <div className="w-11 h-11 rounded-full bg-red-600 text-white flex items-center justify-center shadow-lg">
                                   <Play size={18} className="fill-current ml-0.5" />
                                 </div>
                               </div>
@@ -1813,10 +1816,10 @@ export const BrowserAgent: React.FC<BrowserAgentProps> = ({
                       </button>
                       <button
                         onClick={handleOpenNativeYouTube}
-                        className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-semibold transition flex items-center gap-1 shadow cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium transition-colors duration-150 flex items-center gap-1 cursor-pointer"
                         title="Watch directly on YouTube in native browser without embed restrictions"
                       >
-                        <ExternalLink size={11} /> Open Native
+                        <ExternalLink size={11} strokeWidth={1.5} /> Open native
                       </button>
                     </div>
                   </div>

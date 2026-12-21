@@ -13,41 +13,41 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 22px;
-        border-radius: 20px;
-        background: radial-gradient(120% 120% at 50% 0%, #16161f 0%, #0a0a0f 70%);
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        gap: 20px;
+        border-radius: 16px;
+        background: #171A20;
+        border: 1px solid rgba(238, 240, 245, 0.08);
+        box-shadow: 0 20px 48px rgba(0, 0, 0, 0.45);
+        font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
         -webkit-app-region: drag;
       }
       .logo {
-        font-size: 40px;
-        font-weight: 700;
-        letter-spacing: 0.22em;
-        background: linear-gradient(120deg, #7c5cff 0%, #48c6ef 100%);
-        -webkit-background-clip: text;
-        background-clip: text;
-        color: transparent;
+        font-size: 28px;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        color: #EEF0F5;
       }
       .ring {
-        width: 46px;
-        height: 46px;
+        width: 32px;
+        height: 32px;
         border-radius: 50%;
-        border: 3px solid rgba(255, 255, 255, 0.10);
-        border-top-color: #7c5cff;
+        border: 2px solid rgba(238, 240, 245, 0.12);
+        border-top-color: #38BDF8;
         animation: spin 0.9s linear infinite;
       }
-      .status { font-size: 13px; color: rgba(255, 255, 255, 0.45); letter-spacing: 0.04em; }
+      .status {
+        font-size: 13px;
+        color: #A3A9B8;
+      }
       @keyframes spin { to { transform: rotate(360deg); } }
     </style>
   </head>
   <body>
     <div class="card">
-      <img src="../assets/icon.png" width="76" height="76" style="border-radius: 18px; box-shadow: 0 8px 24px rgba(0, 229, 255, 0.25);" alt="MYRAA" />
+      <img src="../assets/icon.png" width="64" height="64" style="border-radius: 14px;" alt="MYRAA" />
       <div class="logo">MYRAA</div>
       <div class="ring"></div>
-      <div class="status">Starting up…</div>
+      <div class="status">Starting workspace</div>
     </div>
   </body>
 </html>

@@ -47,13 +47,10 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
   }
 
   const performCopy = async (mode: CopyMode) => {
-    // Prevent duplicate concurrent clicks / interleaved clipboard writes
     if (isCopyingRef.current) return;
     isCopyingRef.current = true;
 
     try {
-      // Snapshot sanitized text synchronously at click time so continued
-      // streaming deltas never corrupt or splice into what is being copied.
       const payload =
         mode === "exchange"
           ? formatVoiceExchange({ userText: cleanUser, assistantText: cleanAssistant })
@@ -100,19 +97,19 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
     <section
       aria-label="Voice response transcript"
       data-testid="voice-transcript-bar"
-      className="pointer-events-auto w-full max-w-lg sm:max-w-xl neural-glass-elevated rounded-2xl border border-[#00F0FF]/25 bg-slate-950/85 backdrop-blur-md shadow-2xl px-3.5 py-2.5 sm:px-4 sm:py-3 text-left"
+      className="pointer-events-auto w-full max-w-lg sm:max-w-xl myraa-surface-elevated rounded-2xl px-4 py-3 text-left"
     >
       {/* Top Bar: Label + Responsive Copy Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/80">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <MessageSquareText size={13} className="text-[#00F0FF] shrink-0" />
-          <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[#00F0FF] truncate">
-            Voice Transcript
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-[var(--myraa-border-subtle)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <MessageSquareText size={15} strokeWidth={1.5} className="text-[var(--myraa-accent)] shrink-0" />
+          <span className="text-xs font-medium text-[var(--myraa-text-primary)] truncate">
+            Voice transcript
           </span>
           {isStreaming && (
             <span
               data-testid="voice-transcript-streaming-badge"
-              className="text-[10px] font-mono text-amber-300 bg-amber-500/15 border border-amber-400/30 px-1.5 py-0.5 rounded-full shrink-0"
+              className="text-xs font-mono text-[var(--myraa-warning)] bg-[var(--myraa-warning)]/10 border border-[var(--myraa-warning)]/25 px-2 py-0.5 rounded-md shrink-0"
             >
               Streaming...
             </span>
@@ -126,16 +123,16 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
               onClick={() => performCopy("assistant")}
               data-testid="voice-copy-transcript-btn"
               title="Copy MYRAA's spoken transcript"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-medium bg-[#00F0FF]/10 hover:bg-[#00F0FF]/20 text-[#F4F7FB] border border-[#00F0FF]/35 transition cursor-pointer shrink-0 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-medium myraa-control text-[var(--myraa-text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
             >
               {copyStatus?.kind === "success" && copyStatus.mode === "assistant" ? (
-                <Check size={12} className="text-emerald-400 shrink-0" />
+                <Check size={13} strokeWidth={1.5} className="text-[var(--myraa-positive)] shrink-0" />
               ) : (
-                <Copy size={12} className="text-[#00F0FF] shrink-0" />
+                <Copy size={13} strokeWidth={1.5} className="text-[var(--myraa-accent)] shrink-0" />
               )}
               <span>
                 {copyStatus?.kind === "success" && copyStatus.mode === "assistant"
-                  ? "Copied!"
+                  ? "Copied"
                   : "Copy Transcript"}
               </span>
             </button>
@@ -147,16 +144,16 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
               onClick={() => performCopy("exchange")}
               data-testid="voice-copy-exchange-btn"
               title="Copy your voice prompt and MYRAA's response in order"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-medium bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700 transition cursor-pointer shrink-0 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-medium myraa-control text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] cursor-pointer shrink-0 whitespace-nowrap"
             >
               {copyStatus?.kind === "success" && copyStatus.mode === "exchange" ? (
-                <Check size={12} className="text-emerald-400 shrink-0" />
+                <Check size={13} strokeWidth={1.5} className="text-[var(--myraa-positive)] shrink-0" />
               ) : (
-                <Copy size={12} className="text-slate-300 shrink-0" />
+                <Copy size={13} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
               )}
               <span>
                 {copyStatus?.kind === "success" && copyStatus.mode === "exchange"
-                  ? "Copied!"
+                  ? "Copied"
                   : "Copy Exchange"}
               </span>
             </button>
@@ -168,27 +165,27 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
               onClick={onDismiss}
               data-testid="voice-transcript-dismiss-btn"
               title="Hide voice transcript"
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/80 transition cursor-pointer shrink-0"
+              className="h-7 w-7 flex items-center justify-center rounded-lg text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer shrink-0"
             >
-              <X size={13} />
+              <X size={14} strokeWidth={1.5} />
             </button>
           )}
         </div>
       </div>
 
-      {/* Scrollable Transcript Content (Preserves whitespace/paragraphs & text selection) */}
+      {/* Scrollable Transcript Content */}
       <div className="max-h-32 sm:max-h-40 overflow-y-auto space-y-1.5 text-xs font-sans leading-relaxed select-text">
         {cleanUser && (
-          <div data-testid="voice-transcript-user" className="text-slate-300 whitespace-pre-wrap break-words">
-            <span className="text-[10px] font-mono uppercase font-semibold text-slate-400 mr-1.5">
+          <div data-testid="voice-transcript-user" className="text-[var(--myraa-text-secondary)] whitespace-pre-wrap break-words">
+            <span className="text-xs font-mono font-medium text-[var(--myraa-text-muted)] mr-1.5">
               You:
             </span>
             {cleanUser}
           </div>
         )}
         {cleanAssistant && (
-          <div data-testid="voice-transcript-assistant" className="text-[#F4F7FB] whitespace-pre-wrap break-words">
-            <span className="text-[10px] font-mono uppercase font-semibold text-[#00F0FF] mr-1.5">
+          <div data-testid="voice-transcript-assistant" className="text-[var(--myraa-text-primary)] whitespace-pre-wrap break-words">
+            <span className="text-xs font-mono font-medium text-[var(--myraa-accent)] mr-1.5">
               MYRAA:
             </span>
             {cleanAssistant}
@@ -196,22 +193,22 @@ export const VoiceTranscriptBar: React.FC<VoiceTranscriptBarProps> = ({
         )}
       </div>
 
-      {/* Explicit Status / Failure Notification (only shown after actual clipboard outcome) */}
+      {/* Status Notification */}
       {copyStatus && (
         <div
           role={copyStatus.kind === "error" ? "alert" : "status"}
           aria-live="polite"
           data-testid="voice-copy-notification"
-          className={`mt-2 px-2.5 py-1.5 rounded-lg text-[11px] font-mono flex items-center gap-1.5 ${
+          className={`mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border ${
             copyStatus.kind === "success"
-              ? "bg-emerald-500/15 border border-emerald-400/35 text-emerald-300"
-              : "bg-rose-500/15 border border-rose-400/40 text-rose-300"
+              ? "bg-[var(--myraa-positive)]/10 border-[var(--myraa-positive)]/25 text-[var(--myraa-positive)]"
+              : "bg-[var(--myraa-negative)]/10 border-[var(--myraa-negative)]/25 text-[var(--myraa-negative)]"
           }`}
         >
           {copyStatus.kind === "success" ? (
-            <Check size={12} className="shrink-0" />
+            <Check size={13} strokeWidth={1.5} className="shrink-0" />
           ) : (
-            <AlertCircle size={12} className="shrink-0" />
+            <AlertCircle size={13} strokeWidth={1.5} className="shrink-0" />
           )}
           <span className="break-words">{copyStatus.message}</span>
         </div>

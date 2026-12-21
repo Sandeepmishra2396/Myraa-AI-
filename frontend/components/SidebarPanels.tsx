@@ -1,13 +1,21 @@
 import React from "react";
 import {
+  Bot,
   Brain,
   Cpu,
+  Eye,
+  Folder,
+  Home,
   Info,
+  MessageSquare,
   Mic,
   Power,
+  Search,
   Settings as SettingsIcon,
   ShieldCheck,
-  Sparkles,
+  SlidersHorizontal,
+  Smile,
+  Workflow,
   X,
 } from "lucide-react";
 
@@ -61,8 +69,6 @@ interface SidebarRowDef {
   status: string;
   statusClass?: string;
   active: boolean;
-  activeBorderClass: string;
-  hoverLabelClass: string;
   icon: React.ReactNode;
   testId?: string;
   onClick: () => void;
@@ -122,97 +128,72 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
 
   const isVisionActive = continuousScreenEnabled || isScreenSharing;
 
+  const formatModeLabel = (val?: string) => {
+    const raw = (val || "Friendly").trim();
+    return raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
+  };
+
   const navItems: SidebarRowDef[] = [
     {
       id: "home",
-      label: "HOME",
-      status: "HOME",
+      label: "Home",
+      status: "Stage",
       active: isHomeActive,
-      activeBorderClass:
-        "bg-sky-50 dark:bg-[#111722] border-[#0284C7]/40 dark:border-[#00F0FF]/40",
-      hoverLabelClass: "group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]",
-      icon: <span className="text-xs leading-none text-[#0284C7] dark:text-[#00F0FF]">🏠</span>,
+      icon: <Home size={16} strokeWidth={1.5} />,
       onClick: wrapMobileClose(onNavigateHome),
     },
     {
       id: "chat",
-      label: "CHAT",
-      status: chatMessageCount > 1 ? `${chatMessageCount} MSGS` : "READY",
+      label: "Chat",
+      status: chatMessageCount > 1 ? `${chatMessageCount} msgs` : "Ready",
       active: showChat,
-      activeBorderClass:
-        "bg-sky-50 dark:bg-[#111722] border-[#0284C7]/40 dark:border-[#3B82F6]/50",
-      hoverLabelClass: "group-hover:text-[#0284C7] dark:group-hover:text-[#3B82F6]",
-      icon: <span className="text-xs leading-none text-[#0284C7] dark:text-[#3B82F6]">💬</span>,
+      icon: <MessageSquare size={16} strokeWidth={1.5} />,
       testId: "nav-chat-btn",
       onClick: wrapMobileClose(onToggleChat),
     },
     {
       id: "memory",
-      label: "MEMORY",
-      status: memoryCount > 0 ? `${memoryCount}` : "SYNC",
+      label: "Memory",
+      status: memoryCount > 0 ? `${memoryCount}` : "Synced",
       active: showMemoryDashboard,
-      activeBorderClass:
-        "bg-purple-50 dark:bg-[#111722] border-purple-400/40 dark:border-[#00F0FF]/40",
-      hoverLabelClass: "group-hover:text-[#8B5CF6]",
-      icon: <span className="text-xs leading-none text-[#8B5CF6]">🧠</span>,
+      icon: <Brain size={16} strokeWidth={1.5} />,
       testId: "nav-memory-btn",
       onClick: wrapMobileClose(onOpenMemory),
     },
     {
       id: "projects",
-      label: "PROJECTS",
-      status: hasLastCodeChange ? "ACTIVE" : "LIVE",
+      label: "Projects",
+      status: hasLastCodeChange ? "Active" : "Live",
       active: showProjectsDashboard,
-      activeBorderClass:
-        "bg-sky-50 dark:bg-[#111722] border-[#0284C7]/40 dark:border-[#3B82F6]/40",
-      hoverLabelClass: "group-hover:text-blue-600 dark:group-hover:text-blue-400",
-      icon: <span className="text-xs leading-none text-blue-600 dark:text-blue-400">📁</span>,
+      icon: <Folder size={16} strokeWidth={1.5} />,
       testId: "nav-projects-btn",
       onClick: wrapMobileClose(onOpenProjects),
     },
     {
       id: "research",
-      label: "RESEARCH",
-      status: "DATA",
+      label: "Research",
+      status: "Index",
       active: showResearchWorkspace,
-      activeBorderClass:
-        "bg-sky-50 dark:bg-[#111722] border-[#0284C7]/40 dark:border-[#00F0FF]/40",
-      hoverLabelClass: "group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]",
-      icon: <span className="text-xs leading-none text-[#0284C7] dark:text-[#00F0FF]">🔎</span>,
+      icon: <Search size={16} strokeWidth={1.5} />,
       testId: "nav-research-btn",
       onClick: wrapMobileClose(onOpenResearch),
     },
     {
       id: "vision",
-      label: "VISION",
-      status: isVisionActive ? "ACTIVE" : "READY",
-      statusClass: "text-emerald-600 dark:text-emerald-400",
+      label: "Vision",
+      status: isVisionActive ? "Active" : "Ready",
+      statusClass: isVisionActive ? "text-[var(--myraa-positive)] font-medium" : undefined,
       active: isVisionActive || showVisionModal,
-      activeBorderClass:
-        "bg-emerald-50 dark:bg-[#111722] border-emerald-500/40",
-      hoverLabelClass: "group-hover:text-emerald-500",
-      icon: (
-        <span
-          className={`text-xs leading-none ${
-            isVisionActive ? "text-emerald-500" : "text-slate-400 dark:text-[#8994A6]"
-          }`}
-        >
-          👁
-        </span>
-      ),
+      icon: <Eye size={16} strokeWidth={1.5} />,
       testId: "nav-vision-btn",
       onClick: wrapMobileClose(onOpenVision),
     },
     {
       id: "agents",
-      label: "AGENTS",
-      status: "FLOW",
-      statusClass: "text-[#8B5CF6]",
+      label: "Agents",
+      status: "Flow",
       active: showAgentWorkspace,
-      activeBorderClass:
-        "bg-purple-50 dark:bg-[#111722] border-[#8B5CF6]/40",
-      hoverLabelClass: "group-hover:text-[#8B5CF6]",
-      icon: <span className="text-xs leading-none text-[#8B5CF6]">🤖</span>,
+      icon: <Bot size={16} strokeWidth={1.5} />,
       testId: "nav-agents-btn",
       onClick: wrapMobileClose(onOpenAgents),
     },
@@ -220,14 +201,10 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
       ? [
           {
             id: "plans",
-            label: "PLANS & DAG",
-            status: "LIVE",
-            statusClass: "text-sky-600 dark:text-[#00F0FF]",
+            label: "Plans & DAG",
+            status: "Live",
             active: showControlPlane,
-            activeBorderClass:
-              "bg-sky-50 dark:bg-[#111722] border-sky-500/40 dark:border-[#00F0FF]/40",
-            hoverLabelClass: "group-hover:text-sky-600 dark:group-hover:text-[#00F0FF]",
-            icon: <span className="text-xs leading-none text-sky-600 dark:text-[#00F0FF]">🧭</span>,
+            icon: <Workflow size={16} strokeWidth={1.5} />,
             testId: "nav-control-plane-btn",
             onClick: wrapMobileClose(onOpenControlPlane),
           },
@@ -235,13 +212,10 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
       : []),
     {
       id: "control",
-      label: "CONTROL",
-      status: "HUB",
+      label: "Control",
+      status: "Hub",
       active: showControlHub,
-      activeBorderClass:
-        "bg-amber-50 dark:bg-[#111722] border-amber-500/40",
-      hoverLabelClass: "group-hover:text-amber-500",
-      icon: <span className="text-xs leading-none text-amber-500">⚡</span>,
+      icon: <SlidersHorizontal size={16} strokeWidth={1.5} />,
       testId: "nav-control-btn",
       onClick: wrapMobileClose(onOpenControl),
     },
@@ -250,62 +224,54 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
   const settingsDefinitions: Array<{
     id: SettingsTabId;
     label: string;
-    icon: React.ComponentType<{ size?: number; className?: string }>;
+    icon: React.ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
     badge: string;
-    iconColor: string;
   }> = [
     {
       id: "general",
-      label: "GENERAL",
+      label: "General",
       icon: Power,
-      badge: themeMode === "light" ? "LIGHT" : "DARK",
-      iconColor: "text-[#0284C7] dark:text-[#00F0FF]",
+      badge: themeMode === "light" ? "Light" : "Dark",
     },
     {
       id: "personality",
-      label: "PERSONALITY",
-      icon: Sparkles,
-      badge: (voiceMode || "FRIENDLY").toUpperCase(),
-      iconColor: "text-cyan-500 dark:text-[#00F0FF]",
+      label: "Personality",
+      icon: Smile,
+      badge: formatModeLabel(voiceMode),
     },
     {
       id: "voice",
-      label: "VOICE",
+      label: "Voice",
       icon: Mic,
-      badge: wakeWordEnabled ? "WAKE ON" : "READY",
-      iconColor: "text-sky-500 dark:text-[#38BDF8]",
+      badge: wakeWordEnabled ? "Wake on" : "Ready",
     },
     {
       id: "system",
-      label: "SYSTEM",
+      label: "System",
       icon: Cpu,
-      badge: isRemoteHost ? "CLOUD" : "LOCAL",
-      iconColor: "text-indigo-500 dark:text-indigo-400",
+      badge: isRemoteHost ? "Cloud" : "Local",
     },
     {
       id: "security",
-      label: "SECURITY",
+      label: "Security",
       icon: ShieldCheck,
       badge: desktopGateInfo?.isConfigured
         ? desktopGateInfo.unlocked
-          ? "UNLOCKED"
-          : "LOCKED"
-        : "SAFE",
-      iconColor: "text-emerald-500 dark:text-emerald-400",
+          ? "Unlocked"
+          : "Locked"
+        : "Safe",
     },
     {
       id: "memory",
-      label: "MEMORY",
+      label: "Memory",
       icon: Brain,
-      badge: memoryCount > 0 ? `${memoryCount}` : "ACTIVE",
-      iconColor: "text-[#8B5CF6]",
+      badge: memoryCount > 0 ? `${memoryCount}` : "Active",
     },
     {
       id: "about",
-      label: "ABOUT",
+      label: "About",
       icon: Info,
       badge: "v2.5",
-      iconColor: "text-slate-500 dark:text-[#8994A6]",
     },
   ];
 
@@ -316,10 +282,7 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
       label: item.label,
       status: item.badge,
       active: showSettings && settingsRequestedTab === item.id,
-      activeBorderClass:
-        "bg-sky-50 dark:bg-[#111722] border-[#0284C7]/40 dark:border-[#00F0FF]/40",
-      hoverLabelClass: "group-hover:text-[#0284C7] dark:group-hover:text-[#00F0FF]",
-      icon: <Icon size={13} className={item.iconColor} />,
+      icon: <Icon size={16} strokeWidth={1.5} />,
       testId: `sidebar-settings-${item.id}-btn`,
       onClick: wrapMobileClose(() => onOpenSettingsSection(item.id)),
     };
@@ -330,22 +293,34 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
       key={row.id}
       type="button"
       data-testid={row.testId}
+      data-nav-label={row.label.toUpperCase()}
       onClick={row.onClick}
-      className={`w-full h-6 px-2 rounded-lg border text-left transition-colors flex items-center gap-1.5 lg:gap-2 group cursor-pointer ${
+      className={`w-full h-8 px-2.5 rounded-lg border text-left transition-colors duration-150 flex items-center gap-2 group cursor-pointer ${
         row.active
-          ? `${row.activeBorderClass} text-slate-900 dark:text-[#F4F7FB]`
-          : "border-transparent hover:bg-slate-100 dark:hover:bg-[#111722]/80 text-slate-600 dark:text-[#8994A6] hover:text-slate-900 dark:hover:text-[#F4F7FB]"
+          ? "bg-[var(--myraa-surface-raised)] border-[var(--myraa-border-hover)] text-[var(--myraa-text-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+          : "border-transparent hover:bg-[var(--myraa-surface-raised)]/70 text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)]"
       }`}
     >
-      <span className="w-4 h-4 shrink-0 flex items-center justify-center">{row.icon}</span>
       <span
-        className={`flex-1 min-w-0 truncate font-mono font-semibold tracking-wider text-slate-900 dark:text-[#F4F7FB] text-[10.5px] leading-none ${row.hoverLabelClass}`}
+        className={`w-4 h-4 shrink-0 flex items-center justify-center transition-colors duration-150 ${
+          row.active
+            ? "text-[var(--myraa-accent)]"
+            : "text-[var(--myraa-text-muted)] group-hover:text-[var(--myraa-text-secondary)]"
+        }`}
+      >
+        {row.icon}
+      </span>
+      <span
+        className={`flex-1 min-w-0 truncate text-[13px] leading-none ${
+          row.active ? "font-medium text-[var(--myraa-text-primary)]" : "font-normal"
+        }`}
       >
         {row.label}
       </span>
       <span
-        className={`w-12 lg:w-16 shrink-0 text-right text-[9px] font-mono leading-none tabular-nums whitespace-nowrap truncate ${
-          row.statusClass || "text-slate-500 dark:text-[#8994A6]"
+        className={`hidden lg:inline shrink-0 text-right text-xs font-mono leading-none tabular-nums whitespace-nowrap ${
+          row.statusClass ||
+          (row.active ? "text-[var(--myraa-accent)] font-medium" : "text-[var(--myraa-text-muted)]")
         }`}
       >
         {row.status}
@@ -357,39 +332,34 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
     <>
       {/* Mobile backdrop */}
       <div
-        className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs md:hidden"
+        className="fixed inset-0 z-40 bg-black/40 backdrop-blur-xs md:hidden"
         onClick={onCloseMobileSidebar}
         aria-hidden="true"
       />
 
       <aside
-        className="fixed inset-x-3 top-14 bottom-3 z-50 md:static md:inset-auto md:z-auto md:col-span-3 md:h-full flex flex-col gap-2 min-h-0 overflow-y-auto md:overflow-hidden"
+        className="fixed inset-x-3 top-16 bottom-3 z-50 md:static md:inset-auto md:z-auto md:col-span-3 md:h-full flex flex-col gap-3 min-h-0 overflow-y-auto md:overflow-hidden"
         aria-label="Sidebar Navigation and Settings"
         data-testid="left-sidebar"
       >
-        {/* TOP BOX: NAVIGATION */}
-        <div className="md:flex-[8] min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-2 overflow-y-auto">
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2 px-2 pb-1.5 border-b border-slate-200 dark:border-[#202938]/60">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-4 shrink-0 flex items-center justify-center">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#0284C7] dark:bg-[#00F0FF] shadow-[0_0_6px_#0284C7]" />
-                </span>
-                <span className="text-[10.5px] font-mono font-bold tracking-wider text-slate-500 dark:text-[#8994A6] uppercase truncate">
-                  NAVIGATION
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span className="w-12 lg:w-16 text-right text-[9.5px] font-mono text-slate-500 dark:text-[#8994A6] whitespace-nowrap">
-                  ONLINE
+        {/* TOP PANEL: NAVIGATION */}
+        <div className="md:flex-[8] min-h-0 flex flex-col justify-between myraa-surface rounded-2xl p-2 overflow-y-auto">
+          <div>
+            <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-2 mb-1 border-b border-[var(--myraa-border-subtle)]">
+              <span className="text-xs font-medium text-[var(--myraa-text-muted)] truncate">
+                Navigation
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs font-mono text-[var(--myraa-text-muted)] tabular-nums whitespace-nowrap">
+                  {navItems.length} modules
                 </span>
                 <button
                   type="button"
                   onClick={onCloseMobileSidebar}
-                  className="md:hidden p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:text-[#8994A6] dark:hover:text-[#F4F7FB] cursor-pointer"
+                  className="md:hidden p-1 rounded-md text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] cursor-pointer"
                   aria-label="Close sidebar"
                 >
-                  <X size={13} />
+                  <X size={16} strokeWidth={1.5} />
                 </button>
               </div>
             </div>
@@ -399,47 +369,41 @@ export const SidebarPanels: React.FC<SidebarPanelsProps> = ({
             </nav>
           </div>
 
-          <div className="px-2 pt-1.5 mt-1 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between gap-2 text-[9.5px] font-mono text-slate-500 dark:text-[#8994A6]">
-            <span>SYSTEM</span>
-            <span className="w-12 lg:w-16 text-right text-[#0284C7] dark:text-[#00F0FF]/90 font-medium tabular-nums whitespace-nowrap">
-              {navItems.length} ONLINE
-            </span>
+          <div className="px-2.5 pt-2 mt-2 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between gap-2 text-xs text-[var(--myraa-text-muted)]">
+            <span>Workspace</span>
+            <span className="font-mono text-[var(--myraa-positive)] tabular-nums">Online</span>
           </div>
         </div>
 
-        {/* BOTTOM BOX: SETTINGS */}
+        {/* BOTTOM PANEL: SETTINGS */}
         <div
-          className="md:flex-[7] min-h-0 flex flex-col justify-between neural-glass-panel rounded-2xl p-2 overflow-y-auto"
+          className="md:flex-[7] min-h-0 flex flex-col justify-between myraa-surface rounded-2xl p-2 overflow-y-auto"
           data-testid="sidebar-settings-panel"
         >
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2 px-2 pb-1.5 border-b border-slate-200 dark:border-[#202938]/60">
+          <div>
+            <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-2 mb-1 border-b border-[var(--myraa-border-subtle)]">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="w-4 shrink-0 flex items-center justify-center">
-                  <SettingsIcon size={12} className="text-[#0284C7] dark:text-[#00F0FF]" />
-                </span>
-                <span className="text-[10.5px] font-mono font-bold tracking-wider text-slate-500 dark:text-[#8994A6] uppercase truncate">
-                  SETTINGS
+                <SettingsIcon size={14} strokeWidth={1.5} className="text-[var(--myraa-text-muted)] shrink-0" />
+                <span className="text-xs font-medium text-[var(--myraa-text-muted)] truncate">
+                  Settings
                 </span>
               </div>
               <button
                 type="button"
                 onClick={wrapMobileClose(onOpenAllSettings)}
-                className="w-12 lg:w-16 shrink-0 text-right text-[9.5px] font-mono text-[#0284C7] dark:text-[#00F0FF] hover:underline cursor-pointer whitespace-nowrap"
+                className="text-xs font-medium text-[var(--myraa-accent)] hover:underline cursor-pointer whitespace-nowrap"
                 data-testid="sidebar-settings-config-btn"
               >
-                CONFIG
+                All settings
               </button>
             </div>
 
             <div className="space-y-0.5">{settingsItems.map(renderRow)}</div>
           </div>
 
-          <div className="px-2 pt-1.5 mt-1 border-t border-slate-200 dark:border-[#202938]/60 flex items-center justify-between gap-2 text-[9.5px] font-mono text-slate-500 dark:text-[#8994A6]">
-            <span>PREFERENCES</span>
-            <span className="w-12 lg:w-16 text-right text-[#0284C7] dark:text-[#00F0FF]/90 font-medium tabular-nums whitespace-nowrap">
-              {settingsItems.length} ITEMS
-            </span>
+          <div className="px-2.5 pt-2 mt-2 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between gap-2 text-xs text-[var(--myraa-text-muted)]">
+            <span>Preferences</span>
+            <span className="font-mono tabular-nums">{settingsItems.length} sections</span>
           </div>
         </div>
       </aside>

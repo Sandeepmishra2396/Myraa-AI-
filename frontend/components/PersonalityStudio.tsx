@@ -976,7 +976,7 @@ export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
             onClick={handleSave}
             disabled={!dirty || saving}
             data-testid="personality-save-btn"
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 via-sky-500 to-cyan-500 text-xs font-mono font-semibold text-white shadow-md hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer inline-flex items-center gap-1.5"
+            className="h-9 px-4 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] text-xs font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity duration-150 cursor-pointer inline-flex items-center gap-1.5"
           >
             {saving ? (
               <>

@@ -72,34 +72,31 @@ export function ApiKeyGate({ children }: { children: ReactNode }) {
   if (phase === "ready") return <>{children}</>;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-50 text-slate-900 dark:bg-[#050509] dark:text-white">
-      {/* Ambient glows to match the app's aesthetic */}
-      <div className="pointer-events-none absolute -left-40 -top-40 h-[420px] w-[420px] rounded-full bg-indigo-500/10 dark:bg-indigo-700/20 blur-[130px]" />
-      <div className="pointer-events-none absolute -bottom-40 -right-40 h-[480px] w-[480px] rounded-full bg-cyan-500/10 dark:bg-cyan-700/15 blur-[150px]" />
-
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[var(--myraa-bg-color)] text-[var(--myraa-text-primary)] p-4">
       {phase === "checking" ? (
-        <div className="flex flex-col items-center gap-4 text-slate-500 dark:text-white/60">
-          <Loader2 className="h-7 w-7 animate-spin text-indigo-500" />
-          <span className="text-sm tracking-wide">Starting MYRAA…</span>
+        <div className="flex flex-col items-center gap-3 text-[var(--myraa-text-muted)]">
+          <Loader2 className="h-6 w-6 animate-spin text-[var(--myraa-accent)]" strokeWidth={1.5} />
+          <span className="text-sm">Starting MYRAA</span>
         </div>
       ) : (
         <form
           onSubmit={submit}
-          className="relative z-10 w-[min(92vw,460px)] rounded-3xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-white/[0.04] p-8 shadow-2xl backdrop-blur-2xl text-slate-900 dark:text-white"
+          className="relative z-10 w-[min(92vw,440px)] rounded-2xl myraa-surface-elevated p-8 text-[var(--myraa-text-primary)]"
         >
           <div className="mb-6 flex flex-col items-center text-center">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 dark:from-indigo-500/30 dark:to-cyan-500/20 ring-1 ring-slate-200 dark:ring-white/10">
-              <KeyRound className="h-6 w-6 text-indigo-600 dark:text-indigo-200" />
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] text-[var(--myraa-accent)]">
+              <KeyRound className="h-5 w-5" strokeWidth={1.5} />
             </div>
-            <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Welcome to MYRAA</h1>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-white/55">
-              MYRAA runs on your own Google Gemini API key. Paste it below to get
-              started — it stays on this computer and is never shared.
+            <h1 className="text-xl font-medium tracking-tight text-[var(--myraa-text-primary)] font-display">
+              Connect your Gemini key
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--myraa-text-secondary)]">
+              MYRAA runs on your own Google Gemini API key. It stays on this computer and is never shared.
             </p>
           </div>
 
-          <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-white/40">
-            Gemini API / Auth key
+          <label className="mb-1.5 block text-xs font-medium text-[var(--myraa-text-secondary)]">
+            Gemini API or Auth key
           </label>
           <input
             type="password"
@@ -108,11 +105,11 @@ export function ApiKeyGate({ children }: { children: ReactNode }) {
             onChange={(e) => setValue(e.target.value)}
             placeholder="AIza… or AQ.…"
             spellCheck={false}
-            className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-black/40 px-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-white/40 outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+            className="w-full h-10 rounded-lg border border-[var(--myraa-border)] bg-[var(--myraa-surface-raised)] px-3.5 text-sm font-mono text-[var(--myraa-text-primary)] placeholder:text-[var(--myraa-text-muted)] outline-none transition-colors duration-150 focus:border-[var(--myraa-accent)]"
           />
 
           {error && (
-            <p className="mt-3 rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300 ring-1 ring-red-500/20">
+            <p className="mt-3 rounded-lg bg-[var(--myraa-negative)]/10 border border-[var(--myraa-negative)]/25 px-3 py-2 text-xs text-[var(--myraa-negative)]">
               {error}
             </p>
           )}
@@ -120,28 +117,28 @@ export function ApiKeyGate({ children }: { children: ReactNode }) {
           <button
             type="submit"
             disabled={submitting || !value.trim()}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-3 text-sm font-semibold text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+            className="mt-5 flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] px-4 text-sm font-medium transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
           >
             {submitting ? (
               <>
-                <Loader2 className="h-4 w-4 animate-spin" /> Verifying…
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} /> Verifying
               </>
             ) : (
               <>Continue</>
             )}
           </button>
 
-          <div className="mt-5 flex items-center justify-between text-xs text-slate-500 dark:text-white/40">
+          <div className="mt-5 flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> Stored locally only
+              <ShieldCheck className="h-4 w-4 text-[var(--myraa-positive)]" strokeWidth={1.5} /> Stored locally only
             </span>
             <a
               href="https://aistudio.google.com/app/apikey"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-300 font-medium transition hover:underline"
+              className="inline-flex items-center gap-1 text-[var(--myraa-accent)] font-medium hover:underline"
             >
-              Get a free key <ExternalLink className="h-3.5 w-3.5" />
+              Get a free key <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
             </a>
           </div>
         </form>

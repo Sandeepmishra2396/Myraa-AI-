@@ -176,67 +176,45 @@ export const MyraaCoreVisualizer: React.FC<MyraaCoreVisualizerProps> = ({
       const centerX = width / 2;
 
       // ==========================================
-      // 1. DRAW GRAND STAGE VOLUMETRIC PROJECTOR BEAM (Cinematic Glow Backlight)
+      // 1. QUIET TONAL STAGE SPOTLIGHT (Audio-reactive when speaking/listening)
       // ==========================================
       ctx.save();
-      const projectorCenterY = height + 40;
-      const baseDiameterX = 280 * s;
-
-      // Volumetric light beams shooting up from projector base
-      const conicalBeamGrad = ctx.createLinearGradient(centerX, height * 0.25, centerX, height);
-      conicalBeamGrad.addColorStop(0, "rgba(0,0,0,0)");
-      conicalBeamGrad.addColorStop(0.4, colors.primary.replace("1)", "0.03)"));
-      conicalBeamGrad.addColorStop(0.75, colors.primary.replace("1)", "0.08)"));
-      conicalBeamGrad.addColorStop(1, colors.secondary.replace("0.8)", "0.18)"));
-
-      ctx.fillStyle = conicalBeamGrad;
-      ctx.beginPath();
-      ctx.moveTo(centerX - baseDiameterX * 0.35, projectorCenterY - 145);
-      ctx.lineTo(centerX + baseDiameterX * 0.35, projectorCenterY - 145);
-      ctx.lineTo(centerX + baseDiameterX * 1.5, height);
-      ctx.lineTo(centerX - baseDiameterX * 1.5, height);
-      ctx.closePath();
-      ctx.fill();
+      const stageRadius = Math.max(width, height) * 0.42;
+      const spotlightAlpha = 0.04 + speechVolumeRef.current * 0.08;
+      const radialSpot = ctx.createRadialGradient(
+        centerX,
+        height * 0.52,
+        10,
+        centerX,
+        height * 0.52,
+        stageRadius
+      );
+      radialSpot.addColorStop(0, colors.primary.replace("1)", `${spotlightAlpha})`));
+      radialSpot.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = radialSpot;
+      ctx.fillRect(0, 0, width, height);
       ctx.restore();
 
       // ==========================================
-      // 2. MINIMALIST ATMOSPHERE NEURAL FIELDS (SUBTLE GLITCH)
+      // 2. SUBTLE LIVE PARTICLES (Only active when listening/speaking/connecting)
       // ==========================================
-      const applyGlitch = (state === "connecting" && Math.random() < 0.1) || (Math.random() < 0.005);
-      if (applyGlitch) {
-        ctx.save();
-        ctx.translate((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 2);
-        ctx.fillStyle = Math.random() < 0.5 ? "rgba(236,72,153,0.03)" : "rgba(34,211,238,0.03)";
-        ctx.fillRect(0, 0, width, height);
-      }
+      if (state === "listening" || state === "speaking" || state === "connecting") {
+        particlesRef.current.forEach((p) => {
+          const riseSpeed = p.speed * (1 + speechVolumeRef.current * 1.8);
+          p.y -= riseSpeed;
+          p.x += Math.sin(p.y * 0.015 + p.size) * 0.35;
+          const currentOpacity = p.opacity * Math.max(0, p.y / height);
 
-      // ==========================================
-      // 3. UPDATE AND DRAW HOLOGRAM NEURAL PARTICLES RISING (Cinematic Stardust)
-      // ==========================================
-      particlesRef.current.forEach((p) => {
-        const riseSpeed = p.speed * (1 + speechVolumeRef.current * 1.8);
-        p.y -= riseSpeed;
-        
-        // Horizontal drift sway
-        p.x += Math.sin(p.y * 0.015 + p.size) * 0.4;
-        
-        // Transparency matches base lift height
-        const currentOpacity = p.opacity * Math.max(0, p.y / height);
+          if (p.y < height * 0.14) {
+            p.y = height + Math.random() * 30;
+            p.x = Math.random() * width;
+          }
 
-        // Recirculate particle if it reaches up too high near her crown
-        if (p.y < height * 0.12) {
-          p.y = height + Math.random() * 30;
-          p.x = Math.random() * width;
-        }
-
-        ctx.fillStyle = colors.primary.replace("1)", `${currentOpacity * 0.45})`);
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.size * s, 0, Math.PI * 2);
-        ctx.fill();
-      });
-
-      if (applyGlitch) {
-        ctx.restore();
+          ctx.fillStyle = colors.primary.replace("1)", `${currentOpacity * 0.35})`);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size * s, 0, Math.PI * 2);
+          ctx.fill();
+        });
       }
 
       animationRef.current = requestAnimationFrame(render);
@@ -286,24 +264,18 @@ export const MyraaCoreVisualizer: React.FC<MyraaCoreVisualizerProps> = ({
 
   return (
     <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
-      {/* 1. Behind Overlay / Atmospheric Backlight Glow (Z-index 0) */}
+      {/* 1. Quiet Tonal Stage Backdrop (Z-index 0) */}
       <div className="absolute inset-0 bg-transparent flex items-center justify-center pointer-events-none z-0">
-        <div className={`w-[500px] h-[500px] rounded-full blur-[140px] opacity-25 bg-gradient-to-tr transition-all duration-1000 ${
-          getPresenceAura().gradient
-        }`} />
+        <div className="w-[420px] h-[420px] rounded-full opacity-35 bg-[radial-gradient(circle,var(--myraa-accent-soft)_0%,transparent_70%)] transition-opacity duration-500" />
       </div>
 
       {/* 2. Modular Character Presence Renderer (Z-index 10) */}
       <div 
         id="myraa-animated-presence"
         ref={presenceRef}
-        className="absolute z-10 w-full h-full flex items-center justify-center pointer-events-auto transition-all duration-700"
+        className="absolute z-10 w-full h-full flex items-center justify-center pointer-events-auto"
         style={avatarMode !== "image" ? { containerType: "size" } : undefined}
       >
-        {/* ================================================================ */}
-        {/* AVATAR STAGE: 16:9 landscape frame fits centered in center area */}
-        {/* Avatar image is centered+contained; video/vrm use aspect frame  */}
-        {/* ================================================================ */}
         <div
           className={`relative ${
             avatarMode === "image"
@@ -316,16 +288,6 @@ export const MyraaCoreVisualizer: React.FC<MyraaCoreVisualizerProps> = ({
               : undefined
           }
         >
-          {/* Ambient glow aura behind avatar */}
-          <div className={`absolute inset-0 blur-[30px] opacity-20 pointer-events-none mix-blend-screen transition-all duration-700 ${
-            avatarMode !== "image" ? "rounded-[2rem]" : ""
-          } ${getPresenceAura().outer}`} />
-
-          {/* Subtle Cyan / Blue Holographic Aura behind character (Light & Dark theme compatible) */}
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-            <div className="w-[85%] h-[85%] rounded-full blur-[45px] opacity-40 bg-gradient-to-tr from-cyan-400/40 via-sky-400/30 to-blue-500/25 pointer-events-none" />
-          </div>
-
           {/* Modular Avatar Renderer (Living Interface States) */}
           <AvatarRenderer
             characterState={characterState}
@@ -340,15 +302,10 @@ export const MyraaCoreVisualizer: React.FC<MyraaCoreVisualizerProps> = ({
             hasError={hasError}
             errorText={errorText}
           />
-
-          {/* Faint cybernetic visual edge grid guard (video/vrm frame only) */}
-          {avatarMode !== "image" && (
-            <div className="absolute inset-0 rounded-[2rem] border border-cyan-400/10 pointer-events-none" />
-          )}
         </div>
       </div>
 
-      {/* 3. Foreground Hover-Responsive Canvas for glowing particles (Holographic Overlay Z-index 20) */}
+      {/* 3. Foreground Audio-Reactive Canvas (Z-index 20) */}
       <canvas
         id="myraa-hologram-living-canvas"
         ref={canvasRef}

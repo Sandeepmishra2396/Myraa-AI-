@@ -19,6 +19,10 @@ import {
   ArrowDown,
   CornerDownLeft,
   AlertCircle,
+  Eye,
+  Folder,
+  Brain,
+  HelpCircle,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -71,10 +75,10 @@ export interface ChatInterfaceProps {
 }
 
 const QUICK_PROMPTS = [
-  { label: "Analyze screen", icon: "👁️", prompt: "Analyze my current screen and tell me what you see." },
-  { label: "Project overview", icon: "📁", prompt: "Give me an overview of our current project status." },
-  { label: "Recall memories", icon: "🧠", prompt: "What recent preferences or context do you remember about me?" },
-  { label: "What can you do?", icon: "✨", prompt: "What are your core capabilities as MYRAA AI?" },
+  { label: "Analyze screen", Icon: Eye, prompt: "Analyze my current screen and tell me what you see." },
+  { label: "Project overview", Icon: Folder, prompt: "Give me an overview of our current project status." },
+  { label: "Recall memories", Icon: Brain, prompt: "What recent preferences or context do you remember about me?" },
+  { label: "Capabilities", Icon: HelpCircle, prompt: "What are your core capabilities as MYRAA AI?" },
 ];
 
 export const ChatInterface: React.FC<ChatInterfaceProps> = ({
@@ -374,19 +378,20 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             onClick={onClose}
-            className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm transition-opacity pointer-events-auto"
+            className="absolute inset-0 bg-black/40 backdrop-blur-xs pointer-events-auto"
             data-testid="chat-backdrop"
           />
 
-          {/* Slide-over Container — Light Blue and White Aurora Glass Panel */}
+          {/* Slide-over Container */}
           <motion.div
             key="chat-slideover-panel"
             initial={{ x: "100%" }}
             animate={{ x: 0 }}
             exit={{ x: "100%" }}
-            transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-            className="absolute inset-y-0 right-0 w-full max-w-xl md:max-w-2xl neural-glass-panel border-l border-[#38bdf8]/20 dark:border-[#202938] text-slate-900 dark:text-slate-100 backdrop-blur-3xl flex flex-col shadow-2xl pointer-events-auto"
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            className="absolute inset-y-0 right-0 w-full max-w-xl md:max-w-2xl myraa-surface-elevated border-l border-[var(--myraa-border)] text-[var(--myraa-text-primary)] flex flex-col pointer-events-auto"
             data-testid="myraa-chat-interface"
             onDragOver={(e) => {
               e.preventDefault();
@@ -401,107 +406,103 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
           >
             {/* DRAG-AND-DROP OVERLAY INDICATOR */}
             {isDragging && (
-              <div className="absolute inset-0 bg-sky-500/10 backdrop-blur-md border-2 border-dashed border-sky-400 z-50 flex flex-col items-center justify-center pointer-events-none">
-                <Paperclip size={40} className="text-sky-500 animate-bounce mb-2" />
-                <p className="font-semibold text-sky-700 dark:text-sky-300">Drop files to attach to chat</p>
-                <p className="text-xs text-sky-600/80 dark:text-sky-400/80">Images, documents, code files supported</p>
+              <div className="absolute inset-0 bg-[var(--myraa-accent-soft)] backdrop-blur-xs border-2 border-dashed border-[var(--myraa-accent)] z-50 flex flex-col items-center justify-center pointer-events-none">
+                <Paperclip size={32} strokeWidth={1.5} className="text-[var(--myraa-accent)] mb-2" />
+                <p className="text-sm font-medium text-[var(--myraa-text-primary)]">Drop files to attach</p>
+                <p className="text-xs text-[var(--myraa-text-secondary)]">Images, documents, and code files supported</p>
               </div>
             )}
 
-            {/* 1. PREMIUM CHAT HEADER */}
-            <div className="px-5 py-4 border-b border-[#38bdf8]/20 dark:border-[#202938] flex items-center justify-between shrink-0 bg-white/40 dark:bg-[#0B0F17]/40 backdrop-blur-md">
+            {/* 1. CHAT HEADER */}
+            <div className="px-5 py-4 border-b border-[var(--myraa-border-subtle)] flex items-center justify-between shrink-0 bg-[var(--myraa-surface)]">
               <div className="flex items-center gap-3">
-                {/* Glowing Avatar Hologram Badge */}
                 <div className="relative">
-                  <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-sky-400/20 via-sky-300/30 to-blue-500/20 border border-sky-400/40 flex items-center justify-center shadow-[0_0_15px_rgba(14,165,233,0.2)]">
-                    <Sparkles size={20} className="text-sky-600 dark:text-sky-400 animate-pulse" />
+                  <div className="w-10 h-10 rounded-xl bg-[var(--myraa-surface-raised)] border border-[var(--myraa-border)] flex items-center justify-center text-[var(--myraa-accent)]">
+                    <Bot size={20} strokeWidth={1.5} />
                   </div>
-                  {/* Status Ring Dot */}
                   <span
-                    className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-white dark:border-[#0B0F17] ${
-                      sessionState === "speaking"
-                        ? "bg-purple-500 shadow-[0_0_8px_#a855f7]"
-                        : sessionState === "listening"
-                        ? "bg-sky-400 shadow-[0_0_8px_#38bdf8] animate-ping"
+                    className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--myraa-surface)] ${
+                      sessionState === "speaking" || sessionState === "listening"
+                        ? "bg-[var(--myraa-accent)]"
                         : characterState === "thinking"
-                        ? "bg-blue-500 animate-spin"
-                        : "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                        ? "bg-[var(--myraa-warning)]"
+                        : "bg-[var(--myraa-positive)]"
                     }`}
                   />
                 </div>
 
                 <div>
                   <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-bold tracking-tight text-slate-900 dark:text-white font-sans">
-                      MYRAA AI
+                    <h2 className="text-sm font-medium text-[var(--myraa-text-primary)] font-sans">
+                      MYRAA
                     </h2>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-700 dark:text-sky-400 border border-sky-400/30 font-semibold tracking-wider">
+                    <span className="text-xs font-mono px-2 py-0.5 rounded-md bg-[var(--myraa-surface-raised)] text-[var(--myraa-accent)] border border-[var(--myraa-border)]">
                       {sessionState === "speaking"
-                        ? "SPEAKING"
+                        ? "Speaking"
                         : sessionState === "listening"
-                        ? "LISTENING"
+                        ? "Listening"
                         : characterState === "thinking"
-                        ? "THINKING"
-                        : "READY"}
+                        ? "Thinking"
+                        : "Ready"}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">
-                    Gemini 2.0 Live Multimodal Voice & Reasoning
+                  <p className="text-xs text-[var(--myraa-text-muted)] font-mono mt-0.5">
+                    Gemini Live multimodal conversation
                   </p>
                 </div>
               </div>
 
               {/* Header Action Controls */}
               <div className="flex items-center gap-1">
-                {/* Voice Audio Mute Toggle */}
                 <button
                   type="button"
                   onClick={() => setIsVoiceMuted(!isVoiceMuted)}
-                  className={`p-2 rounded-xl transition cursor-pointer ${
+                  className={`h-8 w-8 flex items-center justify-center rounded-lg transition-colors duration-150 cursor-pointer ${
                     isVoiceMuted
-                      ? "bg-rose-500/10 text-rose-500 border border-rose-400/30"
-                      : "text-slate-500 hover:text-sky-600 hover:bg-sky-500/10"
+                      ? "bg-[var(--myraa-negative)]/10 text-[var(--myraa-negative)] border border-[var(--myraa-negative)]/30"
+                      : "text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)]"
                   }`}
                   title={isVoiceMuted ? "Unmute spoken voice response" : "Mute spoken voice response"}
                   data-testid="chat-voice-mute-btn"
                 >
-                  {isVoiceMuted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                  {isVoiceMuted ? <VolumeX size={16} strokeWidth={1.5} /> : <Volume2 size={16} strokeWidth={1.5} />}
                 </button>
 
-                {/* Copy Full Transcript */}
                 <button
                   type="button"
                   onClick={handleCopyTranscript}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-sky-600 hover:bg-sky-500/10 transition cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer shrink-0"
                   title="Copy complete transcript to clipboard"
                   data-testid="chat-copy-transcript-btn"
                 >
-                  {copiedTranscript ? <Check size={15} className="text-emerald-500 shrink-0" /> : <Copy size={15} className="shrink-0" />}
+                  {copiedTranscript ? (
+                    <Check size={15} strokeWidth={1.5} className="text-[var(--myraa-positive)] shrink-0" />
+                  ) : (
+                    <Copy size={15} strokeWidth={1.5} className="shrink-0" />
+                  )}
                   <span className="hidden sm:inline whitespace-nowrap">
                     {copiedTranscript ? "Copied" : "Copy Transcript"}
                   </span>
                 </button>
 
-                {/* Clear Conversation */}
                 <button
                   type="button"
                   onClick={onClearMessages}
-                  className="p-2 rounded-xl text-slate-500 hover:text-rose-500 hover:bg-rose-500/10 transition cursor-pointer"
+                  className="h-8 w-8 flex items-center justify-center rounded-lg text-[var(--myraa-text-muted)] hover:text-[var(--myraa-negative)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer"
                   title="Clear conversation"
                   data-testid="chat-clear-btn"
                 >
-                  <RotateCcw size={16} />
+                  <RotateCcw size={16} strokeWidth={1.5} />
                 </button>
 
-                {/* Close Slide-Over */}
                 <button
                   type="button"
                   onClick={onClose}
-                  className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/50 dark:hover:bg-slate-800 transition cursor-pointer"
+                  className="h-8 w-8 flex items-center justify-center rounded-lg text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer"
                   title="Close Chat panel (Esc)"
                   data-testid="chat-close-btn"
                 >
-                  <X size={18} className="pointer-events-none" />
+                  <X size={16} strokeWidth={1.5} className="pointer-events-none" />
                 </button>
               </div>
             </div>
@@ -512,25 +513,25 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 role={copyNotice.kind === "error" ? "alert" : "status"}
                 aria-live="polite"
                 data-testid="chat-copy-notice"
-                className={`mx-4 mt-2 px-3 py-1.5 rounded-xl text-xs font-mono flex items-center gap-1.5 ${
+                className={`mx-4 mt-3 px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border ${
                   copyNotice.kind === "success"
-                    ? "bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
-                    : "bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300"
+                    ? "bg-[var(--myraa-positive)]/10 border-[var(--myraa-positive)]/25 text-[var(--myraa-positive)]"
+                    : "bg-[var(--myraa-negative)]/10 border-[var(--myraa-negative)]/25 text-[var(--myraa-negative)]"
                 }`}
               >
-                {copyNotice.kind === "success" ? <Check size={13} /> : <AlertCircle size={13} />}
+                {copyNotice.kind === "success" ? <Check size={14} strokeWidth={1.5} /> : <AlertCircle size={14} strokeWidth={1.5} />}
                 <span>{copyNotice.message}</span>
               </div>
             )}
             <div
               ref={scrollContainerRef}
               onScroll={handleScroll}
-              className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 relative scroll-smooth"
+              className="flex-1 overflow-y-auto p-5 space-y-4 relative scroll-smooth"
             >
-              {/* Session Start Watermark */}
-              <div className="flex items-center justify-center my-2">
-                <span className="text-[10px] font-mono uppercase tracking-widest text-slate-600 dark:text-slate-400 bg-sky-50/80 dark:bg-slate-900/50 px-3 py-1 rounded-full border border-sky-200/80 dark:border-[#38bdf8]/15 font-medium">
-                  Today · Aurora Neural Live Session
+              {/* Session Start Marker */}
+              <div className="flex items-center justify-center my-1">
+                <span className="text-xs font-mono text-[var(--myraa-text-muted)] bg-[var(--myraa-surface-raised)] px-3 py-1 rounded-md border border-[var(--myraa-border-subtle)]">
+                  Today · Live session
                 </span>
               </div>
 
@@ -543,24 +544,24 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 return (
                   <motion.div
                     key={message.id}
-                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    transition={{ duration: 0.2 }}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                     className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
                     data-testid={isUser ? "chat-message-user" : "chat-message-model"}
                   >
                     {/* Role Label & Timestamp Header */}
-                    <div className="flex items-center gap-1.5 mb-1 px-1 text-[10px] font-mono text-slate-600 dark:text-slate-400 font-medium">
+                    <div className="flex items-center gap-1.5 mb-1 px-1 text-xs font-mono text-[var(--myraa-text-muted)] tabular-nums">
                       {isUser ? (
                         <>
                           <span>{formatTime(message.timestamp)}</span>
-                          <span className="font-semibold text-sky-700 dark:text-sky-400">YOU</span>
-                          <User size={11} className="text-sky-600" />
+                          <span className="font-medium text-[var(--myraa-text-secondary)]">You</span>
+                          <User size={12} strokeWidth={1.5} />
                         </>
                       ) : (
                         <>
-                          <Bot size={11} className="text-sky-600" />
-                          <span className="font-semibold text-sky-700 dark:text-sky-400">MYRAA</span>
+                          <Bot size={12} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
+                          <span className="font-medium text-[var(--myraa-accent)]">MYRAA</span>
                           <span>·</span>
                           <span>{formatTime(message.timestamp)}</span>
                         </>
@@ -569,10 +570,10 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
 
                     {/* Message Bubble Body */}
                     <div
-                      className={`relative group max-w-[88%] sm:max-w-[82%] text-sm font-sans leading-relaxed transition-all duration-200 ${
+                      className={`relative group max-w-[88%] sm:max-w-[82%] text-sm font-sans leading-relaxed ${
                         isUser
-                          ? "bg-gradient-to-r from-sky-500 via-sky-600 to-blue-600 text-white shadow-md shadow-sky-500/15 rounded-2xl rounded-tr-xs p-3.5 sm:p-4"
-                          : "neural-glass-elevated border border-sky-200/80 dark:border-[#38bdf8]/25 text-slate-900 dark:text-slate-100 shadow-md shadow-sky-400/5 rounded-2xl rounded-tl-xs p-3.5 sm:p-4"
+                          ? "bg-[#0369A1] dark:bg-[#1E3A5F] text-white rounded-2xl rounded-tr-xs p-3.5 sm:p-4"
+                          : "myraa-surface-subtle text-[var(--myraa-text-primary)] rounded-2xl rounded-tl-xs p-3.5 sm:p-4"
                       }`}
                     >
                       {/* Attached Files inside Message Bubble */}
@@ -581,19 +582,19 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                           {message.attachments.map((att) => (
                             <div
                               key={att.id}
-                              className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-xs font-mono border ${
+                              className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-mono border ${
                                 isUser
                                   ? "bg-white/15 border-white/25 text-white"
-                                  : "bg-sky-50/80 dark:bg-slate-800/80 border-[#38bdf8]/30 text-slate-700 dark:text-slate-200"
+                                  : "bg-[var(--myraa-surface)] border-[var(--myraa-border)] text-[var(--myraa-text-primary)]"
                               }`}
                             >
                               {att.type.startsWith("image/") ? (
-                                <ImageIcon size={13} className="shrink-0 text-sky-300" />
+                                <ImageIcon size={13} strokeWidth={1.5} className="shrink-0" />
                               ) : (
-                                <FileText size={13} className="shrink-0 text-sky-300" />
+                                <FileText size={13} strokeWidth={1.5} className="shrink-0" />
                               )}
                               <span className="max-w-[140px] truncate font-medium">{att.name}</span>
-                              <span className="text-[10px] opacity-75">({formatFileSize(att.size)})</span>
+                              <span className="text-xs opacity-75 tabular-nums">({formatFileSize(att.size)})</span>
                             </div>
                           ))}
                         </div>
@@ -604,49 +605,46 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
 
                       {/* Streaming Indicator */}
                       {message.status === "streaming" && (
-                        <div className="mt-2 flex items-center gap-1.5 text-xs text-sky-500">
-                          <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-ping" />
-                          <span className="font-mono text-[11px] animate-pulse">Generating response...</span>
+                        <div className="mt-2 flex items-center gap-2 text-xs text-[var(--myraa-accent)]">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[var(--myraa-accent)] myraa-live-pulse" />
+                          <span className="font-mono">Generating response</span>
                         </div>
                       )}
 
                       {/* Assistant Bubble Actions Bar */}
                       {!isUser && (
-                        <div className="mt-2.5 pt-2 border-t border-[#38bdf8]/15 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                        <div className="mt-2.5 pt-2 border-t border-[var(--myraa-border-subtle)] flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
                           <div className="flex items-center gap-1">
-                            {/* Copy button */}
                             <button
                               type="button"
                               onClick={() => handleCopyMessage(message.id, message.content)}
-                              className="p-1 rounded-md hover:bg-sky-500/10 hover:text-sky-700 dark:hover:text-sky-400 transition cursor-pointer"
+                              className="p-1.5 rounded-md hover:bg-[var(--myraa-surface)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer"
                               title="Copy message"
                             >
-                              {isCopied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+                              {isCopied ? <Check size={13} strokeWidth={1.5} className="text-[var(--myraa-positive)]" /> : <Copy size={13} strokeWidth={1.5} />}
                             </button>
 
-                            {/* Speak Aloud button */}
                             <button
                               type="button"
                               onClick={() => handleSpeakAloud(message.content)}
-                              className="p-1 rounded-md hover:bg-sky-500/10 hover:text-sky-700 dark:hover:text-sky-400 transition cursor-pointer"
+                              className="p-1.5 rounded-md hover:bg-[var(--myraa-surface)] hover:text-[var(--myraa-text-primary)] transition-colors duration-150 cursor-pointer"
                               title="Read response aloud"
                             >
-                              <Volume2 size={12} />
+                              <Volume2 size={13} strokeWidth={1.5} />
                             </button>
                           </div>
 
-                          {/* Like reaction */}
                           <button
                             type="button"
                             onClick={() => toggleLike(message.id)}
-                            className={`p-1 rounded-md transition cursor-pointer ${
+                            className={`p-1.5 rounded-md transition-colors duration-150 cursor-pointer ${
                               isLiked
-                                ? "text-sky-600 dark:text-sky-400 font-bold bg-sky-500/10"
-                                : "hover:bg-sky-500/10 hover:text-sky-700 dark:hover:text-sky-400"
+                                ? "text-[var(--myraa-accent)] bg-[var(--myraa-accent-soft)]"
+                                : "hover:bg-[var(--myraa-surface)] hover:text-[var(--myraa-text-primary)]"
                             }`}
                             title={isLiked ? "Helpful" : "Mark as helpful"}
                           >
-                            <ThumbsUp size={12} />
+                            <ThumbsUp size={13} strokeWidth={1.5} />
                           </button>
                         </div>
                       )}
@@ -660,89 +658,87 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 <motion.div
                   initial={{ opacity: 0, y: 5 }}
                   animate={{ opacity: 1, y: 0 }}
-                  className="flex items-center gap-2 neural-glass-subtle px-3.5 py-2.5 rounded-2xl max-w-xs border border-sky-400/25"
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                  className="flex items-center gap-2 myraa-surface-subtle px-3.5 py-2.5 rounded-xl max-w-xs"
                 >
-                  <div className="flex gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-bounce" style={{ animationDelay: "0ms" }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-bounce" style={{ animationDelay: "150ms" }} />
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 animate-bounce" style={{ animationDelay: "300ms" }} />
-                  </div>
-                  <span className="text-xs font-mono text-sky-700 dark:text-sky-400 font-medium">MYRAA is thinking...</span>
+                  <span className="w-2.5 h-2.5 rounded-full border-2 border-[var(--myraa-accent)] border-t-transparent animate-spin" />
+                  <span className="text-xs font-mono text-[var(--myraa-text-secondary)]">MYRAA is thinking</span>
                 </motion.div>
               )}
 
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Scroll-To-Bottom Floating Pill */}
+            {/* Scroll-To-Bottom Button */}
             {showScrollBottom && (
               <div className="absolute bottom-36 right-6 z-20">
                 <button
                   type="button"
                   onClick={() => scrollToBottom("smooth")}
-                  className="neural-glass-elevated p-2 rounded-full shadow-lg border border-sky-400/30 text-sky-700 dark:text-sky-400 hover:scale-105 transition cursor-pointer flex items-center gap-1.5 text-xs font-mono font-medium"
+                  className="myraa-surface-elevated px-3 h-8 rounded-lg text-[var(--myraa-accent)] hover:bg-[var(--myraa-surface-raised)] transition-colors duration-150 cursor-pointer flex items-center gap-1.5 text-xs font-medium"
                   title="Scroll to latest messages"
                 >
-                  <ArrowDown size={14} />
+                  <ArrowDown size={14} strokeWidth={1.5} />
                   <span>Latest</span>
                 </button>
               </div>
             )}
 
-            {/* 3. QUICK PROMPT PILLS SHELF */}
-            <div className="px-5 py-2 border-t border-[#38bdf8]/15 dark:border-[#202938] bg-white/30 dark:bg-[#0B0F17]/30 shrink-0 overflow-x-auto no-scrollbar">
+            {/* 3. QUICK PROMPT SHELF */}
+            <div className="px-5 py-2.5 border-t border-[var(--myraa-border-subtle)] bg-[var(--myraa-surface)] shrink-0 overflow-x-auto no-scrollbar">
               <div className="flex items-center gap-2 min-w-max">
-                <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400 flex items-center gap-1 font-semibold">
-                  <Sparkles size={11} className="text-sky-600 dark:text-sky-500" />
-                  SUGGESTIONS:
+                <span className="text-xs text-[var(--myraa-text-muted)] font-medium">
+                  Prompts
                 </span>
-                {QUICK_PROMPTS.map((qp, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => handleSend(qp.prompt)}
-                    className="neural-pill text-xs font-sans px-2.5 py-1 rounded-xl text-slate-800 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-400 hover:border-sky-400/40 transition cursor-pointer flex items-center gap-1.5 font-medium"
-                  >
-                    <span>{qp.icon}</span>
-                    <span>{qp.label}</span>
-                  </button>
-                ))}
+                {QUICK_PROMPTS.map((qp, idx) => {
+                  const Icon = qp.Icon;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleSend(qp.prompt)}
+                      className="myraa-control text-xs font-sans h-7 px-2.5 rounded-lg text-[var(--myraa-text-secondary)] hover:text-[var(--myraa-text-primary)] cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Icon size={13} strokeWidth={1.5} className="text-[var(--myraa-text-muted)]" />
+                      <span>{qp.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            {/* 4. REDESIGNED MESSAGE INPUT AREA */}
-            <div className="p-4 sm:p-5 border-t border-[#38bdf8]/20 dark:border-[#202938] shrink-0 bg-white/50 dark:bg-[#0B0F17]/50 backdrop-blur-lg">
+            {/* 4. MESSAGE INPUT AREA */}
+            <div className="p-4 sm:p-5 border-t border-[var(--myraa-border-subtle)] shrink-0 bg-[var(--myraa-surface)]">
               {/* Attachment Preview Tray */}
               {attachments.length > 0 && (
                 <div className="mb-2.5 flex flex-wrap gap-2">
                   {attachments.map((att) => (
                     <div
                       key={att.id}
-                      className="neural-glass-subtle px-2.5 py-1.5 rounded-xl border border-sky-400/30 flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200"
+                      className="myraa-surface-subtle px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-xs text-[var(--myraa-text-primary)]"
                     >
                       {att.type.startsWith("image/") ? (
-                        <ImageIcon size={13} className="text-sky-500" />
+                        <ImageIcon size={13} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                       ) : (
-                        <FileText size={13} className="text-sky-500" />
+                        <FileText size={13} strokeWidth={1.5} className="text-[var(--myraa-accent)]" />
                       )}
                       <span className="max-w-[130px] truncate font-medium">{att.name}</span>
-                      <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">({formatFileSize(att.size)})</span>
+                      <span className="text-xs text-[var(--myraa-text-muted)] tabular-nums">({formatFileSize(att.size)})</span>
                       <button
                         type="button"
                         onClick={() => removeAttachment(att.id)}
-                        className="text-slate-500 hover:text-rose-500 transition cursor-pointer p-0.5"
+                        className="text-[var(--myraa-text-muted)] hover:text-[var(--myraa-negative)] transition-colors duration-150 cursor-pointer p-0.5"
                         title="Remove attachment"
                       >
-                        <X size={12} />
+                        <X size={12} strokeWidth={1.5} />
                       </button>
                     </div>
                   ))}
                 </div>
               )}
 
-              {/* Input Capsule */}
-              <div className="neural-glass-elevated rounded-2xl border border-[#38bdf8]/30 dark:border-[#202938] focus-within:border-sky-500 focus-within:ring-2 focus-within:ring-sky-500/20 p-2 sm:p-2.5 transition-all shadow-lg flex items-end gap-2">
-                {/* Hidden File Input */}
+              {/* Input Box */}
+              <div className="rounded-xl border border-[var(--myraa-border)] bg-[var(--myraa-surface-raised)] focus-within:border-[var(--myraa-accent)] p-2 transition-colors duration-150 flex items-end gap-2">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -752,39 +748,34 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                   data-testid="chat-file-input"
                 />
 
-                {/* Attachment Button */}
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="p-2 rounded-xl text-slate-500 hover:text-sky-600 hover:bg-sky-500/10 transition cursor-pointer shrink-0"
+                  className="h-8 w-8 flex items-center justify-center rounded-lg text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface)] transition-colors duration-150 cursor-pointer shrink-0"
                   title="Attach file or image"
                   data-testid="chat-attachment-btn"
                 >
-                  <Paperclip size={18} />
+                  <Paperclip size={16} strokeWidth={1.5} />
                 </button>
 
-                {/* Expanding Textarea */}
                 <textarea
                   ref={textareaRef}
                   value={inputText}
                   onChange={handleTextareaInput}
                   onKeyDown={handleKeyDown}
-                  placeholder="Ask MYRAA anything, or press mic to speak..."
+                  placeholder="Ask MYRAA or press mic to speak"
                   rows={1}
-                  className="flex-1 bg-transparent border-none text-slate-900 dark:text-slate-100 placeholder-slate-500 dark:placeholder-slate-400 text-sm font-sans resize-none focus:outline-none max-h-36 py-1 leading-normal"
+                  className="flex-1 bg-transparent border-none text-[var(--myraa-text-primary)] placeholder:text-[var(--myraa-text-muted)] text-sm font-sans resize-none focus:outline-none max-h-36 py-1 leading-normal"
                   data-testid="chat-input"
                 />
 
-                {/* Voice Interaction Mic Hero Button */}
                 <button
                   type="button"
                   onClick={onToggleVoice}
-                  className={`p-2 rounded-xl transition cursor-pointer shrink-0 relative ${
-                    sessionState === "listening"
-                      ? "bg-sky-500 text-white shadow-[0_0_15px_rgba(14,165,233,0.5)]"
-                      : sessionState === "speaking"
-                      ? "bg-purple-600 text-white shadow-[0_0_15px_rgba(168,85,247,0.5)]"
-                      : "text-slate-500 hover:text-sky-600 hover:bg-sky-500/10"
+                  className={`h-8 w-8 flex items-center justify-center rounded-lg transition-colors duration-150 cursor-pointer shrink-0 relative ${
+                    sessionState === "listening" || sessionState === "speaking"
+                      ? "bg-[#0369A1] text-white dark:bg-[#38BDF8] dark:text-[#111317]"
+                      : "text-[var(--myraa-text-muted)] hover:text-[var(--myraa-text-primary)] hover:bg-[var(--myraa-surface)]"
                   }`}
                   title={
                     sessionState === "disconnected"
@@ -793,40 +784,37 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                   }
                   data-testid="chat-mic-btn"
                 >
-                  {sessionState === "listening" || sessionState === "speaking" ? (
-                    <>
-                      <Mic size={18} className="animate-pulse" />
-                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping" />
-                    </>
-                  ) : (
-                    <Mic size={18} />
+                  <Mic size={16} strokeWidth={1.5} />
+                  {(sessionState === "listening" || sessionState === "speaking") && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[var(--myraa-positive)] myraa-live-pulse" />
                   )}
                 </button>
 
-                {/* Send Button */}
                 <button
                   type="button"
                   onClick={() => handleSend()}
                   disabled={!inputText.trim() && attachments.length === 0}
-                  className={`p-2 rounded-xl transition cursor-pointer shrink-0 flex items-center justify-center ${
+                  className={`h-8 w-8 rounded-lg transition-opacity duration-150 cursor-pointer shrink-0 flex items-center justify-center ${
                     inputText.trim() || attachments.length > 0
-                      ? "bg-gradient-to-r from-sky-500 to-blue-600 text-white shadow-md shadow-sky-500/25 hover:from-sky-600 hover:to-blue-700 active:scale-95"
-                      : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                      ? "bg-[#0369A1] text-white dark:bg-[#EEF0F5] dark:text-[#111317] hover:opacity-90 active:scale-[0.98]"
+                      : "bg-[var(--myraa-surface)] text-[var(--myraa-text-muted)] border border-[var(--myraa-border)] cursor-not-allowed"
                   }`}
                   title="Send message (Enter)"
                   data-testid="chat-send-btn"
                 >
-                  <Send size={16} />
+                  <Send size={15} strokeWidth={1.5} />
                 </button>
               </div>
 
               {/* Bottom Keyboard Hint */}
-              <div className="mt-2 px-1 flex items-center justify-between text-[10px] font-mono text-slate-600 dark:text-slate-400 font-medium">
-                <span className="flex items-center gap-1">
-                  <CornerDownLeft size={10} />
-                  <span>Enter to send · Shift+Enter for newline</span>
+              <div className="mt-2 px-1 flex items-center justify-between text-xs text-[var(--myraa-text-muted)]">
+                <span className="flex items-center gap-1.5">
+                  <span className="myraa-keycap">Enter</span>
+                  <span>to send ·</span>
+                  <span className="myraa-keycap">Shift+Enter</span>
+                  <span>for newline</span>
                 </span>
-                <span>Powered by Gemini Live & Neural Audio</span>
+                <span className="font-mono">Gemini Live</span>
               </div>
             </div>
           </motion.div>
